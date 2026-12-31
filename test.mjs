@@ -513,16 +513,18 @@ ok(`v9 lookalike corpus: ${LOOKALIKE_BRAND_COUNT} brands, every official domain 
 assert.equal(contrastRatio("#000000", "#ffffff"), 21);
 assert.equal(contrastRatio("#777777", "#ffffff"), 4.48);
 assert.equal(contrastRatio("hsl(0, 0%, 0%)", "white"), 21);
-assert.equal(contrastRatio("rgba(0,0,0,0.5)", "#ffffff"), null, "alpha = unknown, not guessed");
+assert.equal(contrastRatio("rgba(0,0,0,0.5)", "#ffffff"), 3.95, "v17: alpha fg composited over known opaque bg");
+assert.equal(contrastRatio("#ffffff", "rgba(0,0,0,0.5)"), null, "alpha bg, backdrop unknown = unknown, not guessed");
 assert.equal(parseCssColor("var(--ink)", { "--ink": "#123456" }).css, "rgb(18,52,86)");
 const cs = analyzeStaticContrast(`<style>:root{--ink:#777777}body{color:#111111;background:#ffffff}.muted{color:var(--ink);background-color:#ffffff}.hero{color:#ffffff;background:linear-gradient(#000,#333)}p{color:rgba(0,0,0,0.5);background:#ffffff}.note{color:#767676}</style><p style="color:#000;background:#fff">x</p>`);
 assert.equal(cs.status, "static_pairs_estimated");
 assert.equal(cs.renderedContrastChecked, false);
-assert.equal(cs.pairsChecked, 4, JSON.stringify(cs.pairs)); // body, .muted, .note vs page bg, inline
-assert.equal(cs.failingAaNormal, 1); assert.equal(cs.worstRatio, 4.48);
+assert.equal(cs.pairsChecked, 5, JSON.stringify(cs.pairs)); // body, .muted, p alpha-composited, .note vs page bg, inline
+assert.equal(cs.compositedPairs, 1, "v17 alpha pair composited, labelled");
+assert.equal(cs.failingAaNormal, 2); assert.equal(cs.worstRatio, 3.95);
 assert.ok(cs.pairs.some((x) => x.source === ".note" && x.basis.includes("assumed")), "page-background assumption labelled");
 assert.equal(cs.skipped.unresolvable, 1, "gradient background unresolvable");
-assert.equal(cs.skipped.alphaSkipped, 1, "alpha pair skipped, not composited by guess");
+assert.equal(cs.skipped.alphaSkipped, 0, "v17 alpha over known bg composited, not skipped");
 const csNone = analyzeStaticContrast(`<html lang="en"><body><h1>No styles</h1></body></html>`);
 assert.equal(csNone.status, "no_static_pairs_found");
 assert.equal(csNone.pairsChecked, 0); assert.equal(csNone.worstRatio, null);
@@ -532,7 +534,25 @@ assert.equal(a11yCs.contrastStatic.failingAaNormal, 1);
 assert.ok(a11yCs.notChecked.some((x) => x.includes("1.4.3 Contrast") && x.includes("NOT checked")),
   "rendered contrast still notChecked");
 assert.ok(good.markdown.includes("Static contrast estimate") && good.markdown.includes("NOT rendered"));
-ok("v9 static contrast: WCAG ratio on declared pairs only, var()/page-bg assumption labelled, gradient+alpha skipped, no-pairs=unknown, rendered still notChecked");
+ok("v9 static contrast: WCAG ratio on declared pairs only, var()/page-bg assumption labelled, gradient skipped, alpha composited over known backdrop (v17), no-pairs=unknown, rendered still notChecked");
+// v17: modern colours + alpha compositing depth (rendered-contrast gap, static side)
+assert.equal(contrastRatio("oklch(0 0 0)", "oklch(1 0 0)"), 21, "oklch black/white");
+assert.equal(contrastRatio("oklch(100% 0 0)", "#000000"), 21, "oklch % lightness");
+assert.equal(parseCssColor("oklch(0.628 0.2577 29.23)").css, "rgb(255,0,0)", "oklch sRGB red round-trip");
+assert.equal(contrastRatio("lab(100% 0 0)", "lab(0% 0 0)"), 21, "lab white/black");
+assert.equal(contrastRatio("lch(100% 0 0)", "#000000"), 21, "lch white/black");
+assert.equal(parseCssColor("oklch(0.5 0.1 250 / 50%)").a, 0.5, "oklch alpha slash");
+assert.equal(parseCssColor("oklch(banana)"), null, "invalid oklch unresolvable");
+const csModern = analyzeStaticContrast(`<style>body{color:#111;background:#fff}.tw{color:oklch(0.55 0.02 260);background:oklch(1 0 0)}.veil{color:#fff;background:rgba(0,0,0,0.6)}.orphan{color:rgba(0,0,0,0.5);background:rgba(255,255,255,0.5)}</style>`);
+assert.ok(csModern.pairs.some((x) => x.source === ".tw" && x.ratio > 3), "Tailwind-style oklch pair estimated, not unknown");
+const veil = csModern.pairs.find((x) => x.source === ".veil");
+assert.ok(veil?.composited && veil.background === "rgb(102,102,102)" && veil.basis.includes("composited over declared page"), "translucent bg composited over page bg, labelled");
+const orphan = csModern.pairs.find((x) => x.source === ".orphan");
+assert.ok(orphan?.composited && orphan.ratio === 3.95, "alpha fg over alpha bg over declared page bg: full known chain composited");
+const csNoPage = analyzeStaticContrast(`<style>.x{color:#fff;background:rgba(0,0,0,0.6)}</style>`);
+assert.equal(csNoPage.pairsChecked, 0); assert.equal(csNoPage.skipped.alphaSkipped, 1, "alpha bg, no declared page bg = skipped unknown");
+assert.equal(csNoPage.status, "no_static_pairs_found");
+ok("v17 contrast depth: oklch/lab/lch converted (CSS Color 4), alpha composited only over known opaque declared backdrop + labelled, unknown backdrop skipped, rendered still notChecked");
 // v9: TLS presented chain + cipher/ALPN (injected, no network)
 const chainLeaf = certFixture("Jan  1 00:00:00 2028 GMT", { fingerprint256: "AA:AA" });
 const chainInter = { valid_from: "Jan  1 00:00:00 2025 GMT", valid_to: "Jan  1 00:00:00 2030 GMT",
@@ -676,7 +696,7 @@ assertSchema(GenerateResult, { generate: "llms.txt", url: "https://example.com/"
 const fixtureReceipt = { report_id: "11111111-1111-4111-8111-111111111111",
   route: "POST /check/meta", method: "POST", price: "$0.002", priceUsdc: "0.002",
   amountAtomic: "2000", currency: "USDC", network: "Base mainnet", networkId: "eip155:8453",
-  payTo: PAY_TO, serviceVersion: "0.12.0", issuedAt: "2026-12-31T00:00:00.000Z",
+  payTo: PAY_TO, serviceVersion: "0.13.0", issuedAt: "2026-12-31T00:00:00.000Z",
   requestId: "fixture", input: { url: "https://example.com" }, sample: true,
   note: "Report reference; settlement proof is the x402 payment-response header." };
 assertSchema(Receipt, fixtureReceipt, "Receipt fixture");
@@ -969,7 +989,7 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
-    assert.equal(sample.version, "0.12.0", "sample version 0.12.0");
+    assert.equal(sample.version, "0.13.0", "sample version 0.13.0");
     assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
       "sample contrastStatic not rendered");
     assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
@@ -999,7 +1019,7 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.12.0", "openapi version");
+    assert.equal(openapi.info.version, "0.13.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
@@ -1115,7 +1135,7 @@ async function challenge(mode, port) {
     assert.equal(st.status, 200, "status 200");
     assert.equal(st.headers.get("cache-control"), "no-store", "status never cached");
     const stJson = await st.json();
-    assert.equal(stJson.version, "0.12.0", "status version");
+    assert.equal(stJson.version, "0.13.0", "status version");
     assert.equal(stJson.paidRoutes, 11, "status paidRoutes 11 (no new paid route)");
     assert.equal(stJson.payTo.toLowerCase(), PAY_TO.toLowerCase(), "status payTo unchanged");
     assert.ok(Number.isInteger(stJson.uptimeSeconds) && stJson.uptimeSeconds >= 0, "status process uptime");
@@ -1142,7 +1162,7 @@ async function challenge(mode, port) {
     const sp = await fetch(`http://localhost:${port}/sponsor`);
     assert.equal(sp.status, 200, "sponsor free 200 (never 402)");
     const spJson = await sp.json();
-    assert.equal(spJson.version, "0.12.0", "sponsor version");
+    assert.equal(spJson.version, "0.13.0", "sponsor version");
     assert.equal(spJson.free, true, "sponsor endpoint free");
     assert.equal(spJson.company.name, "Someta Visual", "sponsor company name");
     assert.equal(spJson.company.founder, "Neyoo", "sponsor founder");
@@ -1184,7 +1204,7 @@ async function challenge(mode, port) {
     const healthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(healthRes.headers.get("cache-control"), "no-store", "health never cached");
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.version, "0.12.0", "health version 0.12.0");
+    assert.equal(healthJson.version, "0.13.0", "health version 0.13.0");
     assert.ok(Number.isInteger(healthJson.uptimeSeconds), "health uptimeSeconds");
     ok(`${mode}: v10 cache policy (SWR+ETag 304 discovery, no-store health/status/402, Vary Accept) + rate-limit headers`);
     // OpenAPI examples + free paths + sample scoring shapes
@@ -1296,7 +1316,7 @@ async function challenge(mode, port) {
       assert.equal(ex.receipt.payTo.toLowerCase(), PAY_TO.toLowerCase(), `v11 sample ${route} receipt.payTo`);
       assert.equal(ex.receipt.networkId, mode === "mainnet" ? "eip155:8453" : "eip155:84532",
         `v11 sample ${route} receipt.networkId`);
-      assert.equal(ex.receipt.serviceVersion, "0.12.0", `v11 sample ${route} receipt.serviceVersion`);
+      assert.equal(ex.receipt.serviceVersion, "0.13.0", `v11 sample ${route} receipt.serviceVersion`);
       assert.equal(ex.receipt.sample, true, `v11 sample ${route} receipt labelled sample`);
       assert.ok(!Number.isNaN(Date.parse(ex.receipt.issuedAt)), `v11 sample ${route} receipt.issuedAt`);
       assert.ok(ex.receipt.input && typeof ex.receipt.input === "object", `v11 sample ${route} receipt.input`);

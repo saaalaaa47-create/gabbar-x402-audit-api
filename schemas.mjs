@@ -109,7 +109,8 @@ export const AccessibilityResult = { type: "object",
       properties: { status: { type: "string",
           enum: ["static_pairs_estimated", "no_static_pairs_found"] },
         renderedContrastChecked: { const: false },
-        pairsChecked: { type: "integer" }, failingAaNormal: { type: "integer" },
+        pairsChecked: { type: "integer" }, compositedPairs: { type: "integer" },
+        failingAaNormal: { type: "integer" },
         worstRatio: { type: ["number", "null"] } } } } };
 
 export const AuditResult = { type: "object",

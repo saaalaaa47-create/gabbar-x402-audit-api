@@ -120,7 +120,13 @@ const textOf = (inner) => inner.replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " "
 // simple :root-style CSS variable resolution). This is an ESTIMATE, not
 // rendered contrast: cascade/specificity/inheritance, external CSS,
 // images/gradients behind text, alpha compositing and JS-applied styles
-// are not modelled. No static pairs found = unknown, never a pass; a
+// are not modelled. v17: alpha colours ARE composited, but only over a
+// known opaque declared backdrop (same-rule background, or declared
+// html/body page background for a translucent background); alpha over an
+// unknown backdrop stays skipped/unknown. Modern oklch()/lab()/lch()
+// colours (e.g. Tailwind v4 palettes, previously unresolvable = unknown)
+// are converted to sRGB with the CSS Color 4 formulas, gamut-clamped.
+// No static pairs found = unknown, never a pass; a
 // failing static pair is evidence to verify in a rendered audit, and a
 // passing static pair is not a conformance claim.
 const NAMED_COLORS = { black:"#000000", silver:"#c0c0c0", gray:"#808080", grey:"#808080",
@@ -154,6 +160,54 @@ export function parseCssColor(raw, vars = {}, depth = 0) {
       b = parseInt(h.slice(4, 6), 16), a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
     return { r, g, b, a, css: a >= 0.99 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${a.toFixed(2)})` };
   }
+  const modern = v.match(/^(oklch|lab|lch)\(([^)]*)\)$/);
+  if (modern) {
+    const parts = modern[2].replace(/\//g, " ").split(/[\s,]+/).filter(Boolean);
+    if (parts.length < 3) return null;
+    const alpha = parts.length >= 4
+      ? (parts[3].endsWith("%") ? parseFloat(parts[3]) / 100 : parseFloat(parts[3])) : 1;
+    if (!Number.isFinite(alpha)) return null;
+    const pct = (x, scale) => x.endsWith("%") ? parseFloat(x) / 100 * scale : parseFloat(x);
+    let lin; // linear sRGB
+    if (modern[1] === "oklch") {
+      const L = pct(parts[0], 1), C = pct(parts[1], 0.4);
+      const H = ((parseFloat(parts[2]) % 360) + 360) % 360 * Math.PI / 180;
+      if (![L, C, H].every(Number.isFinite) || C < 0) return null;
+      const a = C * Math.cos(H), b = C * Math.sin(H);
+      const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3;
+      const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3;
+      const s2 = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3;
+      lin = [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s2,
+             -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s2,
+             -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s2];
+    } else {
+      const L = pct(parts[0], 100);
+      let a, b;
+      if (modern[1] === "lab") { a = pct(parts[1], 125); b = pct(parts[2], 125); }
+      else {
+        const C = pct(parts[1], 150);
+        const H = ((parseFloat(parts[2]) % 360) + 360) % 360 * Math.PI / 180;
+        if (!Number.isFinite(C) || C < 0) return null;
+        a = C * Math.cos(H); b = C * Math.sin(H);
+      }
+      if (![L, a, b].every(Number.isFinite)) return null;
+      // CIE Lab (D50) -> XYZ D50 -> Bradford -> XYZ D65 -> linear sRGB
+      const fy = (L + 16) / 116, fx = fy + a / 500, fz = fy - b / 200;
+      const fInv = (t) => t ** 3 > 216 / 24389 ? t ** 3 : (116 * t - 16) / (24389 / 27);
+      const [X, Y, Z] = [0.96422 * fInv(fx), L > 24389 / 27 * 216 / 24389 ? fy ** 3 : L / (24389 / 27), 0.82521 * fInv(fz)];
+      const X65 = 0.9555766 * X - 0.0230393 * Y + 0.0631636 * Z;
+      const Y65 = -0.0282895 * X + 1.0099416 * Y + 0.0210077 * Z;
+      const Z65 = 0.0122982 * X - 0.0204830 * Y + 1.3299098 * Z;
+      lin = [3.2404542 * X65 - 1.5371385 * Y65 - 0.4985314 * Z65,
+             -0.9692660 * X65 + 1.8760108 * Y65 + 0.0415560 * Z65,
+             0.0556434 * X65 - 0.2040259 * Y65 + 1.0572252 * Z65];
+    }
+    if (!lin.every(Number.isFinite)) return null;
+    const gam = (c) => Math.round(255 * (c <= 0.0031308 ? 12.92 * c : 1.055 * Math.max(c, 0) ** (1 / 2.4) - 0.055));
+    const [r, g, b] = lin.map((c) => Math.min(255, Math.max(0, gam(c))));
+    const a2 = Math.min(1, Math.max(0, alpha));
+    return { r, g, b, a: a2, css: a2 >= 0.99 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${a2.toFixed(2)})` };
+  }
   const fn = v.match(/^(rgba?|hsla?)\(([^)]*)\)$/);
   if (!fn) return null;
   const parts = fn[2].replace(/\//g, " ").split(/[\s,]+/).filter(Boolean);
@@ -182,10 +236,23 @@ const relLuminance = ({ r, g, b }) => {
   const f = (n) => { const c = n / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
   return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
 };
-export function contrastRatio(fg, bg) {
+// v17: source-over compositing of a translucent colour over a KNOWN
+// opaque backdrop is exact arithmetic, not a guess. Alpha over an
+// unknown/translucent backdrop remains unknown (null), never assumed.
+export function compositeOver(fg, bg) {
   const a = typeof fg === "string" ? parseCssColor(fg) : fg;
   const b = typeof bg === "string" ? parseCssColor(bg) : bg;
-  if (!a || !b || a.a < 0.99 || b.a < 0.99) return null; // alpha needs compositing: unknown
+  if (!a || !b || b.a < 0.99) return null;
+  if (a.a >= 0.99) return { ...a, a: 1 };
+  const mix = (x, y) => Math.round(a.a * x + (1 - a.a) * y);
+  const r = mix(a.r, b.r), g = mix(a.g, b.g), bl = mix(a.b, b.b);
+  return { r, g, b: bl, a: 1, css: `rgb(${r},${g},${bl})` };
+}
+export function contrastRatio(fg, bg) {
+  const a0 = typeof fg === "string" ? parseCssColor(fg) : fg;
+  const b = typeof bg === "string" ? parseCssColor(bg) : bg;
+  if (!a0 || !b || b.a < 0.99) return null; // translucent bg, backdrop unknown
+  const a = a0.a < 0.99 ? compositeOver(a0, b) : a0;
   const [hi, lo] = [relLuminance(a), relLuminance(b)].sort((x, y) => y - x);
   return Math.round(((hi + 0.05) / (lo + 0.05)) * 100) / 100;
 }
@@ -218,7 +285,7 @@ export function analyzeStaticContrast(html) {
     const bg = decls.background;
     if (!bg) return null;
     if (/gradient|url\(/i.test(bg)) return "__unresolvable__"; // image/gradient behind text
-    const token = bg.match(/#[0-9a-f]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)|var\([^)]*\)|\b[a-z]+\b/i);
+    const token = bg.match(/#[0-9a-f]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)|(?:oklch|lab|lch)\([^)]*\)|var\([^)]*\)|\b[a-z]+\b/i);
     return token ? token[0] : "__unresolvable__";
   };
   let pageBg = null, pageFg = null;
@@ -246,26 +313,44 @@ export function analyzeStaticContrast(html) {
       else unpaired++;
       continue;
     }
-    if (pair.fg.a < 0.99 || pair.bg.a < 0.99) { alphaSkipped++; continue; }
+    // v17 compositing: translucent bg over declared opaque page bg, then
+    // translucent fg over the (now opaque) bg. No known backdrop = skip.
+    let composited = false;
+    if (pair.bg.a < 0.99) {
+      const overPage = pageBg && !/(^|,)\s*(html|body)\s*(,|$)/i.test(e.source)
+        ? compositeOver(pair.bg, pageBg) : null;
+      if (!overPage) { alphaSkipped++; continue; }
+      pair = { ...pair, bg: overPage,
+        basis: `${pair.basis}; translucent background composited over declared page (html/body) background` };
+      composited = true;
+    }
+    if (pair.fg.a < 0.99) {
+      pair = { ...pair, fg: compositeOver(pair.fg, pair.bg),
+        basis: `${pair.basis}; translucent text colour composited over its background` };
+      composited = true;
+    }
+    pair.composited = composited;
     const key = `${e.source}|${pair.fg.css}|${pair.bg.css}|${pair.basis}`;
     if (seen.has(key)) continue;
     seen.add(key);
     const ratio = contrastRatio(pair.fg, pair.bg);
     pairs.push({ source: e.source, foreground: pair.fg.css, background: pair.bg.css,
-      ratio, aaNormalPass: ratio >= 4.5, aaLargePass: ratio >= 3, basis: pair.basis });
+      ratio, aaNormalPass: ratio >= 4.5, aaLargePass: ratio >= 3, basis: pair.basis,
+      ...(pair.composited ? { composited: true } : {}) });
   }
   pairs.sort((a, b) => a.ratio - b.ratio);
   const failingAaNormal = pairs.filter((x) => !x.aaNormalPass).length;
   return { status: pairs.length ? "static_pairs_estimated" : "no_static_pairs_found",
     renderedContrastChecked: false,
     standard: "WCAG 2.2 1.4.3 ratio formula on declared CSS colours only (static estimate, NOT rendered contrast)",
-    pairsChecked: pairs.length, failingAaNormal,
+    pairsChecked: pairs.length, compositedPairs: pairs.filter((x) => x.composited).length,
+    failingAaNormal,
     failingAaLarge: pairs.filter((x) => !x.aaLargePass).length,
     worstRatio: pairs.length ? pairs[0].ratio : null,
     pairs: pairs.slice(0, 20),
     skipped: { unresolvable, alphaSkipped, unpaired },
     note: pairs.length
-      ? "Estimate from colours declared in static <style>/inline styles only; cascade, external CSS, images/gradients, alpha compositing and JS styles are not modelled. A failing pair is evidence to check in a rendered audit; a passing static pair is not a WCAG conformance claim."
+      ? "Estimate from colours declared in static <style>/inline styles only (incl. oklch/lab/lch converted to sRGB, gamut-clamped; translucent colours composited only over a known opaque declared backdrop, labelled per pair); cascade, external CSS, images/gradients and JS styles are not modelled. A failing pair is evidence to check in a rendered audit; a passing static pair is not a WCAG conformance claim."
       : "No resolvable declared colour pairs in static <style>/inline styles — contrast is UNKNOWN here, not a pass. Rendered contrast still needs a browser audit (e.g. axe-core)." };
 }
 

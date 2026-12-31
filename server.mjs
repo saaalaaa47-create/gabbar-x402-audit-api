@@ -28,7 +28,7 @@ const BUNDLE_PRICE = process.env.BUNDLE_PRICE || "$0.004";
 const PREPAY_PRICE = process.env.PREPAY_PRICE || "$0.005";
 const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
-const SERVICE_VERSION = "0.12.0";
+const SERVICE_VERSION = "0.13.0";
 const BOOT_TIME = Date.now(); // process start; /status reports honest process uptime, never an SLA %
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
@@ -97,7 +97,7 @@ const LIMITS = [
   "Public http/https URLs only; private/loopback/credential URLs are rejected (400/422, no audit).",
   "Signal/evidence checks only — not a safety, ranking, sales or legitimacy guarantee. Verify before paying or citing.",
   "URL safety: two phishing blocklists (MetaMask eth-phishing-detect + Phishing.Database ACTIVE, MIT) + lookalike/homograph (196-brand curated corpus), TLS expiry/issuer/presented-chain (revocation/CT not checked) and RDAP domain-age checks; not_listed/unknown is not SAFE, a blocklist/TLS lookup failure caps the verdict at CAUTION, and a listed host (including redirect hops) is never fetched.",
-  "Accessibility: WCAG 2.2 static-HTML subset only (alt/labels/heading order/link text/button names/lang) plus contrastStatic, a declared-CSS-colour ratio estimate that is NOT rendered contrast; rendered contrast, keyboard and rendered-DOM checks are notChecked, not passed.",
+  "Accessibility: WCAG 2.2 static-HTML subset only (alt/labels/heading order/link text/button names/lang) plus contrastStatic, a declared-CSS-colour ratio estimate (incl. oklch/lab/lch colours and alpha composited only over a known opaque declared backdrop) that is NOT rendered contrast; rendered contrast, keyboard and rendered-DOM checks are notChecked, not passed.",
   "No API key, no subscription: unpaid POST or GET returns HTTP 402 x402 terms; pay that amount in USDC on Base and retry with the payment header.",
   "Paid calls work as POST JSON or GET with query input (?url=https://... ; package-safety ?ecosystem=npm&name=express) at the same price/payTo; POST is the canonical bazaar-declared route, GET carries no separate discovery declaration. HEAD is probe-only (402 unpaid, never executes or charges). Paid GET/POST 200 and 402/error responses are no-store.",
   "Every paid 200 returns report_id (also X-Report-Id header and inside result/audit) plus receipt {report_id,route,method,price,priceUsdc,amountAtomic,currency,network,networkId,payTo,serviceVersion,issuedAt,requestId,input}; the receipt is a server reference for the report, not an on-chain tx hash — settlement proof is the x402 payment-response header.",
@@ -377,7 +377,7 @@ const samplePayload = (req) => {
     `<meta name="description" content="${"Fixture description for sample output shape only, not a live audit result. ".slice(0, 80)}">` +
     `<meta name="viewport" content="width=device-width, initial-scale=1">` +
     `<meta property="og:title" content="Example"><meta property="og:image" content="https://example.com/i.png"><link rel="canonical" href="https://example.com/"><link rel="alternate" hreflang="en" href="https://example.com/"><link rel="alternate" hreflang="hi" href="https://example.com/hi/"><link rel="alternate" hreflang="x-default" href="https://example.com/">` +
-    `<script type="application/ld+json">{\"@context\":\"https://schema.org\",\"@graph\":[{\"@type\":\"WebSite\",\"name\":\"Example\",\"url\":\"https://example.com/\"},{\"@type\":\"Organization\",\"name\":\"Example\",\"url\":\"https://example.com/\"}]}</script><style>body{color:#111111;background:#ffffff}.muted{color:#777777;background:#ffffff}</style></head><body><h1>Example</h1><p class="muted">Muted fixture text</p><h2>Section</h2><a href="/a">Alpha page</a><a href="/b">Beta page</a><a href="/c">Gamma page</a><img src="a.png" alt="Example image"><form><label for="sample-email">Email</label><input id="sample-email" type="email"><button type="submit">Subscribe</button></form></body></html>`;
+    `<script type="application/ld+json">{\"@context\":\"https://schema.org\",\"@graph\":[{\"@type\":\"WebSite\",\"name\":\"Example\",\"url\":\"https://example.com/\"},{\"@type\":\"Organization\",\"name\":\"Example\",\"url\":\"https://example.com/\"}]}</script><style>body{color:#111111;background:#ffffff}.muted{color:#777777;background:#ffffff}.brand{color:oklch(0.45 0.12 250);background:#ffffff}.faded{color:rgba(0,0,0,0.55);background:#ffffff}</style></head><body><h1>Example</h1><p class="muted">Muted fixture text</p><h2>Section</h2><a href="/a">Alpha page</a><a href="/b">Beta page</a><a href="/c">Gamma page</a><img src="a.png" alt="Example image"><form><label for="sample-email">Email</label><input id="sample-email" type="email"><button type="submit">Subscribe</button></form></body></html>`;
   const meta = analyzeMeta(fixtureHtml, "https://example.com/", 200);
   const llms = analyzeLlms("# Example\n\n> Example site summary.\n\n## Key pages\n\n- [Home](https://example.com/): home\n- [Docs](https://example.com/docs): docs\n- [About](https://example.com/about): about\n", 200, "https://example.com/llms.txt");
   const robots = analyzeRobots("User-agent: *\nAllow: /\nSitemap: https://example.com/sitemap.xml\n", 200, "https://example.com/robots.txt");

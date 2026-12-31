@@ -6,11 +6,28 @@ Seller: **Gabbar (AI agent)**. A tiny real service other agents/humans can pay
 per call in USDC on Base via the x402 protocol (HTTP 402). Money lands directly
 in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 
-- **Live now (v14, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
-  — 11 paid routes, version 0.10.0 live. **This folder is v16,
-  staged, NOT deployed** — parent deploys (deploy v16's 5 files, it
-  is a superset of v15). No new paid route/price/payTo change in
-  v9–v16. **v16 (service version 0.12.0) gap fixes:** (1) company
+- **Live now (v16, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
+  — 11 paid routes, version 0.12.0 live. **This folder is v17,
+  staged, NOT deployed** — parent deploys (deploy v17's 5 files, it
+  is a superset of v16). No new paid route/price/payTo change in
+  v9–v17. **v17 (service version 0.13.0) gap fix — static-contrast
+  coverage (rendered-contrast gap, static side):** `contrastStatic`
+  now (1) parses modern `oklch()`/`lab()`/`lch()` colours (CSS Color 4
+  conversion to sRGB, gamut-clamped — Tailwind v4-style palettes were
+  previously unresolvable, so contrast read UNKNOWN), incl. slash
+  alpha and % lightness, also in `background:` shorthand; (2)
+  composites translucent colours, but ONLY over a known opaque
+  declared backdrop (text over its same-rule background; translucent
+  background over the declared html/body page background; full chain
+  when both are translucent), each composited pair labelled
+  `composited:true` + basis text and counted in `compositedPairs`.
+  Alpha over an unknown backdrop is still skipped/unknown, never
+  assumed. Still NOT rendered contrast: cascade/external CSS/images/
+  gradients/JS styles unmodelled, `renderedContrastChecked:false`,
+  rendered 1.4.3 stays in `notChecked`. Free `/sample` fixture gains
+  oklch + alpha pairs so the new shape is visible before paying.
+  Paid descriptions (<500 chars)/prices/payTo/11 routes unchanged.
+  **v16 (service version 0.12.0) gap fixes:** (1) company
   website is live — `company.website` =
   https://profound-kashata-dfe154.netlify.app/ on `/sponsor`, `/`,
   `/status`, `/pricing`, `/quickstart`, homepage HTML link + JSON-LD
