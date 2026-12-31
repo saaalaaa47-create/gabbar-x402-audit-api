@@ -157,3 +157,69 @@ export async function checkUrl(kind, raw) {
   return kind === "llms" ? analyzeLlms(f.text, f.status, f.finalUrl)
     : analyzeRobots(f.text, f.status, f.finalUrl);
 }
+
+// --- llms.txt generator ($0.005 route) ---
+// Demand evidence 31 Dec 2026: multiple x402 sellers charge $0.002-$0.015
+// for llms.txt generation (deliverable, not just a check). We crawl homepage
+// + sitemap (SSRF-guarded, capped) and synthesize spec-shaped llms.txt.
+const stripTags = (s) => s.replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/&quot;/g, '"')
+  .replace(/&#39;|&apos;/g, "'").replace(/\s+/g, " ").trim();
+const cleanMd = (s) => { const t = stripTags(String(s || "")).replace(/[\[\]()]/g, ""); return t.length > 120 ? t.slice(0, 117).replace(/\s+\S*$/, "") + "…" : t; };
+
+export function composeLlmsTxt({ title, summary, origin, pages }) {
+  const seen = new Set(); const links = [];
+  for (const p of pages || []) {
+    try {
+      const u = new URL(p.url, origin);
+      if (u.origin !== new URL(origin).origin) continue;
+      u.hash = "";
+      if (seen.has(u.href)) continue;
+      seen.add(u.href);
+      links.push({ url: u.href, label: cleanMd(p.label) || u.pathname, note: cleanMd(p.note) });
+      if (links.length >= 40) break;
+    } catch { /* skip bad url */ }
+  }
+  const docs = links.filter((l) => /\/(docs?|api|guide|reference|blog|about|pricing|faq)(\/|$)/i.test(new URL(l.url).pathname));
+  const rest = links.filter((l) => !docs.includes(l));
+  const line = (l) => `- [${l.label}](${l.url})${l.note ? `: ${l.note}` : ""}`;
+  let out = `# ${cleanMd(title) || new URL(origin).hostname}\n\n`;
+  if (summary) out += `> ${cleanMd(summary).slice(0, 300)}\n\n`;
+  out += `## Key pages\n\n${(docs.length ? docs : rest.slice(0, 10)).map(line).join("\n") || `- [Home](${origin}/)`}\n`;
+  const more = docs.length ? rest : rest.slice(10);
+  if (more.length) out += `\n## More\n\n${more.map(line).join("\n")}\n`;
+  out += `\n## Optional\n\n- [Sitemap](${origin}/sitemap.xml): XML sitemap\n- [Robots](${origin}/robots.txt): crawler rules\n`;
+  return out;
+}
+
+export async function generateLlms(raw) {
+  const u = await assertPublicUrl(raw);
+  const home = await fetchCapped(u);
+  const title = stripTags(home.text.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1] || "") || u.hostname;
+  const summary = home.text.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']*)["']/i)?.[1] || "";
+  const pages = [{ url: home.finalUrl, label: title, note: summary }];
+  for (const m of home.text.matchAll(/<a\b[^>]*href=["']([^"'#]+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+    const label = stripTags(m[2]);
+    if (label.length >= 2) pages.push({ url: m[1], label });
+    if (pages.length > 120) break;
+  }
+  let sitemapUrls = 0;
+  try {
+    const sm = await fetchCapped(await assertPublicUrl(new URL("/sitemap.xml", u.origin).href));
+    if (sm.status === 200) {
+      for (const m of sm.text.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)) {
+        pages.push({ url: m[1], label: "" }); sitemapUrls++;
+        if (sitemapUrls >= 40) break;
+      }
+    }
+  } catch { /* sitemap optional */ }
+  let existing = null;
+  try {
+    const ex = await fetchCapped(await assertPublicUrl(new URL("/llms.txt", u.origin).href));
+    existing = analyzeLlms(ex.text, ex.status, ex.finalUrl);
+  } catch { /* optional */ }
+  const llmsTxt = composeLlmsTxt({ title, summary, origin: u.origin, pages });
+  return { generate: "llms.txt", url: home.finalUrl, title, pagesUsed: Math.min(pages.length, 40),
+    sitemapUrls, existingScore: existing?.score ?? null, existingPresent: existing?.present ?? false,
+    install: "Save llmsTxt as /llms.txt at site root (text/plain, UTF-8).",
+    llmsTxt, generatedScore: analyzeLlms(llmsTxt, 200, `${u.origin}/llms.txt`).score };
+}

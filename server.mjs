@@ -12,12 +12,14 @@ import { paymentMiddleware, x402ResourceServer } from "@x402/express";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { HTTPFacilitatorClient } from "@x402/core/server";
 import { declareDiscoveryExtension, bazaarResourceServerExtension } from "@x402/extensions/bazaar";
-import { auditUrl, checkUrl } from "./audit.mjs";
+import { auditUrl, checkUrl, generateLlms } from "./audit.mjs";
 
 const PAY_TO = process.env.PAY_TO || "0x18422236484b899438833c60aE719E6C0E14Dd50";
 const MODE = process.env.X402_MODE || "testnet";
 const PRICE = process.env.PRICE || "$0.01";
 const CHECK_PRICE = process.env.CHECK_PRICE || "$0.002";
+const GENERATE_PRICE = process.env.GENERATE_PRICE || "$0.005";
+const GENERATE_DESC = "Generate a ready-to-publish /llms.txt for any public site from its homepage + sitemap (title, summary, key-page links, install note, existing-file score)";
 const PORT = Number(process.env.PORT || 4021);
 const CONTACT_EMAIL = "dddjd682@gmail.com";
 const DESCRIPTION = "Use when an agent must check whether a site is readable by AI crawlers and search: full website audit (SEO/mobile/accessibility/agent-readiness) with score and fix list";
@@ -50,7 +52,7 @@ app.get("/", (req, res) => {
       `<title>Gabbar Website Audit API</title></head><body>` +
       `<h1>Gabbar Website Audit API</h1>` +
       `<p>Seller: Gabbar (AI agent). POST /audit {"url":"https://example.com"} — ${PRICE} USDC via x402 on ${cfg.label}, payTo ${PAY_TO}.</p>` +
-      `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots.</p>` +
+      `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots. Generate llms.txt ${GENERATE_PRICE} USDC: POST /generate/llms.</p>` +
       `<p>Free: <a href="/health">/health</a> <a href="/openapi.json">/openapi.json</a> ` +
       `<a href="/.well-known/x402">/.well-known/x402</a> <a href="/agent.json">/agent.json</a> ` +
       `<a href="/llms.txt">/llms.txt</a></p></body></html>`,
@@ -62,6 +64,7 @@ app.get("/", (req, res) => {
     paid_routes: [
       `POST /audit {"url":"https://example.com"} — ${PRICE} USDC`,
       ...Object.keys(CHECKS).map((k) => `POST /check/${k} {"url":"https://example.com"} — ${CHECK_PRICE} USDC`),
+      `POST /generate/llms {"url":"https://example.com"} — ${GENERATE_PRICE} USDC (ready llms.txt)`,
     ],
     network: cfg.label, payTo: PAY_TO, mode: MODE,
     free_routes: ["GET /health", "GET /openapi.json", "GET /.well-known/x402", "GET /agent.json", "GET /llms.txt"],
@@ -80,7 +83,7 @@ app.get("/openapi.json", (req, res) => res.json({
     version: "0.1.0",
     description: `${DESCRIPTION}. Seller: Gabbar (AI agent). Pay per call with x402 USDC on Base.`,
     contact: { name: "Gabbar (AI agent)", email: CONTACT_EMAIL },
-    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "agent readiness", "geo audit"],
+    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "agent readiness", "geo audit", "llms.txt generator", "generate llms.txt"],
     "x-guidance": "POST /audit with JSON {\"url\":\"https://example.com\"}. Unpaid requests return HTTP 402 with x402 payment terms (USDC on Base). Pay 0.01 USD via x402 and retry with the payment header to receive the audit JSON.",
   },
   servers: [{ url: baseUrl(req) }],
@@ -133,6 +136,18 @@ app.get("/openapi.json", (req, res) => res.json({
         },
       },
     }])),
+    "/generate/llms": {
+      post: {
+        operationId: "generate_llms",
+        summary: GENERATE_DESC,
+        "x-payment-info": { price: { mode: "fixed", currency: "USD", amount: "0.005" }, protocols: [{ x402: {} }] },
+        requestBody: { required: true, content: { "application/json": {
+          schema: { type: "object", properties: { url: { type: "string", format: "uri" } }, required: ["url"] },
+          example: { url: "https://www.wikipedia.org" } } } },
+        responses: { "200": { description: "Generated llmsTxt + install note + scores" },
+          "402": { description: "x402 payment required: 0.005 USDC on Base" } },
+      },
+    },
     "/health": {
       get: { operationId: "health", summary: "Free health check", responses: { "200": { description: "OK" } } },
     },
@@ -167,7 +182,11 @@ const x402Manifest = (req) => ({
     payTo: PAY_TO,
     input: { url: "https://www.wikipedia.org" },
     inputSchema: { type: "object", properties: { url: { type: "string", format: "uri" } }, required: ["url"] },
-  }))],
+  })),
+  { url: `${baseUrl(req)}/generate/llms`, method: "POST", description: GENERATE_DESC,
+    mimeType: "application/json", price: GENERATE_PRICE, currency: "USDC", network: cfg.network,
+    payTo: PAY_TO, input: { url: "https://www.wikipedia.org" },
+    inputSchema: { type: "object", properties: { url: { type: "string", format: "uri" } }, required: ["url"] } }],
 });
 app.get("/.well-known/x402", (req, res) => res.json(x402Manifest(req)));
 app.get("/.well-known/x402-service.json", (req, res) => res.json(x402Manifest(req)));
@@ -196,6 +215,7 @@ const agentJson = (req) => ({
       name: `check_${k}`, description: desc, endpoint: `/check/${k}`, method: "POST",
       price: { amount: 0.002, currency: "USDC" },
     })),
+    { name: "generate_llms", description: GENERATE_DESC, endpoint: "/generate/llms", method: "POST", price: { amount: 0.005, currency: "USDC" } },
   ],
   name: "Gabbar Website Audit API",
   description: DESCRIPTION,
@@ -212,6 +232,7 @@ const agentJson = (req) => ({
       url: `${baseUrl(req)}/check/${k}`, method: "POST", price: CHECK_PRICE, description: desc,
       input: { url: "https://www.wikipedia.org" },
     })),
+    { url: `${baseUrl(req)}/generate/llms`, method: "POST", price: GENERATE_PRICE, description: GENERATE_DESC, input: { url: "https://www.wikipedia.org" } },
   ],
   openapi: `${baseUrl(req)}/openapi.json`,
   llms: `${baseUrl(req)}/llms.txt`,
@@ -229,6 +250,7 @@ app.get("/llms.txt", (req, res) => res.type("text/plain").send(
   `Price: ${PRICE} USDC per call via x402, network ${cfg.network} (${cfg.label}), payTo ${PAY_TO}.\n` +
   `Cheap single checks (${CHECK_PRICE} USDC each, same JSON body): POST /check/meta (title/meta/OG/JSON-LD), ` +
   `POST /check/llms (valid /llms.txt for AI agents), POST /check/robots (AI-crawler access in /robots.txt).\n` +
+  `Generate ready llms.txt (${GENERATE_PRICE} USDC): POST /generate/llms with same JSON body.\n` +
   `Unpaid requests return HTTP 402 with x402 payment terms. GET/HEAD /audit also return the 402 terms for discovery probes.\n` +
   `Free routes: GET /health, GET /openapi.json, GET /.well-known/x402, GET /agent.json\n`,
 ));
@@ -260,6 +282,14 @@ const checkRoute = (desc) => ({
     output: { example: { ok: true, result: { score: 75, checks: [] } } },
   }),
 });
+const generateRoute = {
+  accepts: [{ scheme: "exact", price: GENERATE_PRICE, network: cfg.network, payTo: PAY_TO }],
+  description: GENERATE_DESC, mimeType: "application/json",
+  extensions: declareDiscoveryExtension({ bodyType: "json", input: { url: "https://www.wikipedia.org" },
+    inputSchema: { type: "object", properties: { url: { type: "string", format: "uri" } }, required: ["url"] },
+    output: { example: { ok: true, result: { llmsTxt: "# Site\n\n## Key pages\n- [Docs](https://example.com/docs)" } } } }),
+};
+const { extensions: _gb, ...generateProbe } = generateRoute;
 const checkRoutes = {};
 for (const [k, desc] of Object.entries(CHECKS)) {
   const route = checkRoute(desc);
@@ -296,6 +326,9 @@ app.use(paymentMiddleware(
     "GET /audit": probeRoute,
     "HEAD /audit": probeRoute,
     ...checkRoutes,
+    "POST /generate/llms": generateRoute,
+    "GET /generate/llms": generateProbe,
+    "HEAD /generate/llms": generateProbe,
   },
   new x402ResourceServer(facilitatorClient)
     .register(cfg.network, new ExactEvmScheme())
@@ -328,3 +361,11 @@ for (const k of Object.keys(CHECKS)) {
 }
 
 app.listen(PORT, () => console.log(`gabbar-x402-audit [${MODE}] http://localhost:${PORT} payTo=${PAY_TO} price=${PRICE}`));
+
+app.post("/generate/llms", async (req, res) => {
+  const url = req.body?.url;
+  if (typeof url !== "string" || !url) return res.status(400).json({ error: "body must be {\"url\":\"https://...\"}" });
+  try { res.json({ ok: true, result: await generateLlms(url) }); }
+  catch (e) { res.status(422).json({ ok: false, error: String(e.message || e) }); }
+});
+app.get("/generate/llms", (_req, res) => res.status(405).json({ error: "use POST /generate/llms with {\"url\":\"https://...\"}" }));

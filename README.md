@@ -16,6 +16,17 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
   Local proof: `node test.mjs` ALL 16 PASS. Parent: push server.mjs/audit.mjs/
   test.mjs/README.md to repo + Railway "Deploy latest commit", then re-verify
   live 402 amount=2000 on each /check/* route.
+- **NEW Round 4 (31 Dec 2026, local, parent push pending):**
+  `POST /generate/llms {"url":"https://example.com"}` — **$0.005 USDC/call**,
+  returns ready-to-publish llms.txt generated from homepage + sitemap
+  (title/summary/key-page links/install note/existing-file score).
+  Demand evidence: x402 llms.txt generators at $0.002-$0.015 (Monimaker $0.005,
+  x402-llm-web $0.015, ai-readiness $0.01, ASO $0.010). Bazaar declared,
+  GET/HEAD probe 402, in openapi/manifest/agent.json intents (5 resources).
+  Local proof: `node test.mjs` ALL 27 PASS; live-function sample on
+  wikipedia.org generatedScore 100. Parent: push audit.mjs/server.mjs/
+  test.mjs/README.md + Railway deploy, verify live 402 amount=5000, then
+  re-register listings so new route is indexed.
 - **Free routes:** `GET /` (service info), `GET /health`, `GET /openapi.json`,
   `GET /.well-known/x402`, `GET /.well-known/x402-service.json`, `GET /llms.txt`,
   `GET /agent.json` + `GET /.well-known/agent.json` (Open 402 discovery).
