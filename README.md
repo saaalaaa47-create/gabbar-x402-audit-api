@@ -7,10 +7,25 @@ per call in USDC on Base via the x402 protocol (HTTP 402). Money lands directly
 in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 
 - **Live now (v11, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
-  — 11 paid routes, version 0.7.0 live. **This folder is v12,
-  staged, NOT deployed** — parent deploys (deploy v12's 5 files, it
-  is a superset of v11). No new paid route/price/payTo change in
-  v9–v12. **v12 (service version 0.8.0) quality-only gap fixes:**
+  — 11 paid routes, version 0.7.0 live. **This folder is v13,
+  staged, NOT deployed** — parent deploys (deploy v13's 5 files, it
+  is a superset of v12). No new paid route/price/payTo change in
+  v9–v13. **v13 (service version 0.9.0) quality-only gap fixes:**
+  (1) true402 source manifest `/.well-known/x402-service.json`
+  description now carries the GET-form + receipt copy ("GET ?url=
+  or POST, same price; paid 200 returns report_id+receipt", <500
+  chars) so a true402 re-register picks it up; (2) /audit +
+  /check/meta gain `canonicalHreflang` consistency depth from the
+  same static HTML (no extra fetch, score formulas unchanged):
+  canonical count/resolved/self-referencing/cross-host, multiple/
+  relative/http/query canonical issues; hreflang count/languages/
+  x-default/self-reference, invalid codes (e.g. en_US), duplicates;
+  issues+fixes folded into audit `quickFixes` + Markdown. Absent
+  hreflang is NOT an issue (single-language sites). Reciprocal
+  hreflang return tags + canonical target status are `notChecked`,
+  never claimed. Bulk price, rendered contrast (heavy), CDP/
+  domain/multi-chain remain parent decisions. **v12 (service
+  version 0.8.0) quality-only gap fixes:**
   (1) trust-verdict gains `domainAuth` — SPF/DMARC/MX/CAA DNS posture
   on the registrable domain (score 0–100, issues, paste-ready fixes;
   no SPF+no DMARC or SPF `+all`/`?all` deducts 5; DNS failure =

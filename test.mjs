@@ -9,7 +9,7 @@ import http from "node:http";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
   PackageResult, GenerateResult, ErrorBody, Receipt, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
 import assert from "node:assert";
-import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, analyzeDomainAuth, checkDomainAuth, analyzeSitemap, analyzeSecurityTxt, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, analyzeStaticContrast, contrastRatio, parseCssColor, extractTlsChain, LOOKALIKE_BRANDS, LOOKALIKE_BRAND_COUNT, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety, scoringEvidence, gradeFor } from "./audit.mjs";
+import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, analyzeDomainAuth, checkDomainAuth, analyzeSitemap, analyzeSecurityTxt, analyzeCanonicalHreflang, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, analyzeStaticContrast, contrastRatio, parseCssColor, extractTlsChain, LOOKALIKE_BRANDS, LOOKALIKE_BRAND_COUNT, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety, scoringEvidence, gradeFor } from "./audit.mjs";
 
 const PAY_TO = "0x18422236484b899438833c60aE719E6C0E14Dd50";
 let n = 0;
@@ -393,6 +393,28 @@ assert.equal(secExpired.expired, true);
 assert.ok(secExpired.fixes.some((f) => f.includes("Renew")) && secExpired.issues.some((i) => i.includes("Canonical")));
 assert.equal(analyzeSecurityTxt("<html>hi</html>", 200, "https://example.com/").present, false);
 ok("v12 security.txt depth: RFC9116 contact/expires/canonical/policy, expired flagged + renew fix");
+// v13 canonical+hreflang consistency: clean set, broken set, absent hreflang is not an issue
+const chGood = analyzeCanonicalHreflang(
+  `<link rel="canonical" href="https://example.com/page"><link rel="alternate" hreflang="en" href="https://example.com/page"><link rel="alternate" hreflang="hi-IN" href="https://example.com/hi/page"><link rel="alternate" hreflang="x-default" href="https://example.com/page">`,
+  "https://example.com/page");
+assert.equal(chGood.canonical.selfReferencing, true); assert.equal(chGood.hreflang.xDefault, true);
+assert.equal(chGood.hreflang.selfReferencing, true); assert.equal(chGood.issues.length, 0, chGood.issues.join(";"));
+assert.ok(chGood.notChecked.some((x) => x.includes("reciprocal")), "return tags honestly notChecked");
+const chBad = analyzeCanonicalHreflang(
+  `<link rel="canonical" href="/page?utm=1"><link rel="canonical" href="http://other.example/page"><link rel="alternate" hreflang="en_US" href="/en/page"><link rel="alternate" hreflang="en" href="https://example.com/en/page"><link rel="alternate" hreflang="en" href="https://example.com/en2/page">`,
+  "https://example.com/page");
+assert.equal(chBad.canonical.count, 2); assert.equal(chBad.canonical.absolute, false);
+assert.ok(chBad.issues.some((i) => i.includes("2 canonical")) && chBad.issues.some((i) => i.includes("relative")));
+assert.deepEqual(chBad.hreflang.invalid, ["en_US"]); assert.deepEqual(chBad.hreflang.duplicates, ["en"]);
+assert.ok(chBad.issues.some((i) => i.includes("x-default")) && chBad.issues.some((i) => i.includes("self-referencing")));
+assert.ok(chBad.fixes.length >= 4);
+const chNone = analyzeCanonicalHreflang(`<link rel="canonical" href="https://example.com/">`, "https://example.com/");
+assert.equal(chNone.hreflang.present, false); assert.equal(chNone.issues.length, 0, "no hreflang = fine for single-language");
+const chCross = analyzeCanonicalHreflang(`<link rel="canonical" href="https://other.example/page">`, "https://example.com/page");
+assert.equal(chCross.canonical.crossHost, true);
+assert.ok(chCross.issues.some((i) => i.includes("different host") && i.includes("verify")));
+assert.equal(good.canonicalHreflang.canonical.selfReferencing, true, "analyzeHtml carries canonicalHreflang, score unchanged");
+ok("v13 canonical+hreflang: self/x-default clean, multi+relative+invalid+duplicate flagged, absent hreflang ok, cross-host verify");
 
 // WCAG static: good/bad fixtures, placeholder is not a label, empty alt ok
 assert.equal(good.accessibility.passed, "6/6"); assert.equal(good.accessibility.score, 100);
@@ -612,7 +634,7 @@ assertSchema(GenerateResult, { generate: "llms.txt", url: "https://example.com/"
 const fixtureReceipt = { report_id: "11111111-1111-4111-8111-111111111111",
   route: "POST /check/meta", method: "POST", price: "$0.002", priceUsdc: "0.002",
   amountAtomic: "2000", currency: "USDC", network: "Base mainnet", networkId: "eip155:8453",
-  payTo: PAY_TO, serviceVersion: "0.8.0", issuedAt: "2026-12-31T00:00:00.000Z",
+  payTo: PAY_TO, serviceVersion: "0.9.0", issuedAt: "2026-12-31T00:00:00.000Z",
   requestId: "fixture", input: { url: "https://example.com" }, sample: true,
   note: "Report reference; settlement proof is the x402 payment-response header." };
 assertSchema(Receipt, fixtureReceipt, "Receipt fixture");
@@ -843,6 +865,7 @@ async function challenge(mode, port) {
     assert.ok(t.description.length < 500 && t.description.includes("/generate/llms"), "true402 description <500, names generator");
     assert.ok(t.capabilities.includes("package-safety-check") && t.capabilities.includes("llms-txt-generator") && t.capabilities.includes("security-headers") && t.capabilities.includes("x402-check") && t.capabilities.includes("homograph-check") && t.capabilities.length<=20, "true402 capabilities incl headers+x402+homograph <=20 true402 max");
     assert.ok(t.description.includes("/check/meta|llms|robots|headers|x402"), "true402 description names all checks");
+    assert.ok(t.description.includes("GET ?url= or POST, same price; paid 200 returns report_id+receipt"), "v13 true402 GET-form + receipt copy in source manifest");
     assert.deepEqual(t.pricing, { currency: "USDC", base: "0.01", unit: "request" });
     assert.equal(t.payment.address.toLowerCase(), PAY_TO.toLowerCase(), "true402 payment address");
     assert.equal(t.payment.chain, "base");
@@ -904,7 +927,7 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
-    assert.equal(sample.version, "0.8.0", "sample version 0.8.0");
+    assert.equal(sample.version, "0.9.0", "sample version 0.9.0");
     assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
       "sample contrastStatic not rendered");
     assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
@@ -934,7 +957,7 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.8.0", "openapi version");
+    assert.equal(openapi.info.version, "0.9.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
@@ -1050,7 +1073,7 @@ async function challenge(mode, port) {
     assert.equal(st.status, 200, "status 200");
     assert.equal(st.headers.get("cache-control"), "no-store", "status never cached");
     const stJson = await st.json();
-    assert.equal(stJson.version, "0.8.0", "status version");
+    assert.equal(stJson.version, "0.9.0", "status version");
     assert.equal(stJson.paidRoutes, 11, "status paidRoutes 11 (no new paid route)");
     assert.equal(stJson.payTo.toLowerCase(), PAY_TO.toLowerCase(), "status payTo unchanged");
     assert.ok(Number.isInteger(stJson.uptimeSeconds) && stJson.uptimeSeconds >= 0, "status process uptime");
@@ -1095,7 +1118,7 @@ async function challenge(mode, port) {
     const healthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(healthRes.headers.get("cache-control"), "no-store", "health never cached");
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.version, "0.8.0", "health version 0.8.0");
+    assert.equal(healthJson.version, "0.9.0", "health version 0.9.0");
     assert.ok(Number.isInteger(healthJson.uptimeSeconds), "health uptimeSeconds");
     ok(`${mode}: v10 cache policy (SWR+ETag 304 discovery, no-store health/status/402, Vary Accept) + rate-limit headers`);
     // OpenAPI examples + free paths + sample scoring shapes
@@ -1207,7 +1230,7 @@ async function challenge(mode, port) {
       assert.equal(ex.receipt.payTo.toLowerCase(), PAY_TO.toLowerCase(), `v11 sample ${route} receipt.payTo`);
       assert.equal(ex.receipt.networkId, mode === "mainnet" ? "eip155:8453" : "eip155:84532",
         `v11 sample ${route} receipt.networkId`);
-      assert.equal(ex.receipt.serviceVersion, "0.8.0", `v11 sample ${route} receipt.serviceVersion`);
+      assert.equal(ex.receipt.serviceVersion, "0.9.0", `v11 sample ${route} receipt.serviceVersion`);
       assert.equal(ex.receipt.sample, true, `v11 sample ${route} receipt labelled sample`);
       assert.ok(!Number.isNaN(Date.parse(ex.receipt.issuedAt)), `v11 sample ${route} receipt.issuedAt`);
       assert.ok(ex.receipt.input && typeof ex.receipt.input === "object", `v11 sample ${route} receipt.input`);
@@ -1267,7 +1290,10 @@ async function challenge(mode, port) {
     assert.equal(sample.trust_verdict_example.result.domainAuth.score, 100, "sample domainAuth");
     assert.equal(sample.audit_example.audit.agentFileDetails.sitemap.urlCount, 2, "sample sitemap depth");
     assert.equal(sample.audit_example.audit.agentFileDetails.securityTxt.expired, false, "sample security.txt depth");
-    ok(`${mode}: v12 MCP discovery (manifest/tools/list, tools/call payment-required no free exec) + sample domainAuth/agentFileDetails`);
+    assert.equal(sample.audit_example.audit.canonicalHreflang.hreflang.xDefault, true, "v13 sample canonicalHreflang");
+    assert.equal(sample.check_examples.meta.result.canonicalHreflang.canonical.selfReferencing, true, "v13 sample meta canonicalHreflang");
+    assert.equal(sample.audit_example.audit.canonicalHreflang.issues.length, 0, "v13 sample fixture clean");
+    ok(`${mode}: v12 MCP discovery (manifest/tools/list, tools/call payment-required no free exec) + sample domainAuth/agentFileDetails/canonicalHreflang`);
     return terms;
   } finally {
     srv.kill("SIGTERM");

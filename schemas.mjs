@@ -7,7 +7,8 @@
 // guidance + rate_limited/payload_too_large error codes;
 // v11: report_id + receipt on every paid 200 envelope, GET ?url= form;
 // v12: trust domainAuth SPF/DMARC/MX/CAA, audit agentFileDetails
-// sitemap/security.txt depth — compact in-schema, full shape /sample)
+// sitemap/security.txt depth — compact in-schema, full shape /sample;
+// v13: canonicalHreflang consistency on audit+meta, same compact rule)
 // and the /sample fixture examples (test.mjs validates both).
 // Result objects keep additionalProperties open (forward-compatible:
 // new fields may be added without breaking buyers). Input schemas
@@ -65,6 +66,10 @@ const checkBase = { type: "object",
     checks: { type: "array", items: CheckItem }, fixes: strArr, scoring: Scoring,
     fixDetails: { type: "array", items: FixDetail },
     present: { type: "boolean" }, title: { type: ["string", "null"] }, grade,
+    // v13 compact: {canonical:{present,count,resolvedUrl,selfReferencing,
+    // crossHost},hreflang:{present,count,xDefault,selfReferencing,
+    // duplicates,invalid},issues,fixes,notChecked} — full shape /sample
+    canonicalHreflang: { type: "object" },
     // robots check: "no robots.txt" is the real value when the file is absent
     aiCrawlers: { type: "object",
       additionalProperties: { type: "string", enum: ["allowed", "blocked", "no robots.txt"] } } } };
@@ -114,7 +119,7 @@ export const AuditResult = { type: "object",
     // v12 compact (402 header limit): {sitemap:{present,kind,urlCount,
     // lastmodAgeDays,sameHostRatio,issues,fixes}, securityTxt:{present,
     // contact,expires,expired,canonical,issues,fixes}} — see /sample
-    agentFileDetails: { type: "object" },
+    agentFileDetails: { type: "object" }, canonicalHreflang: { type: "object" },
     truncated: { type: "boolean" }, note: { type: "string" } } };
 
 const parts = { type: "object", required: ["meta", "llms", "robots", "headers"],

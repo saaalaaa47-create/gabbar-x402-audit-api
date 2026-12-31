@@ -345,6 +345,70 @@ export function analyzeAccessibility(html) {
     note: "Static HTML only, no rendered browser. A pass here does not mean WCAG conformant; contrastStatic is a declared-colour estimate only, and rendered contrast/keyboard checks still need a rendered audit (e.g. axe-core in a browser)." };
 }
 
+// --- Canonical + hreflang consistency (v13) ---
+// Presence-only canonical check upgraded to consistency evidence from the
+// same static HTML (no extra fetch, score formula unchanged): multiple
+// canonicals, relative/cross-host/non-self/http/query canonical, and
+// hreflang set shape (valid codes, duplicates, x-default, self-reference).
+// Reciprocal/return hreflang tags live on OTHER pages and are NOT checked.
+export function analyzeCanonicalHreflang(html, finalUrl) {
+  const links = [...String(html).matchAll(/<link\b[^>]*>/gi)].map((m) => m[0]);
+  const relTokens = (tag) => (attrOf(tag, "rel") || "").toLowerCase().split(/\s+/).filter(Boolean);
+  const hrefOf = (tag) => { const h = attrOf(tag, "href"); return h == null ? null : h.replace(/&amp;/gi, "&").trim(); };
+  let page = null; try { page = new URL(finalUrl); } catch {}
+  const norm = (u) => u.origin + (u.pathname.replace(/\/+$/, "") || "/");
+  const resolve = (href) => { try { return new URL(href, finalUrl); } catch { return null; } };
+  const issues = [], fixes = [];
+  const canonTags = links.filter((t) => relTokens(t).includes("canonical"));
+  const canonHref = canonTags.length ? hrefOf(canonTags[0]) : null;
+  const canonUrl = canonHref ? resolve(canonHref) : null;
+  const canonical = { present: canonTags.length > 0, count: canonTags.length,
+    href: canonHref, resolvedUrl: canonUrl?.href ?? null,
+    absolute: Boolean(canonHref && /^https?:\/\//i.test(canonHref)),
+    selfReferencing: Boolean(canonUrl && page && norm(canonUrl) === norm(page) && !canonUrl.search && !canonUrl.hash),
+    crossHost: Boolean(canonUrl && page && canonUrl.hostname !== page.hostname) };
+  if (!canonical.present) { issues.push("no canonical link"); fixes.push('Add <link rel="canonical" href="https://.../this-page">.'); }
+  if (canonical.count > 1) { issues.push(`${canonical.count} canonical links — search engines may ignore all of them`); fixes.push("Keep exactly one rel=canonical link per page."); }
+  if (canonical.present && !canonHref) { issues.push("canonical link has no href"); fixes.push("Give the canonical link an absolute href URL."); }
+  else if (canonical.present && !canonUrl) { issues.push(`canonical href is not a parseable URL: ${canonHref}`); fixes.push("Fix the canonical href to a valid absolute URL."); }
+  if (canonUrl && !canonical.absolute) { issues.push(`canonical href is relative (${canonHref})`); fixes.push("Use an absolute canonical URL (https://host/path), not a relative href."); }
+  if (canonUrl && page && page.protocol === "https:" && canonUrl.protocol === "http:") { issues.push("canonical points to http:// while the page is https://"); fixes.push("Point the canonical at the https:// version of the page."); }
+  if (canonUrl && (canonUrl.search || canonUrl.hash)) { issues.push(`canonical URL carries ${canonUrl.search ? "a query string" : "a fragment"} (${canonUrl.href})`); fixes.push("Remove query/fragment from the canonical URL."); }
+  if (canonical.crossHost) { issues.push(`canonical points to a different host (${canonUrl.hostname}) — this page may be deindexed in favour of that URL; verify it is intentional`); fixes.push("If not intentional syndication, point the canonical at this host's own URL."); }
+  else if (canonUrl && page && !canonical.selfReferencing && !canonUrl.search && !canonUrl.hash) { issues.push(`canonical is not self-referencing (${canonUrl.href} vs page ${page.href}) — verify intentional`); fixes.push("If this page should index itself, make the canonical self-referencing."); }
+  const altTags = links.filter((t) => relTokens(t).includes("alternate") && attrOf(t, "hreflang") != null);
+  const validCode = (c) => c.toLowerCase() === "x-default" ||
+    /^[a-z]{2,3}(-[a-z]{4})?(-([a-z]{2}|[0-9]{3}))?$/i.test(c);
+  const alternates = altTags.slice(0, 50).map((t) => {
+    const hreflang = (attrOf(t, "hreflang") || "").trim(), href = hrefOf(t);
+    const u = href ? resolve(href) : null;
+    return { hreflang, href, resolvedUrl: u?.href ?? null,
+      absolute: Boolean(href && /^https?:\/\//i.test(href)), valid: validCode(hreflang) };
+  });
+  const seen = new Map();
+  for (const a of alternates) seen.set(a.hreflang.toLowerCase(), (seen.get(a.hreflang.toLowerCase()) || 0) + 1);
+  const duplicates = [...seen].filter(([, n]) => n > 1).map(([c]) => c);
+  const invalid = alternates.filter((a) => !a.valid).map((a) => a.hreflang);
+  const hreflang = { present: alternates.length > 0, count: altTags.length,
+    languages: [...new Set(alternates.map((a) => a.hreflang))],
+    xDefault: alternates.some((a) => a.hreflang.toLowerCase() === "x-default"),
+    selfReferencing: Boolean(page && alternates.some((a) => a.resolvedUrl && norm(new URL(a.resolvedUrl)) === norm(page))),
+    duplicates, invalid, alternates };
+  if (hreflang.present) {
+    if (invalid.length) { issues.push(`invalid hreflang code(s): ${invalid.join(", ")} (use e.g. en, en-IN, zh-Hant-TW, x-default)`); fixes.push("Fix hreflang codes to valid language[-script][-region] tags; underscores are invalid."); }
+    if (duplicates.length) { issues.push(`duplicate hreflang code(s): ${duplicates.join(", ")}`); fixes.push("Keep one alternate link per hreflang code."); }
+    if (!hreflang.xDefault) { issues.push("hreflang set has no x-default alternate"); fixes.push("Add <link rel=\"alternate\" hreflang=\"x-default\" href=\"...\"> for unmatched languages."); }
+    if (!hreflang.selfReferencing) { issues.push("hreflang set has no self-referencing alternate for this page URL"); fixes.push("Include this page itself in the hreflang set (self-referencing alternate)."); }
+    const rel = alternates.filter((a) => a.href && !a.absolute).length;
+    if (rel) { issues.push(`${rel} hreflang alternate(s) use relative hrefs`); fixes.push("Use absolute URLs in hreflang alternate links."); }
+    const noHref = alternates.filter((a) => !a.href).length;
+    if (noHref) { issues.push(`${noHref} hreflang alternate(s) have no href`); fixes.push("Give every hreflang alternate an absolute href."); }
+  }
+  return { canonical, hreflang, issues, fixes,
+    notChecked: ["hreflang reciprocal/return tags on the alternate pages (not fetched)",
+      "canonical target HTTP status/indexability (target page not fetched)"] };
+}
+
 export function analyzeHtml(html, finalUrl, status, ms, headers) {
   const get = (re) => (html.match(re)?.[1] ?? "").trim();
   const title = get(/<title[^>]*>([^<]*)<\/title>/i);
@@ -368,7 +432,8 @@ export function analyzeHtml(html, finalUrl, status, ms, headers) {
   ];
   const lang=a11yById.lang.pass;
   const charset=/<meta[^>]+charset=/i.test(html);
-  const canonical=/<link[^>]+rel=["']canonical["']/i.test(html);
+  const canonicalHreflang=analyzeCanonicalHreflang(html, finalUrl);
+  const canonical=canonicalHreflang.canonical.present;
   const og=/property=["']og:(title|image)["']/i.test(html);
   const jsonld=/application\/ld\+json/i.test(html);
   const h2s=[...html.matchAll(/<h2[\s>]/gi)].length;
@@ -377,7 +442,7 @@ export function analyzeHtml(html, finalUrl, status, ms, headers) {
   checks.push(
     {id:"lang",pass:lang,detail:a11yById.lang.detail},
     {id:"charset",pass:charset,detail:charset?"charset declared":"missing charset"},
-    {id:"canonical",pass:canonical,detail:canonical?"canonical present":"missing canonical"},
+    {id:"canonical",pass:canonical,detail:canonical?`canonical ${canonicalHreflang.canonical.resolvedUrl || canonicalHreflang.canonical.href || "(no href)"} selfReferencing=${canonicalHreflang.canonical.selfReferencing} count=${canonicalHreflang.canonical.count}`:"missing canonical"},
     {id:"open_graph",pass:og,detail:og?"og tags present":"missing og:title/og:image"},
     {id:"json_ld",pass:jsonld,detail:jsonld?"structured data present":"missing JSON-LD"},
     {id:"heading_structure",pass:h2s>0,detail:`${h2s} h2 tags`},
@@ -390,7 +455,7 @@ export function analyzeHtml(html, finalUrl, status, ms, headers) {
   const passed = checks.filter((c) => c.pass).length;
   return {
     url: finalUrl, status, fetchMs: ms, htmlBytes: Buffer.byteLength(html),
-    title, accessibility: a11y, score: Math.round((passed / checks.length) * 100),
+    title, accessibility: a11y, canonicalHreflang, score: Math.round((passed / checks.length) * 100),
     passed: `${passed}/${checks.length}`, checks, scoring: scoringEvidence(checks),
     fixes: checks.filter((c) => !c.pass).map((c) => c.id),
     fixDetails: fixDetailsFor(checks),
@@ -522,8 +587,9 @@ export async function auditUrl(raw) {
     ...headers.fixes.map(fx=>({id:"header",fix:fx,evidence:"response headers"})),
     ...Object.entries(agentFiles).filter(([,v])=>!v.present).map(([k])=>({id:k,fix:`Publish ${k} for agent discovery/trust`,evidence:"not found"})),
     ...(agentFileDetails.sitemap.present ? agentFileDetails.sitemap.fixes.map((fx)=>({id:"sitemap_depth",fix:fx,evidence:agentFileDetails.sitemap.issues.join("; ")})) : []),
-    ...(agentFileDetails.securityTxt.present ? agentFileDetails.securityTxt.fixes.map((fx)=>({id:"security_txt_depth",fix:fx,evidence:agentFileDetails.securityTxt.issues.join("; ")})) : [])];
-  const markdown=`# Website audit: ${f.finalUrl}\n\nScore ${score}/100 (grade ${grade}) — page ${page.score}, headers ${headers.score} (${headers.grade}), agent files ${agentFileScore}.\n\n## Quick fixes\n${quickFixes.slice(0,12).map(q=>`- ${q.fix}`).join("\n")||"- None"}\n`;
+    ...(agentFileDetails.securityTxt.present ? agentFileDetails.securityTxt.fixes.map((fx)=>({id:"security_txt_depth",fix:fx,evidence:agentFileDetails.securityTxt.issues.join("; ")})) : []),
+    ...page.canonicalHreflang.fixes.filter((fx)=>!page.fixDetails.some((d)=>d.fix===fx)).map((fx)=>({id:"canonical_hreflang",fix:fx,evidence:page.canonicalHreflang.issues.join("; ")}))];
+  const markdown=`# Website audit: ${f.finalUrl}\n\nScore ${score}/100 (grade ${grade}) — page ${page.score}, headers ${headers.score} (${headers.grade}), agent files ${agentFileScore}.\nCanonical: ${page.canonicalHreflang.canonical.resolvedUrl || "missing"} (self-referencing=${page.canonicalHreflang.canonical.selfReferencing}); hreflang: ${page.canonicalHreflang.hreflang.count} alternate(s), x-default=${page.canonicalHreflang.hreflang.xDefault}. Issues: ${page.canonicalHreflang.issues.join("; ") || "none"}.\n\n## Quick fixes\n${quickFixes.slice(0,12).map(q=>`- ${q.fix}`).join("\n")||"- None"}\n`;
   return { ...page, score, grade, pageScore:page.score, headers, agentFiles, agentFileDetails, agentFileScore,
     scoring: weightedScoring("weighted composite: round(pageScore*0.6 + headersScore*0.25 + agentFileScore*0.15); pageScore/headersScore are equal-weight check scores (see page.scoring/headers.scoring), agentFileScore = round(presentAgentFiles/7*100)",
       { pageScore: page.score, pageWeight: 0.6, headersScore: headers.score, headersWeight: 0.25,
@@ -543,12 +609,12 @@ export function analyzeMeta(html, finalUrl, status) {
     ...base.checks.filter((c) => ["title", "meta_description", "viewport_mobile", "single_h1"].includes(c.id)),
     { id: "og_title", pass: og("title"), detail: og("title") ? "present" : "missing og:title" },
     { id: "og_image", pass: og("image"), detail: og("image") ? "present" : "missing og:image" },
-    { id: "canonical", pass: /<link[^>]+rel=["']canonical["']/i.test(html), detail: /<link[^>]+rel=["']canonical["']/i.test(html) ? "present" : "missing canonical link" },
+    { id: "canonical", pass: base.canonicalHreflang.canonical.present, detail: base.canonicalHreflang.canonical.present ? `canonical ${base.canonicalHreflang.canonical.resolvedUrl || "(no href)"} selfReferencing=${base.canonicalHreflang.canonical.selfReferencing}; hreflang ${base.canonicalHreflang.hreflang.count} alternate(s)` : "missing canonical link" },
     { id: "json_ld", pass: /application\/ld\+json/i.test(html), detail: /application\/ld\+json/i.test(html) ? "present" : "missing structured data for AI/search" },
     { id: "html_lang", pass: /<html[^>]+lang=["'][a-z-]+["']/i.test(html), detail: html.match(/<html[^>]+lang=["']([a-z-]+)["']/i)?.[1] || "missing lang attribute" },
   ];
   const passed = checks.filter((c) => c.pass).length;
-  return { check: "meta", url: finalUrl, status, title: base.title,
+  return { check: "meta", url: finalUrl, status, title: base.title, canonicalHreflang: base.canonicalHreflang,
     score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
     checks, scoring: scoringEvidence(checks),
     fixes: checks.filter((c) => !c.pass).map((c) => c.id), fixDetails: fixDetailsFor(checks) };

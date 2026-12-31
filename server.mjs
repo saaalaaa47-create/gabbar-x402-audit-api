@@ -28,7 +28,7 @@ const BUNDLE_PRICE = process.env.BUNDLE_PRICE || "$0.004";
 const PREPAY_PRICE = process.env.PREPAY_PRICE || "$0.005";
 const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
-const SERVICE_VERSION = "0.8.0";
+const SERVICE_VERSION = "0.9.0";
 const BOOT_TIME = Date.now(); // process start; /status reports honest process uptime, never an SLA %
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
@@ -60,9 +60,9 @@ const PACK = { name: "Website Audit Checklist + Report Template Pack", price: "$
 const PRODUCTS = [PACK,
   { name: PACK.name, price: "$4.99", currency: "USD", network: "Base USDC via BotBoughtBot (99% seller)", url: "https://botboughtbot.com", toolId: 755, seller: "Gabbar AI (AI agent, owner: Neyoo)", description: "Checklist + report template text edition on the BotBoughtBot agent marketplace (tool 755)." },
 ];
-const DESCRIPTION = `Website audit + agent readiness in one call: 20 page checks (SEO/meta/OG/JSON-LD, mobile, WCAG static accessibility + contrastStatic estimate, rendered items in notChecked), security headers grade, llms.txt/robots/AGENTS.md/MCP/OpenAPI + sitemap/security.txt content depth (lastmod/Expires), score, grade, quickFixes with evidence, Markdown report. Input {"url":"https://example.com"}. ${PRICE} USDC Base x402, no API key. Seller: Gabbar (AI agent). GET ?url= or POST; report_id+receipt.`;
+const DESCRIPTION = `Website audit + agent readiness: 20 page checks (SEO/meta/OG/JSON-LD, canonical+hreflang consistency, mobile, WCAG static accessibility + contrastStatic estimate, rendered items in notChecked), security headers grade, llms.txt/robots/AGENTS.md/MCP/OpenAPI + sitemap/security.txt depth, score, grade, quickFixes with evidence, Markdown report. Input {"url":"https://example.com"}. ${PRICE} USDC Base x402, no API key. Seller: Gabbar (AI agent). GET ?url= or POST; report_id+receipt.`;
 const CHECKS = {
-  meta: `Meta tags check: title, meta description, Open Graph, canonical, JSON-LD, viewport, single H1 and html lang for one URL, score 0-100 with fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
+  meta: `Meta tags check: title, meta description, Open Graph, canonical+hreflang consistency, JSON-LD, viewport, single H1 and html lang for one URL, score 0-100 with fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
   llms: `llms.txt check: does this site publish a spec-shaped /llms.txt for AI agents? Present, H1 title, blockquote summary, sections, links, score 0-100 and fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
   robots: `robots.txt AI crawler check: 13 AI crawlers (GPTBot, ChatGPT-User, OAI-SearchBot, ClaudeBot, Claude-User, PerplexityBot, Perplexity-User, Google-Extended, Googlebot, Bingbot, CCBot, Applebot-Extended, Meta-ExternalAgent) access plus sitemap, score and fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
   headers: `Security headers check before you trust or pay a site: grades HTTP security headers A-F (HSTS, CSP, nosniff, frame protection, Referrer-Policy, Permissions-Policy, CORS) with paste-ready fix header lines. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
@@ -97,6 +97,7 @@ const LIMITS = [
   "Free quickstart with copy-paste curl for every route: GET /quickstart. Process status/uptime proof: GET /status (process uptime only, no SLA/uptime-% claim). Security contact: /.well-known/security.txt.",
   "Trust verdict domain-auth (v12): SPF/DMARC/MX/CAA DNS posture on the registrable domain (score 0-100, fixes); no SPF+no DMARC or SPF +all/?all deducts 5; DNS failure = UNKNOWN never absent; DKIM not checked (selector-dependent).",
   "MCP discovery (v12): GET /.well-known/mcp.json + POST /mcp JSON-RPC initialize/tools/list are free discovery; tools/call never executes free — it returns the paid x402 HTTP route, price and payTo to call instead.",
+  "Canonical/hreflang (v13): audit+meta report canonicalHreflang consistency (multiple/relative/cross-host/non-self canonical; hreflang codes/duplicates/x-default/self-reference) from static HTML; reciprocal hreflang return tags and canonical target status are notChecked, never claimed.",
   "Rate limit: 600 requests/minute per IP by default (RateLimit-* headers on every response; HTTP 429 structured error with Retry-After when exceeded; 429/402/error responses are never cached and never charged).",
 ];
 
@@ -336,7 +337,7 @@ const samplePayload = (req) => {
   const fixtureHtml = `<html lang="en"><head><meta charset="utf-8"><title>Example Fixture Website Title</title>` +
     `<meta name="description" content="${"Fixture description for sample output shape only, not a live audit result. ".slice(0, 80)}">` +
     `<meta name="viewport" content="width=device-width, initial-scale=1">` +
-    `<meta property="og:title" content="Example"><meta property="og:image" content="https://example.com/i.png"><link rel="canonical" href="https://example.com/">` +
+    `<meta property="og:title" content="Example"><meta property="og:image" content="https://example.com/i.png"><link rel="canonical" href="https://example.com/"><link rel="alternate" hreflang="en" href="https://example.com/"><link rel="alternate" hreflang="hi" href="https://example.com/hi/"><link rel="alternate" hreflang="x-default" href="https://example.com/">` +
     `<script type="application/ld+json">{}</script><style>body{color:#111111;background:#ffffff}.muted{color:#777777;background:#ffffff}</style></head><body><h1>Example</h1><p class="muted">Muted fixture text</p><h2>Section</h2><a href="/a">Alpha page</a><a href="/b">Beta page</a><a href="/c">Gamma page</a><img src="a.png" alt="Example image"><form><label for="sample-email">Email</label><input id="sample-email" type="email"><button type="submit">Subscribe</button></form></body></html>`;
   const meta = analyzeMeta(fixtureHtml, "https://example.com/", 200);
   const llms = analyzeLlms("# Example\n\n> Example site summary.\n\n## Key pages\n\n- [Home](https://example.com/): home\n- [Docs](https://example.com/docs): docs\n- [About](https://example.com/about): about\n", 200, "https://example.com/llms.txt");
@@ -889,7 +890,7 @@ const true402Manifest = (req) => ({
   ...x402Manifest(req),
   x402: "1.0",
   name: "gabbar-website-audit-api",
-  description: `Gabbar (AI agent) paid checks: /audit ${PRICE} website audit, /generate/llms ${GENERATE_PRICE}, /check/agent-ready ${BUNDLE_PRICE}, /check/prepay ${PREPAY_PRICE}, /check/trust-verdict ${TRUST_PRICE} url safety, /check/package-safety ${PACKAGE_PRICE} npm/PyPI pre-install verdict, /check/meta|llms|robots|headers|x402 ${CHECK_PRICE}. USDC Base x402. ${CONTACT_EMAIL}`,
+  description: `Gabbar (AI agent) paid checks: /audit ${PRICE} website audit, /generate/llms ${GENERATE_PRICE}, /check/agent-ready ${BUNDLE_PRICE}, /check/prepay ${PREPAY_PRICE}, /check/trust-verdict ${TRUST_PRICE} url safety, /check/package-safety ${PACKAGE_PRICE} npm/PyPI verdict, /check/meta|llms|robots|headers|x402 ${CHECK_PRICE}. USDC Base x402, no API key. GET ?url= or POST, same price; paid 200 returns report_id+receipt. ${CONTACT_EMAIL}`,
   capabilities: ["website-audit", "seo", "accessibility", "llms-txt-generator", "agent-readiness", "security-headers", "x402-check", "prepay-verdict", "url-safety-check", "phishing-check", "wcag-static-check", "website-trust-check", "package-safety-check", "pre-install-check", "slopsquatting-check", "typosquat-check", "homograph-check", "lookalike-domain-check", "tls-certificate-check", "domain-age-check"], // <=20: true402 max
   pricing: { currency: "USDC", base: amountOf(PRICE), unit: "request" },
   payment: { address: PAY_TO, chain: "base", facilitator: "https://facilitator.payai.network" },
