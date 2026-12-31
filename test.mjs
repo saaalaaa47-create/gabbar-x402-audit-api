@@ -746,7 +746,7 @@ assertSchema(GenerateResult, { generate: "llms.txt", url: "https://example.com/"
 const fixtureReceipt = { report_id: "11111111-1111-4111-8111-111111111111",
   route: "POST /check/meta", method: "POST", price: "$0.002", priceUsdc: "0.002",
   amountAtomic: "2000", currency: "USDC", network: "Base mainnet", networkId: "eip155:8453",
-  payTo: PAY_TO, serviceVersion: "0.14.0", issuedAt: "2026-12-31T00:00:00.000Z",
+  payTo: PAY_TO, serviceVersion: "0.15.0", issuedAt: "2026-12-31T00:00:00.000Z",
   requestId: "fixture", input: { url: "https://example.com" }, sample: true,
   note: "Report reference; settlement proof is the x402 payment-response header." };
 assertSchema(Receipt, fixtureReceipt, "Receipt fixture");
@@ -801,7 +801,7 @@ async function challenge(mode, port) {
     assert.equal(String(accept.amount), "10000"); // $0.01 USDC, 6 decimals
     ok(`${mode}: unpaid POST /audit -> 402, payTo=Gabbar, amount=10000 ($0.01), network=${accept.network}`);
     assert.ok(terms.extensions?.bazaar?.info?.input?.body?.url, "bazaar discovery extension declared");
-    ok(`${mode}: 402 carries extensions.bazaar (input example + schema)`);
+    ok(`${mode}: 402 carries extensions.bazaar (input example + compact output example, v19 slim)`);
     const body402 = await res.clone().json();
     assert.equal(body402.x402Version, 2, "402 body x402Version");
     assert.equal(String(body402.accepts?.[0]?.amount), "10000", "402 body accepts[] amount");
@@ -898,6 +898,59 @@ async function challenge(mode, port) {
     assert.equal((await fetch(`http://localhost:${port}/check/package-safety`)).status, 402, "GET package probe 402");
     assert.equal((await fetch(`http://localhost:${port}/check/package-safety`, { method: "HEAD" })).status, 402, "HEAD package probe 402");
     ok(`${mode}: POST /check/package-safety unpaid -> 402 amount=5000 ($0.005), bazaar declared, GET/HEAD probes 402`);
+    // v19 slim 402: every paid route challenge body <=3072 bytes and
+    // PAYMENT-REQUIRED header <=4096 chars (v18: /audit 9338/12452,
+    // /check/agent-ready 11494/15328 — dropped a python-urllib client;
+    // >8KB headers also break common proxy/client header limits).
+    // Bazaar input + compact output example kept, full output schema
+    // NOT in the challenge (still in OpenAPI/manifest, checked below);
+    // amounts/payTo unchanged on all 11 routes.
+    const slimRoutes = [["/audit","10000"],["/check/meta","2000"],["/check/llms","2000"],
+      ["/check/robots","2000"],["/check/headers","2000"],["/check/x402","2000"],
+      ["/check/agent-ready","4000"],["/check/trust-verdict","5000"],["/generate/llms","5000"],
+      ["/check/prepay","5000"],["/check/package-safety","5000"]];
+    let maxBody = 0, maxHdr = 0;
+    for (const [path, amount] of slimRoutes) {
+      const body = path === "/check/package-safety"
+        ? { ecosystem: "npm", name: "express" } : { url: "https://example.com" };
+      const r = await fetch(`http://localhost:${port}${path}`, { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal(r.status, 402, `v19 slim ${path} expected 402 got ${r.status}`);
+      const text = await r.text();
+      const hdr = r.headers.get("payment-required") || "";
+      maxBody = Math.max(maxBody, Buffer.byteLength(text));
+      maxHdr = Math.max(maxHdr, hdr.length);
+      assert.ok(Buffer.byteLength(text) <= 3072, `v19 slim ${path} body ${Buffer.byteLength(text)}B <= 3072B`);
+      assert.ok(hdr.length <= 4096, `v19 slim ${path} header ${hdr.length} chars <= 4096`);
+      const terms = JSON.parse(Buffer.from(hdr, "base64").toString("utf8"));
+      assert.equal(String(terms.accepts?.[0]?.amount), amount, `v19 slim ${path} amount unchanged`);
+      assert.equal((terms.accepts?.[0]?.payTo || "").toLowerCase(), PAY_TO.toLowerCase(), `v19 slim ${path} payTo unchanged`);
+      assert.ok(terms.extensions?.bazaar?.info?.input?.body, `v19 slim ${path} bazaar input kept`);
+      assert.equal(terms.extensions?.bazaar?.info?.output?.example?.ok, true, `v19 slim ${path} compact output example kept`);
+      assert.equal(terms.extensions?.bazaar?.info?.output?.schema, undefined, `v19 slim ${path} no full output schema in challenge`);
+      const bodyJson = JSON.parse(text);
+      assert.equal(String(bodyJson.accepts?.[0]?.amount), amount, `v19 slim ${path} body amount mirrors header`);
+    }
+    // Fragile-client proof: raw HTTP client capped at an 8KB header
+    // buffer (v18 audit/agent-ready headers were 12.4KB/15.3KB) must
+    // receive a clean 402 + PAYMENT-REQUIRED on the two routes that
+    // dropped python-urllib live.
+    for (const path of ["/audit", "/check/agent-ready"]) {
+      const raw = await new Promise((resolve, reject) => {
+        const req = http.request({ host: "localhost", port, path, method: "POST",
+          maxHeaderSize: 8192, headers: { "content-type": "application/json" } }, (res) => {
+          let data = ""; res.on("data", (c) => { data += c; });
+          res.on("end", () => resolve({ status: res.statusCode,
+            hdr: res.headers["payment-required"] || "", bytes: Buffer.byteLength(data) }));
+        });
+        req.on("error", reject);
+        req.end(JSON.stringify({ url: "https://example.com" }));
+      });
+      assert.equal(raw.status, 402, `v19 8KB-header client ${path} clean 402`);
+      assert.ok(raw.hdr && raw.hdr.length <= 4096, `v19 8KB-header client ${path} header fits`);
+      assert.ok(raw.bytes <= 3072, `v19 8KB-header client ${path} body fits`);
+    }
+    ok(`${mode}: v19 slim 402 all 11 routes body<=3072B header<=4096 (max ${maxBody}B/${maxHdr}), amounts/payTo unchanged, bazaar input+compact example kept, 8KB-header client clean on /audit+/check/agent-ready`);
     for (const path of ["/openapi.json", "/.well-known/x402", "/.well-known/x402-service.json", "/llms.txt", "/agent.json", "/.well-known/agent.json"]) {
       const doc = await fetch(`http://localhost:${port}${path}`);
       assert.equal(doc.status, 200, `${path} expected 200 got ${doc.status}`);
@@ -1039,7 +1092,7 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
-    assert.equal(sample.version, "0.14.0", "sample version 0.14.0");
+    assert.equal(sample.version, "0.15.0", "sample version 0.15.0");
     assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
       "sample contrastStatic not rendered");
     assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
@@ -1069,7 +1122,7 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.14.0", "openapi version");
+    assert.equal(openapi.info.version, "0.15.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
@@ -1119,11 +1172,10 @@ async function challenge(mode, port) {
       const r = await fetch(`http://localhost:${port}${path}`, { method: "POST",
         headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       assert.equal(r.status, 402, `${label} unpaid 402`);
-      const b = (await r.json()).extensions?.bazaar;
-      assert.ok(b?.info?.output?.example, `${label} bazaar output example`);
-      const outSchema = b.schema?.properties?.output?.properties?.example;
-      assert.ok(outSchema?.required?.includes("ok"), `${label} bazaar output.schema declared`);
-      assertSchema(outSchema, b.info.output.example, `${label} bazaar example vs its schema`);
+      const raw = await r.text();
+      assert.ok(raw.length < 4000, `${label} slim 402 body ${raw.length}B < 4000 (v19)`);
+      const b = JSON.parse(raw).extensions?.bazaar;
+      assert.ok(b?.info?.output?.example?.ok, `${label} bazaar compact output example`);
       assert.ok(b.schema?.properties?.input?.properties?.body?.required?.length,
         `${label} bazaar input schema`);
       return b;
@@ -1135,7 +1187,7 @@ async function challenge(mode, port) {
     await bazaarCheck("/check/trust-verdict", { url: "https://example.com" }, "trust");
     await bazaarCheck("/check/package-safety", { ecosystem: "npm", name: "express" }, "package");
     await bazaarCheck("/generate/llms", { url: "https://example.com" }, "generate");
-    ok(`${mode}: bazaar output.schema+complete example on paid 402s (audit/x402/trust/package/generate)`);
+    ok(`${mode}: bazaar slim compact example + body<4KB on paid 402s (audit/x402/trust/package/generate)`);
     // validation-before-payment hybrid + structured errors (probe-compatible)
     const post = (path, body, headers = {}) => fetch(`http://localhost:${port}${path}`,
       { method: "POST", headers: { "content-type": "application/json", ...headers },
@@ -1185,7 +1237,7 @@ async function challenge(mode, port) {
     assert.equal(st.status, 200, "status 200");
     assert.equal(st.headers.get("cache-control"), "no-store", "status never cached");
     const stJson = await st.json();
-    assert.equal(stJson.version, "0.14.0", "status version");
+    assert.equal(stJson.version, "0.15.0", "status version");
     assert.equal(stJson.paidRoutes, 11, "status paidRoutes 11 (no new paid route)");
     assert.equal(stJson.payTo.toLowerCase(), PAY_TO.toLowerCase(), "status payTo unchanged");
     assert.ok(Number.isInteger(stJson.uptimeSeconds) && stJson.uptimeSeconds >= 0, "status process uptime");
@@ -1212,7 +1264,7 @@ async function challenge(mode, port) {
     const sp = await fetch(`http://localhost:${port}/sponsor`);
     assert.equal(sp.status, 200, "sponsor free 200 (never 402)");
     const spJson = await sp.json();
-    assert.equal(spJson.version, "0.14.0", "sponsor version");
+    assert.equal(spJson.version, "0.15.0", "sponsor version");
     assert.equal(spJson.free, true, "sponsor endpoint free");
     assert.equal(spJson.company.name, "Someta Visual", "sponsor company name");
     assert.equal(spJson.company.founder, "Neyoo", "sponsor founder");
@@ -1254,7 +1306,7 @@ async function challenge(mode, port) {
     const healthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(healthRes.headers.get("cache-control"), "no-store", "health never cached");
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.version, "0.14.0", "health version 0.14.0");
+    assert.equal(healthJson.version, "0.15.0", "health version 0.15.0");
     assert.ok(Number.isInteger(healthJson.uptimeSeconds), "health uptimeSeconds");
     ok(`${mode}: v10 cache policy (SWR+ETag 304 discovery, no-store health/status/402, Vary Accept) + rate-limit headers`);
     // OpenAPI examples + free paths + sample scoring shapes
@@ -1366,7 +1418,7 @@ async function challenge(mode, port) {
       assert.equal(ex.receipt.payTo.toLowerCase(), PAY_TO.toLowerCase(), `v11 sample ${route} receipt.payTo`);
       assert.equal(ex.receipt.networkId, mode === "mainnet" ? "eip155:8453" : "eip155:84532",
         `v11 sample ${route} receipt.networkId`);
-      assert.equal(ex.receipt.serviceVersion, "0.14.0", `v11 sample ${route} receipt.serviceVersion`);
+      assert.equal(ex.receipt.serviceVersion, "0.15.0", `v11 sample ${route} receipt.serviceVersion`);
       assert.equal(ex.receipt.sample, true, `v11 sample ${route} receipt labelled sample`);
       assert.ok(!Number.isNaN(Date.parse(ex.receipt.issuedAt)), `v11 sample ${route} receipt.issuedAt`);
       assert.ok(ex.receipt.input && typeof ex.receipt.input === "object", `v11 sample ${route} receipt.input`);

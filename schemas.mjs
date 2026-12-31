@@ -1,6 +1,7 @@
 // schemas.mjs — input/output JSON Schemas for the 11 paid routes.
-// Used by: OpenAPI components, bazaar discovery output.schema, x402
-// manifest inputSchema/outputSchema. Shapes verified against the real
+// Used by: OpenAPI components and x402 manifest inputSchema/outputSchema.
+// (v19: full output schemas no longer ride inside the 402 bazaar
+// extension — compact output example only there; see server.mjs.) Shapes verified against the real
 // analyzers in audit.mjs (v8: two blocklists + lookalike/TLS/domain-age;
 // v9: 196-brand corpus, TLS presented chain, static contrast estimate;
 // v10: deterministic scoring evidence on every paid result, retry
@@ -155,9 +156,9 @@ export const AgentReadyResult = { type: "object",
     score, grade, verdict: { type: "string" }, parts, fixes: strArr, scoring: Scoring,
     quickFixes: { type: "array", items: QuickFix }, markdown: { type: "string" } } };
 
-// Compact on purpose: these schemas ride inside the bazaar 402
-// PAYMENT-REQUIRED header, which has a hard size limit. Optional
-// fields beyond those listed are still returned (see /sample).
+// Compact on purpose (pre-v19 these rode inside the bazaar 402 header;
+// now served via OpenAPI/manifest only). Optional fields beyond those
+// listed are still returned (see /sample).
 const phishingSource = { type: "object", required: ["name", "url", "status", "listed"],
   properties: { name: { type: "string" }, url: { type: "string" },
     status: { type: "string", enum: ["listed", "not_listed", "unknown"] },

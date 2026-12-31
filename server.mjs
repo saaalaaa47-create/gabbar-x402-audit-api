@@ -28,7 +28,7 @@ const BUNDLE_PRICE = process.env.BUNDLE_PRICE || "$0.004";
 const PREPAY_PRICE = process.env.PREPAY_PRICE || "$0.005";
 const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
-const SERVICE_VERSION = "0.14.0";
+const SERVICE_VERSION = "0.15.0";
 const BOOT_TIME = Date.now(); // process start; /status reports honest process uptime, never an SLA %
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
@@ -103,7 +103,7 @@ const LIMITS = [
   "Every paid 200 returns report_id (also X-Report-Id header and inside result/audit) plus receipt {report_id,route,method,price,priceUsdc,amountAtomic,currency,network,networkId,payTo,serviceVersion,issuedAt,requestId,input}; the receipt is a server reference for the report, not an on-chain tx hash — settlement proof is the x402 payment-response header.",
   "Judge the free /sample output shape and /pricing before paying; per-call payment is final once settled on-chain.",
   "Invalid input is rejected before payment verification when a payment header is present (POST body or GET query); settlement happens only after a successful 200 — error responses (400/422/502/504) are never settled/charged. Empty-body unpaid POST, input-less GET and HEAD probes still return 402 terms for discovery.",
-  "Output JSON Schemas for every paid route: /openapi.json#/components/schemas (also declared in each 402 bazaar discovery extension).",
+  "Output JSON Schemas for every paid route: /openapi.json#/components/schemas and /.well-known/x402 resources[].outputSchema; exact full output shapes at /sample. The 402 bazaar extension carries input + a compact output example only (v19 slim challenge).",
   "Every paid score ships deterministic scoring evidence (scoring.method/components/failedChecks) so the score can be recomputed exactly; same input, same score.",
   "Free quickstart with copy-paste curl for every route: GET /quickstart. Process status/uptime proof: GET /status (process uptime only, no SLA/uptime-% claim). Security contact: /.well-known/security.txt.",
   "Trust verdict domain-auth (v12): SPF/DMARC/MX/CAA DNS posture on the registrable domain (score 0-100, fixes); no SPF+no DMARC or SPF +all/?all deducts 5; DNS failure = UNKNOWN never absent; DKIM not checked (selector-dependent).",
@@ -113,6 +113,7 @@ const LIMITS = [
   "Sponsor (v15/v16): GET /sponsor is free Someta Visual company/sponsor info (trading name, not yet a registered company; company website https://profound-kashata-dfe154.netlify.app/). A voluntary USDC tip to payTo buys no equity, token, revenue share, audit result or ranking; paid routes still charge per call.",
   "Indexability (v16): audit+meta report indexability (meta robots + X-Robots-Tag incl. bot-prefixed rules; noindex/none/nofollow/conflicts/duplicates) from static HTML + fetched headers; score formula unchanged (noindex often intentional, surfaced as evidence+fix). robots.txt crawl blocking, JS-injected meta and canonical-target indexability are notChecked, never claimed.",
   "x402/prepay multi-option terms (v18): every accepts[] option of the target endpoint is evaluated, not only the first; the reported terms are the cheapest pay-safe candidate (exact scheme + known EVM USDC asset + valid payTo), all options are listed in terms.options with optionWarnings (differing payTo/prices, unknown options), and header/body agreement is checked over all options. Unknown-network/non-EVM options are listed unpriced (priceUsd null) and are notChecked, never claimed safe; facilitator settlement is not probed (unpaid probe only).",
+  "Slim 402 challenge (v19): the bazaar extension in each 402 carries the input example/schema + a compact output envelope example only, so fragile clients are not dropped by multi-KB challenge bodies/headers; full output schemas stay in /openapi.json + /.well-known/x402 and exact shapes in /sample. Prices/payTo/routes unchanged.",
   "Rate limit: 600 requests/minute per IP by default (RateLimit-* headers on every response; HTTP 429 structured error with Retry-After when exceeded; 429/402/error responses are never cached and never charged).",
 ];
 
@@ -1122,29 +1123,25 @@ app.post("/mcp", (req, res) => {
   return fail(-32601, `Method not found: ${body.method} (supported: initialize, ping, tools/list, tools/call)`);
 });
 
-// Bazaar output examples: trimmed but COMPLETE (every required key of the
-// declared output.schema present; test.mjs validates example vs schema).
+// Bazaar discovery (v19 slim 402): input example + inputSchema kept, but
+// the output declaration is a COMPACT envelope example only — no full
+// output.schema and no complete output example inside the 402 challenge.
+// Evidence (1 Jan 2027): v18 /audit + /check/agent-ready 402 bodies were
+// 9,338 / 11,494 bytes (PAYMENT-REQUIRED header 12,452 / 15,328 base64
+// chars) and dropped a python-urllib client twice; bazaar payload was
+// 8,074 / 10,356 of those bytes (generated bazaar.schema + full example).
+// @x402/extensions types make output/example/schema all optional, so this
+// stays spec-valid and bazaar-discoverable (input, description,
+// serviceName/tags/icon unchanged). Full output JSON Schemas remain at
+// /openapi.json#/components/schemas and in /.well-known/x402
+// resources[].outputSchema; exact full output shapes remain at /sample.
+// Prices, payTo, routes and payment verification are unchanged.
 const EX_REPORT_ID = "11111111-1111-4111-8111-111111111111";
-// Compact example receipt (402 header limit): optional priceUsdc/network/
-// serviceVersion omitted here, present on real + /sample receipts.
-const exReceipt = (route, price, input) => ({ report_id: EX_REPORT_ID, route, method: "POST",
-  price, amountAtomic: atomicOf(price), currency: "USDC", networkId: cfg.network,
-  payTo: PAY_TO, issuedAt: "2026-12-31T00:00:00.000Z", requestId: "example", input,
-  sample: true, note: "Example receipt; settlement proof is the x402 payment-response header." });
-const exCheck = (check, extra = {}) => ({ check, url: "https://www.wikipedia.org", status: 200,
-  score: 82, passed: "7/8", checks: [{ id: "title", pass: true, detail: "present" }],
-  fixes: [], fixDetails: [], ...extra });
-const exParts = () => ({ meta: exCheck("meta"), llms: exCheck("llms", { present: true }),
-  robots: exCheck("robots", { present: true, aiCrawlers: { GPTBot: "allowed" } }),
-  headers: exCheck("headers", { grade: "B" }) });
-const exX402 = { check: "x402", url: "https://example.com/paid", probeMethod: "POST", status: 402,
-  is402: true, score: 91, passed: "10/11",
-  verdict: "terms look pay-safe (still verify deliverable/reputation)",
-  terms: { x402Version: 2, scheme: "exact", network: "eip155:8453",
-    asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", payTo: PAY_TO, amount: "5000",
-    priceUsd: 0.005, maxTimeoutSeconds: 300, resource: "https://example.com/paid",
-    description: "example paid route", acceptsCount: 1 },
-  checks: [{ id: "status_402", pass: true, detail: "HTTP 402 on unpaid POST probe" }], warnings: [] };
+const exOut = (key, route, price, summary) => ({ ok: true, report_id: EX_REPORT_ID,
+  receipt: { report_id: EX_REPORT_ID, route, method: "POST", price,
+    amountAtomic: atomicOf(price), currency: "USDC", networkId: cfg.network,
+    payTo: PAY_TO, sample: true },
+  [key]: { report_id: EX_REPORT_ID, ...summary } });
 
 const auditRoute = { ...META.audit,
   accepts: [{ scheme: "exact", price: PRICE, network: cfg.network, payTo: PAY_TO }],
@@ -1154,23 +1151,8 @@ const auditRoute = { ...META.audit,
     bodyType: "json",
     input: { url: "https://www.wikipedia.org" },
     inputSchema: UrlInput,
-    output: { schema: wrap("audit", AuditResult),
-      example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt("POST /audit", PRICE, { url: "https://www.wikipedia.org" }), audit: { report_id: EX_REPORT_ID, url: "https://www.wikipedia.org", status: 200, fetchMs: 300,
-        htmlBytes: 50000, title: "Wikipedia", score: 82, grade: "B", pageScore: 88,
-        agentFileScore: 57, passed: "18/20",
-        checks: [{ id: "title", pass: true, detail: "present" }], fixes: [], fixDetails: [],
-        quickFixes: [{ id: "llmsTxt", fix: "Publish llmsTxt", evidence: "not found" }],
-        markdown: "# Website audit: https://www.wikipedia.org\n\nScore 82/100 (grade B).",
-        headers: exCheck("headers", { grade: "B" }),
-        accessibility: { standard: "WCAG 2.2 static-HTML subset (not a conformance claim)",
-          score: 100, passed: "6/6",
-          checks: [{ id: "img_alt", wcag: "1.1.1 Non-text Content (A)", pass: true, detail: "0/1 images missing alt" }],
-          contrastStatic: { status: "static_pairs_estimated", renderedContrastChecked: false,
-            pairsChecked: 2, failingAaNormal: 1, worstRatio: 4.48 },
-          notChecked: ["1.4.3 Contrast (Minimum) rendered — only a static declared-colour estimate (contrastStatic); rendered contrast NOT checked"],
-          note: "Static HTML only, no rendered browser; contrastStatic is not rendered contrast." },
-        agentFiles: { llmsTxt: { present: true, status: 200, bytes: 420 } },
-        truncated: false, note: "Static HTML/headers only, not a pentest." } } },
+    output: { example: exOut("audit", "POST /audit", PRICE,
+      { url: "https://www.wikipedia.org", score: 82, grade: "B", passed: "18/20", quickFixes: [] }) },
   }),
 };
 
@@ -1186,12 +1168,11 @@ const checkRoute = (desc, key) => ({ ...(META[key]||{}),
     bodyType: "json",
     input: { url: "https://www.wikipedia.org" },
     inputSchema: key === "x402" ? UrlMethodInput : UrlInput,
-    output: key === "x402"
-      ? { schema: wrap("result", X402Result), example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt(`POST /check/${key}`, CHECK_PRICE, { url: "https://www.wikipedia.org" }), result: { report_id: EX_REPORT_ID, ...exX402 } } }
-      : { schema: wrap("result", CheckResult), example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt(`POST /check/${key}`, CHECK_PRICE, { url: "https://www.wikipedia.org" }), result: { report_id: EX_REPORT_ID, ...exCheck(key,
-          key === "headers" ? { grade: "B" } : key === "robots"
-            ? { present: true, aiCrawlers: { GPTBot: "allowed" } }
-            : key === "llms" ? { present: true } : { title: "Wikipedia" }) } } },
+    output: { example: exOut("result", `POST /check/${key}`, CHECK_PRICE,
+      key === "x402"
+        ? { check: "x402", url: "https://example.com/paid", is402: true, score: 91,
+            verdict: "terms look pay-safe (still verify deliverable/reputation)", warnings: [] }
+        : { check: key, url: "https://www.wikipedia.org", score: 82, passed: "7/8", fixes: [] }) },
   }),
 });
 const generateRoute = { ...META.generate,
@@ -1199,13 +1180,9 @@ const generateRoute = { ...META.generate,
   description: GENERATE_DESC, mimeType: "application/json",
   extensions: declareDiscoveryExtension({ bodyType: "json", input: { url: "https://www.wikipedia.org" },
     inputSchema: UrlInput,
-    output: { schema: wrap("result", GenerateResult),
-      example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt("POST /generate/llms", GENERATE_PRICE, { url: "https://www.wikipedia.org" }), result: { report_id: EX_REPORT_ID, generate: "llms.txt", url: "https://www.wikipedia.org/",
-        title: "Wikipedia", pagesUsed: 3, sitemapUrls: 0, sitemapPresent: true,
-        robotsPresent: true, existingScore: 80, existingPresent: true,
-        install: "Save llmsTxt as /llms.txt at site root (text/plain, UTF-8).",
-        llmsTxt: "# Wikipedia\n\n> Example summary.\n\n## Key pages\n\n- [Home](https://www.wikipedia.org/): home\n",
-        generatedScore: 100 } } } }),
+    output: { example: exOut("result", "POST /generate/llms", GENERATE_PRICE,
+      { generate: "llms.txt", url: "https://www.wikipedia.org/", title: "Wikipedia",
+        generatedScore: 100, llmsTxt: "# Wikipedia\n\n> Example summary.\n" }) } }),
 };
 const { extensions: _gb, ...generateProbe } = generateRoute;
 const bundleRoute = { ...META.agentReady,
@@ -1213,13 +1190,9 @@ const bundleRoute = { ...META.agentReady,
   description: BUNDLE_DESC, mimeType: "application/json",
   extensions: declareDiscoveryExtension({ bodyType: "json", input: { url: "https://www.wikipedia.org" },
     inputSchema: UrlInput,
-    output: { schema: wrap("result", AgentReadyResult),
-      example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt("POST /check/agent-ready", BUNDLE_PRICE, { url: "https://www.wikipedia.org" }), result: { report_id: EX_REPORT_ID, check: "agent-ready", url: "https://www.wikipedia.org/",
-        requestedUrl: "https://www.wikipedia.org/", redirectChain: [], redirectHops: 0,
-        crossHostRedirect: false, score: 82, grade: "B",
-        verdict: "agent-ready: AI crawlers/agents can read and trust this site",
-        parts: exParts(), fixes: [], quickFixes: [],
-        markdown: "# Agent readiness: https://www.wikipedia.org/\n\nScore 82/100 (grade B)." } } } }),
+    output: { example: exOut("result", "POST /check/agent-ready", BUNDLE_PRICE,
+      { check: "agent-ready", url: "https://www.wikipedia.org/", score: 82, grade: "B",
+        verdict: "agent-ready: AI crawlers/agents can read and trust this site", fixes: [] }) } }),
 };
 const { extensions: _bb, ...bundleProbe } = bundleRoute;
 const prepayRoute = { ...META.prepay,
@@ -1227,14 +1200,9 @@ const prepayRoute = { ...META.prepay,
   description: PREPAY_DESC, mimeType: "application/json",
   extensions: declareDiscoveryExtension({ bodyType: "json", input: { url: "https://gabbar-x402-audit-api-production.up.railway.app/audit" },
     inputSchema: UrlMethodInput,
-    output: { schema: wrap("result", PrepayResult),
-      example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt("POST /check/prepay", PREPAY_PRICE, { url: "https://gabbar-x402-audit-api-production.up.railway.app/audit" }), result: { report_id: EX_REPORT_ID, check: "prepay", url: "https://example.com/paid",
-        priceUsd: 0.005, score: 88, verdict: "PAY — terms valid, payTo active on Base",
-        reasons: ["payTo active: 120 txs"], terms: exX402.terms,
-        payToWallet: { address: PAY_TO, chain: "Base (eip155:8453)", eth: 0.001, usdc: 3.5,
-          txCount: 120, isContract: false },
-        x402Checks: exX402.checks, warnings: [],
-        note: "Unpaid probe only — no payment sent to target. Verdict is evidence, not a guarantee." } } } }),
+    output: { example: exOut("result", "POST /check/prepay", PREPAY_PRICE,
+      { check: "prepay", url: "https://example.com/paid", priceUsd: 0.005, score: 88,
+        verdict: "PAY — terms valid, payTo active on Base", reasons: [], warnings: [] }) } }),
 };
 const { extensions: _pb, ...prepayProbe } = prepayRoute;
 const trustRoute = { ...META.trust,
@@ -1242,43 +1210,9 @@ const trustRoute = { ...META.trust,
   description: TRUST_DESC, mimeType: "application/json",
   extensions: declareDiscoveryExtension({ bodyType: "json", input: { url: "https://www.wikipedia.org" },
     inputSchema: UrlInput,
-    output: { schema: wrap("result", TrustResult),
-      example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt("POST /check/trust-verdict", TRUST_PRICE, { url: "https://www.wikipedia.org" }), result: { report_id: EX_REPORT_ID, check: "trust-verdict", url: "https://www.wikipedia.org/",
-        requestedUrl: "https://www.wikipedia.org/", score: 82, riskScore: 18, grade: "B",
-        verdict: "TRUST: no blocklist hit and strong signals; cite/pay with normal care",
-        safetyVerdict: "NO_BLOCKLIST_HIT", payVerdict: "PAY_OK",
-        phishing: { status: "not_listed", listed: [], checkedHosts: ["www.wikipedia.org"],
-          source: "MetaMask eth-phishing-detect + Phishing.Database ACTIVE domains",
-          sources: [
-            { name: "MetaMask eth-phishing-detect",
-              url: "https://raw.githubusercontent.com/MetaMask/eth-phishing-detect/master/src/config.json",
-              status: "not_listed", listed: [], entries: 198096, stale: false },
-            { name: "Phishing.Database ACTIVE domains",
-              url: "https://phish.co.za/latest/phishing-domains-ACTIVE.txt",
-              status: "not_listed", listed: [], entries: 392757, stale: false }],
-          entries: 590853, stale: false,
-          meaning: "host not found in the checked blocklists — that is NOT proof the site is safe" },
-        lookalike: { host: "www.wikipedia.org", unicodeHost: "www.wikipedia.org",
-          isPunycode: false, registrableDomain: "wikipedia.org",
-          status: "no_lookalike_found", brandMatch: null, official: false,
-          brandCorpusSize: 196, confusables: [], findings: [],
-          meaning: "no brand lookalike found — NOT proof of legitimacy" },
-        tls: { status: "valid", host: "www.wikipedia.org", authorized: true,
-          issuer: "Fixture CA", validTo: "2027-01-01T00:00:00.000Z", daysRemaining: 365,
-          chainLength: 2, protocol: "TLSv1.3",
-          meaning: "valid cert — NOT proof of legitimacy; revocation/CT not checked" },
-        domainAge: { status: "known", domain: "wikipedia.org",
-          registeredAt: "2001-01-13T00:00:00.000Z", ageDays: 9000,
-          meaning: "age alone is NOT proof of legitimacy" },
-        domainAuth: { status: "known", domain: "wikipedia.org", score: 100,
-          spf: { present: true, allQualifier: "-", valid: true },
-          dmarc: { present: true, policy: "reject", pct: 100, rua: true },
-          mx: { present: true, nullMx: false }, caa: { present: true },
-          issues: [], fixes: [] },
-        redirects: { hops: 0, chain: [], crossHost: false,
-          requestedUrl: "https://www.wikipedia.org/", finalUrl: "https://www.wikipedia.org/" },
-        reasons: ["security headers 82/100 (grade B)"], parts: exParts(), fixes: [],
-        note: "Evidence only, not a guarantee. not_listed/unknown are not SAFE." } } } }),
+    output: { example: exOut("result", "POST /check/trust-verdict", TRUST_PRICE,
+      { check: "trust-verdict", url: "https://www.wikipedia.org/", score: 82, grade: "B",
+        safetyVerdict: "NO_BLOCKLIST_HIT", payVerdict: "PAY_OK", fixes: [] }) } }),
 };
 const { extensions: _tb, ...trustProbe } = trustRoute;
 const packageRoute = { ...META.packageSafety,
@@ -1286,17 +1220,9 @@ const packageRoute = { ...META.packageSafety,
   description: PACKAGE_DESC, mimeType: "application/json",
   extensions: declareDiscoveryExtension({ bodyType: "json", input: { ecosystem: "npm", name: "express" },
     inputSchema: PackageInput,
-    output: { schema: wrap("result", PackageResult),
-      example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt("POST /check/package-safety", PACKAGE_PRICE, { ecosystem: "npm", name: "express" }), result: { report_id: EX_REPORT_ID, check: "package-safety", ecosystem: "npm", name: "express",
-        version: "5.0.0", latestVersion: "5.0.0", exists: true, score: 95,
-        verdict: "INSTALL_OK", reasons: ["no known OSV advisories for 5.0.0"], flags: [],
-        typosquat: null, vulns: [],
-        facts: { deprecated: null, yanked: false, installScripts: [], sdistOnly: false,
-          publishedAt: "2024-01-01T00:00:00Z", createdAt: "2010-01-01T00:00:00Z",
-          weeklyDownloads: 1000000, maintainers: 5, license: "MIT",
-          repository: "https://github.com/expressjs/express", osvOk: true },
-        sources: ["https://registry.npmjs.org/express", "https://api.osv.dev/v1/query"],
-        note: "Registry metadata + OSV advisories only; package code was not downloaded or executed. Evidence, not a safety guarantee." } } } }),
+    output: { example: exOut("result", "POST /check/package-safety", PACKAGE_PRICE,
+      { check: "package-safety", ecosystem: "npm", name: "express", version: "5.0.0",
+        score: 95, verdict: "INSTALL_OK", flags: [] }) } }),
 };
 const { extensions: _pkb, ...packageProbe } = packageRoute;
 const checkRoutes = {};
