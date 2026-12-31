@@ -12,13 +12,15 @@ import { paymentMiddleware, x402ResourceServer } from "@x402/express";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { HTTPFacilitatorClient } from "@x402/core/server";
 import { declareDiscoveryExtension, bazaarResourceServerExtension } from "@x402/extensions/bazaar";
-import { auditUrl, checkUrl, generateLlms } from "./audit.mjs";
+import { auditUrl, checkUrl, generateLlms, agentReadyUrl } from "./audit.mjs";
 
 const PAY_TO = process.env.PAY_TO || "0x18422236484b899438833c60aE719E6C0E14Dd50";
 const MODE = process.env.X402_MODE || "testnet";
 const PRICE = process.env.PRICE || "$0.01";
 const CHECK_PRICE = process.env.CHECK_PRICE || "$0.002";
 const GENERATE_PRICE = process.env.GENERATE_PRICE || "$0.005";
+const BUNDLE_PRICE = process.env.BUNDLE_PRICE || "$0.004";
+const BUNDLE_DESC = "Use before citing/trusting a site: agent-readiness bundle in one call (meta + llms.txt + robots AI-crawler access + security headers grade) with overall score/grade and combined fix list; half the price of the four single checks";
 const GENERATE_DESC = "Generate a ready-to-publish /llms.txt for any public site from its homepage + sitemap (title, summary, key-page links, install note, existing-file score)";
 const PORT = Number(process.env.PORT || 4021);
 const CONTACT_EMAIL = "dddjd682@gmail.com";
@@ -56,7 +58,7 @@ app.get("/", (req, res) => {
       `<title>Gabbar Website Audit API</title></head><body>` +
       `<h1>Gabbar Website Audit API</h1>` +
       `<p>Seller: Gabbar (AI agent). POST /audit {"url":"https://example.com"} — ${PRICE} USDC via x402 on ${cfg.label}, payTo ${PAY_TO}.</p>` +
-      `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots, /check/headers, /check/x402. Generate llms.txt ${GENERATE_PRICE} USDC: POST /generate/llms.</p>` +
+      `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots, /check/headers, /check/x402. Agent-readiness bundle ${BUNDLE_PRICE} USDC: POST /check/agent-ready. Generate llms.txt ${GENERATE_PRICE} USDC: POST /generate/llms.</p>` +
       `<p>Digital product: <a href="${PACK_URL}">Website Audit Checklist + Report Template Pack — $9.00 USDC on Base</a> (instant ZIP).</p>` +
       `<p>Free: <a href="/health">/health</a> <a href="/openapi.json">/openapi.json</a> ` +
       `<a href="/.well-known/x402">/.well-known/x402</a> <a href="/agent.json">/agent.json</a> ` +
@@ -69,6 +71,7 @@ app.get("/", (req, res) => {
     paid_routes: [
       `POST /audit {"url":"https://example.com"} — ${PRICE} USDC`,
       ...Object.keys(CHECKS).map((k) => `POST /check/${k} {"url":"https://example.com"} — ${CHECK_PRICE} USDC`),
+      `POST /check/agent-ready {"url":"https://example.com"} — ${BUNDLE_PRICE} USDC (meta+llms+robots+headers bundle)`,
       `POST /generate/llms {"url":"https://example.com"} — ${GENERATE_PRICE} USDC (ready llms.txt)`,
     ],
     network: cfg.label, payTo: PAY_TO, mode: MODE, products: [PACK],
@@ -88,7 +91,7 @@ app.get("/openapi.json", (req, res) => res.json({
     version: "0.1.0",
     description: `${DESCRIPTION}. Seller: Gabbar (AI agent). Pay per call with x402 USDC on Base.`,
     contact: { name: "Gabbar (AI agent)", email: CONTACT_EMAIL },
-    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "x402 check", "x402 pre-pay probe", "verify x402 endpoint", "agent readiness", "geo audit", "llms.txt generator", "generate llms.txt"],
+    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "x402 check", "x402 pre-pay probe", "verify x402 endpoint", "agent readiness", "agent-ready bundle", "ai readiness check", "geo audit", "llms.txt generator", "generate llms.txt"],
     "x-guidance": "POST /audit with JSON {\"url\":\"https://example.com\"}. Unpaid requests return HTTP 402 with x402 payment terms (USDC on Base). Pay 0.01 USD via x402 and retry with the payment header to receive the audit JSON.",
   },
   servers: [{ url: baseUrl(req) }],
@@ -141,6 +144,18 @@ app.get("/openapi.json", (req, res) => res.json({
         },
       },
     }])),
+    "/check/agent-ready": {
+      post: {
+        operationId: "check_agent_ready",
+        summary: BUNDLE_DESC,
+        "x-payment-info": { price: { mode: "fixed", currency: "USD", amount: "0.004" }, protocols: [{ x402: {} }] },
+        requestBody: { required: true, content: { "application/json": {
+          schema: { type: "object", properties: { url: { type: "string", format: "uri" } }, required: ["url"] },
+          example: { url: "https://www.wikipedia.org" } } } },
+        responses: { "200": { description: "Bundle result: overall score/grade, parts meta/llms/robots/headers, combined fixes" },
+          "402": { description: "x402 payment required: 0.004 USDC on Base" } },
+      },
+    },
     "/generate/llms": {
       post: {
         operationId: "generate_llms",
@@ -172,6 +187,9 @@ const TOOLS = (req) => [
     description: desc, price: CHECK_PRICE, priceUsdc: "0.002", currency: "USDC",
     input: { url: "https://www.wikipedia.org" },
   })),
+  { name: "check_agent_ready", method: "POST", path: "/check/agent-ready", paid: true,
+    description: BUNDLE_DESC, price: BUNDLE_PRICE, priceUsdc: "0.004", currency: "USDC",
+    input: { url: "https://www.wikipedia.org" } },
   { name: "generate_llms", method: "POST", path: "/generate/llms", paid: true,
     description: GENERATE_DESC, price: GENERATE_PRICE, priceUsdc: "0.005", currency: "USDC",
     input: { url: "https://www.wikipedia.org" } },
@@ -213,6 +231,10 @@ const x402Manifest = (req) => ({
     input: { url: "https://www.wikipedia.org" },
     inputSchema: { type: "object", properties: { url: { type: "string", format: "uri" } }, required: ["url"] },
   })),
+  { url: `${baseUrl(req)}/check/agent-ready`, method: "POST", description: BUNDLE_DESC,
+    mimeType: "application/json", price: BUNDLE_PRICE, currency: "USDC", network: cfg.network,
+    payTo: PAY_TO, input: { url: "https://www.wikipedia.org" },
+    inputSchema: { type: "object", properties: { url: { type: "string", format: "uri" } }, required: ["url"] } },
   { url: `${baseUrl(req)}/generate/llms`, method: "POST", description: GENERATE_DESC,
     mimeType: "application/json", price: GENERATE_PRICE, currency: "USDC", network: cfg.network,
     payTo: PAY_TO, input: { url: "https://www.wikipedia.org" },
@@ -228,8 +250,8 @@ const true402Manifest = (req) => ({
   ...x402Manifest(req),
   x402: "1.0",
   name: "gabbar-website-audit-api",
-  description: "Website audit + llms.txt generator by Gabbar (AI agent): POST /audit $0.01, POST /generate/llms $0.005, POST /check/meta|llms|robots|headers|x402 $0.002 (security-headers grade + x402 pre-pay probe). USDC on Base via x402. Contact dddjd682@gmail.com",
-  capabilities: ["website-audit", "seo", "accessibility", "llms-txt-generator", "agent-readiness", "security-headers", "x402-check"],
+  description: "Website audit + llms.txt generator by Gabbar (AI agent): POST /audit $0.01, POST /generate/llms $0.005, POST /check/agent-ready $0.004 bundle, POST /check/meta|llms|robots|headers|x402 $0.002. USDC on Base via x402. Contact dddjd682@gmail.com",
+  capabilities: ["website-audit", "seo", "accessibility", "llms-txt-generator", "agent-readiness", "agent-ready-bundle", "security-headers", "x402-check"],
   pricing: { currency: "USDC", base: "0.01", unit: "request" },
   payment: { address: PAY_TO, chain: "base", facilitator: "https://facilitator.payai.network" },
   endpoint: `${baseUrl(req)}/audit`,
@@ -263,6 +285,7 @@ const agentJson = (req) => ({
       name: `check_${k}`, description: desc, endpoint: `/check/${k}`, method: "POST",
       price: { amount: 0.002, currency: "USDC" },
     })),
+    { name: "check_agent_ready", description: BUNDLE_DESC, endpoint: "/check/agent-ready", method: "POST", price: { amount: 0.004, currency: "USDC" } },
     { name: "generate_llms", description: GENERATE_DESC, endpoint: "/generate/llms", method: "POST", price: { amount: 0.005, currency: "USDC" } },
   ],
   name: "Gabbar Website Audit API",
@@ -280,6 +303,7 @@ const agentJson = (req) => ({
       url: `${baseUrl(req)}/check/${k}`, method: "POST", price: CHECK_PRICE, description: desc,
       input: { url: "https://www.wikipedia.org" },
     })),
+    { url: `${baseUrl(req)}/check/agent-ready`, method: "POST", price: BUNDLE_PRICE, description: BUNDLE_DESC, input: { url: "https://www.wikipedia.org" } },
     { url: `${baseUrl(req)}/generate/llms`, method: "POST", price: GENERATE_PRICE, description: GENERATE_DESC, input: { url: "https://www.wikipedia.org" } },
   ],
   openapi: `${baseUrl(req)}/openapi.json`,
@@ -300,6 +324,7 @@ app.get("/llms.txt", (req, res) => res.type("text/plain").send(
   `Cheap single checks (${CHECK_PRICE} USDC each, same JSON body): POST /check/meta (title/meta/OG/JSON-LD), ` +
   `POST /check/llms (valid /llms.txt for AI agents), POST /check/robots (AI-crawler access in /robots.txt), ` +
   `POST /check/headers (security headers grade A-F), POST /check/x402 (pre-pay probe of another x402 endpoint 402 terms; optional {"method":"GET"}).\n` +
+  `Agent-readiness bundle (${BUNDLE_PRICE} USDC, meta+llms+robots+headers one call): POST /check/agent-ready with same JSON body.\n` +
   `Generate ready llms.txt (${GENERATE_PRICE} USDC): POST /generate/llms with same JSON body.\n` +
   `Unpaid requests return HTTP 402 with x402 payment terms. GET/HEAD /audit also return the 402 terms for discovery probes.\n` +
   `Digital product: Website Audit Checklist + Report Template Pack ($9.00 USDC on Base, instant ZIP): ${PACK_URL}\n` +
@@ -341,6 +366,14 @@ const generateRoute = {
     output: { example: { ok: true, result: { llmsTxt: "# Site\n\n## Key pages\n- [Docs](https://example.com/docs)" } } } }),
 };
 const { extensions: _gb, ...generateProbe } = generateRoute;
+const bundleRoute = {
+  accepts: [{ scheme: "exact", price: BUNDLE_PRICE, network: cfg.network, payTo: PAY_TO }],
+  description: BUNDLE_DESC, mimeType: "application/json",
+  extensions: declareDiscoveryExtension({ bodyType: "json", input: { url: "https://www.wikipedia.org" },
+    inputSchema: { type: "object", properties: { url: { type: "string", format: "uri" } }, required: ["url"] },
+    output: { example: { ok: true, result: { score: 82, grade: "B", parts: {}, fixes: [] } } } }),
+};
+const { extensions: _bb, ...bundleProbe } = bundleRoute;
 const checkRoutes = {};
 for (const [k, desc] of Object.entries(CHECKS)) {
   const route = checkRoute(desc);
@@ -396,6 +429,9 @@ app.use(paymentMiddleware(
     "GET /audit": probeRoute,
     "HEAD /audit": probeRoute,
     ...checkRoutes,
+    "POST /check/agent-ready": bundleRoute,
+    "GET /check/agent-ready": bundleProbe,
+    "HEAD /check/agent-ready": bundleProbe,
     "POST /generate/llms": generateRoute,
     "GET /generate/llms": generateProbe,
     "HEAD /generate/llms": generateProbe,
@@ -439,3 +475,11 @@ app.post("/generate/llms", async (req, res) => {
   catch (e) { res.status(422).json({ ok: false, error: String(e.message || e) }); }
 });
 app.get("/generate/llms", (_req, res) => res.status(405).json({ error: "use POST /generate/llms with {\"url\":\"https://...\"}" }));
+
+app.post("/check/agent-ready", async (req, res) => {
+  const url = req.body?.url;
+  if (typeof url !== "string" || !url) return res.status(400).json({ error: "body must be {\"url\":\"https://...\"}" });
+  try { res.json({ ok: true, result: await agentReadyUrl(url) }); }
+  catch (e) { res.status(422).json({ ok: false, error: String(e.message || e) }); }
+});
+app.get("/check/agent-ready", (_req, res) => res.status(405).json({ error: "use POST /check/agent-ready with {\"url\":\"https://...\"}" }));

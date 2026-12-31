@@ -225,6 +225,38 @@ export async function probeX402(raw, method = "POST") {
   const text = Buffer.from(await res.arrayBuffer()).subarray(0, 512 * 1024).toString("utf8");
   return analyzeX402(res.status, Object.fromEntries(res.headers.entries()), text, res.url || u.href, m);
 }
+// --- Agent-readiness bundle ($0.004 route) ---
+// One call = meta + llms + robots + headers (4x$0.002 singles = $0.008;
+// bundle $0.004). Demand: Agent Reader agent-ready $0.004, Delynith
+// ai-readiness $0.005 (round-demand.md). Pure combiner + one home fetch
+// reused for meta/headers, plus /llms.txt and /robots.txt fetches.
+export function combineAgentReady({ meta, llms, robots, headers, url }) {
+  const parts = { meta, llms, robots, headers };
+  const score = Math.round((meta.score + llms.score + robots.score + headers.score) / 4);
+  const grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : score >= 40 ? "D" : "F";
+  const fixes = Object.entries(parts).flatMap(([k, p]) =>
+    (p.fixes || []).map((f) => `${k}: ${f}`));
+  return { check: "agent-ready", url, score, grade,
+    verdict: score >= 75 ? "agent-ready: AI crawlers/agents can read and trust this site"
+      : score >= 50 ? "partly agent-ready: fix list below, llms/robots first"
+      : "not agent-ready: agents likely cannot read/trust this site yet",
+    parts, fixes };
+}
+export async function agentReadyUrl(raw) {
+  const u = await assertPublicUrl(raw);
+  const home = await fetchCapped(u);
+  const meta = analyzeMeta(home.text, home.finalUrl, home.status);
+  const headers = analyzeHeaders(home.headers, home.finalUrl, home.status);
+  const origin = new URL(home.finalUrl).origin;
+  const fetchPart = async (file, fn) => {
+    try { const f = await fetchCapped(await assertPublicUrl(new URL(file, origin).href));
+      return fn(f.text, f.status, f.finalUrl);
+    } catch (e) { return fn("", 0, new URL(file, origin).href); }
+  };
+  const [llms, robots] = await Promise.all([
+    fetchPart("/llms.txt", analyzeLlms), fetchPart("/robots.txt", analyzeRobots)]);
+  return combineAgentReady({ meta, llms, robots, headers, url: home.finalUrl });
+}
 export async function checkUrl(kind, raw, opts = {}) {
   const u = await assertPublicUrl(raw);
   if (kind === "x402") return probeX402(u.href, opts.method);

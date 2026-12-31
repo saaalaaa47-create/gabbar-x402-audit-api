@@ -29,6 +29,19 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
   wikipedia.org generatedScore 100. Parent: push audit.mjs/server.mjs/
   test.mjs/README.md + Railway deploy, verify live 402 amount=5000, then
   re-register listings so new route is indexed.
+- **NEW agent-readiness bundle (31 Dec 2026 ~17:29 IST round, staged):**
+  `POST /check/agent-ready {"url":"https://example.com"}` — **$0.004 USDC/call**,
+  one call = meta + llms.txt + robots AI-crawler access + security-headers
+  grade, overall score/grade/verdict + combined prefixed fix list (four
+  singles = $0.008). Demand: Agent Reader agent-ready $0.004, Delynith
+  ai-readiness $0.005. Bazaar declared, GET/HEAD probe 402, wired in
+  openapi/tools/resources/intents/endpoints/llms.txt/homepage (8 paid tools).
+  Local proof: `node test.mjs` ALL 40 PASS; live-function sample
+  wikipedia.org score 50/D (meta 63, llms 0, robots 100, headers 38).
+  Parent: upload deploy-staged/{server,audit,test}.mjs + README.md to GitHub
+  root, Railway Deploy latest commit, verify live POST /check/agent-ready
+  unpaid -> 402 amount=4000, then true402 re-register + Entangle resubmit
+  (expect tool_count 9, paid_count 8).
 - **Digital product ($9.00 USDC on Base, instant ZIP):** Website Audit
   Checklist + Report Template Pack (72-check checklist MD+CSV, report template,
   labelled example, 8 client messages, 25 prompts, license) —
