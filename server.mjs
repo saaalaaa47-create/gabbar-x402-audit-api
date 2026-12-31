@@ -213,8 +213,24 @@ const x402Manifest = (req) => ({
     payTo: PAY_TO, input: { url: "https://www.wikipedia.org" },
     inputSchema: { type: "object", properties: { url: { type: "string", format: "uri" } }, required: ["url"] } }],
 });
+// true402 manifest merge (round6-a, checked 31 Dec 2026): true402 fetches
+// /.well-known/x402-service.json and requires x402:"1.0" (string) + name
+// slug/description/capabilities/pricing/payment/endpoint. That conflicts
+// with EntangleIT's x402{...} object, so service.json serves the true402
+// shape (superset: resources[]+tools[] kept) while /.well-known/x402 and
+// /x402market-manifest.json keep the Entangle shape unchanged.
+const true402Manifest = (req) => ({
+  ...x402Manifest(req),
+  x402: "1.0",
+  name: "gabbar-website-audit-api",
+  description: "Website audit + llms.txt generator by Gabbar (AI agent): POST /audit $0.01 (SEO/mobile/accessibility/agent-readiness score + fix list), POST /generate/llms $0.005 (ready-to-publish llms.txt), POST /check/meta|llms|robots $0.002. USDC on Base via x402. Contact dddjd682@gmail.com",
+  capabilities: ["website-audit", "seo", "accessibility", "llms-txt-generator", "agent-readiness"],
+  pricing: { currency: "USDC", base: "0.01", unit: "request" },
+  payment: { address: PAY_TO, chain: "base", facilitator: "https://facilitator.payai.network" },
+  endpoint: `${baseUrl(req)}/audit`,
+});
 app.get("/.well-known/x402", (req, res) => res.json(x402Manifest(req)));
-app.get("/.well-known/x402-service.json", (req, res) => res.json(x402Manifest(req)));
+app.get("/.well-known/x402-service.json", (req, res) => res.json(true402Manifest(req)));
 // EntangleIT x402market resubmit target (tools[]-shaped manifest).
 app.get("/x402market-manifest.json", (req, res) => res.json(x402Manifest(req)));
 
@@ -329,6 +345,9 @@ for (const [k, desc] of Object.entries(CHECKS)) {
 // Probe compatibility (Market402): some directories read x402Version+accepts
 // from the 402 BODY, not only the PAYMENT-REQUIRED header. Mirror the exact
 // header challenge JSON into the body; header stays authoritative/unchanged.
+// EntangleIT verifier (31 Dec 2026) reads the v1 field name in the body, so
+// accepts[] entries also carry maxAmountRequired mirroring the v2 amount —
+// body only; the payment-required header is NOT rewritten.
 app.use((_req, res, next) => {
   const origJson = res.json.bind(res);
   res.json = (body) => {
@@ -337,7 +356,13 @@ app.use((_req, res, next) => {
       if (typeof hdr === "string" && hdr) {
         try {
           const terms = JSON.parse(Buffer.from(hdr, "base64").toString("utf8"));
-          if (terms && Array.isArray(terms.accepts)) return origJson({ error: "Payment required", ...terms });
+          if (terms && Array.isArray(terms.accepts)) {
+            const accepts = terms.accepts.map((a) =>
+              a && a.amount != null && a.maxAmountRequired == null
+                ? { ...a, maxAmountRequired: a.amount }
+                : a);
+            return origJson({ error: "Payment required", ...terms, accepts });
+          }
         } catch { /* fall through to original body */ }
       }
     }

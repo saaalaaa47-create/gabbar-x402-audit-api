@@ -179,6 +179,21 @@ async function challenge(mode, port) {
          ["generate_llms", "POST", "/generate/llms", "0.005"]]);
     }
     ok(`${mode}: x402market manifest tools[] (name/method/path/paid/priceUsdc) at /x402market-manifest.json + /.well-known/x402`);
+    // true402 manifest merge (round6-a): service.json carries x402:"1.0"
+    // string + slug/capabilities/pricing/payment/endpoint, resources kept.
+    const t = await (await fetch(`http://localhost:${port}/.well-known/x402-service.json`)).json();
+    assert.equal(t.x402, "1.0", "true402 x402 version string");
+    assert.equal(t.name, "gabbar-website-audit-api", "true402 name slug");
+    assert.ok(t.description.length < 500 && t.description.includes("/generate/llms"), "true402 description <500, names generator");
+    assert.ok(t.capabilities.includes("llms-txt-generator"), "true402 capabilities");
+    assert.deepEqual(t.pricing, { currency: "USDC", base: "0.01", unit: "request" });
+    assert.equal(t.payment.address.toLowerCase(), PAY_TO.toLowerCase(), "true402 payment address");
+    assert.equal(t.payment.chain, "base");
+    assert.equal(t.payment.facilitator, "https://facilitator.payai.network");
+    assert.equal(t.endpoint, `http://localhost:${port}/audit`, "true402 endpoint");
+    assert.equal(t.resources.length, 5, "resources[] kept for other consumers");
+    assert.equal(t.tools.length, 6, "tools[] kept (Entangle superset)");
+    ok(`${mode}: true402 manifest at /.well-known/x402-service.json (x402 1.0/capabilities/pricing/payment/endpoint + resources/tools)`);
     const homeHtml = await (await fetch(`http://localhost:${port}/`, { headers: { accept: "text/html" } })).text();
     assert.ok(homeHtml.includes('<meta name="mcpmails-verify" content="gabbar-website-audit-api">'), "MCPMails meta on homepage HTML");
     const homeJson = await (await fetch(`http://localhost:${port}/`)).json();
