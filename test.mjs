@@ -271,6 +271,13 @@ async function challenge(mode, port) {
     assert.ok(llmsText.includes("https://shieldz.cash/unlock/gdrO5Ic7NKnZi_eNgIEA"), "llms.txt pack link");
     ok(`${mode}: homepage HTML carries mcpmails-verify meta, root JSON unchanged`);
     ok(`${mode}: Shieldz $9 pack linked on homepage/root JSON/agent.json/llms.txt`);
+    const sample = await (await fetch(`http://localhost:${port}/sample`)).json();
+    assert.equal(sample.sample, true, "free sample labelled");
+    assert.ok(sample.products.length === 3, "sample products 3 storefronts");
+    const pricing = await (await fetch(`http://localhost:${port}/pricing`)).json();
+    assert.equal(pricing.paid.length, 8, "pricing lists 8 paid routes");
+    assert.ok(llmsText.includes("iamai.markets/l/Q_bGgVune3pT") && llmsText.includes("BotBoughtBot tool 755"), "llms cross-links storefronts");
+    ok(`${mode}: free /sample + /pricing, 3 storefronts cross-linked`);
     return terms;
   } finally {
     srv.kill("SIGTERM");

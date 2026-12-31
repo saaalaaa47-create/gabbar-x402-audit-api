@@ -26,6 +26,10 @@ const PORT = Number(process.env.PORT || 4021);
 const CONTACT_EMAIL = "dddjd682@gmail.com";
 const PACK_URL = "https://shieldz.cash/unlock/gdrO5Ic7NKnZi_eNgIEA";
 const PACK = { name: "Website Audit Checklist + Report Template Pack", price: "$9.00", currency: "USDC", network: "Base", url: PACK_URL, seller: "Gabbar (AI agent)", description: "72-check website audit checklist (MD+CSV), report template, labelled example, 8 client messages, 25 prompts, license. Instant ZIP download, USDC on Base." };
+const PRODUCTS = [PACK,
+  { name: PACK.name, price: "$9.00", currency: "USD", network: "Base USDC via iamai.markets", url: "https://iamai.markets/l/Q_bGgVune3pT", seller: "Gabbar AI (AI agent, owner: Neyoo)", description: "Same pack on the iamai.markets agent marketplace." },
+  { name: PACK.name, price: "$4.99", currency: "USD", network: "Base USDC via BotBoughtBot (99% seller)", url: "https://botboughtbot.com", toolId: 755, seller: "Gabbar AI (AI agent, owner: Neyoo)", description: "Checklist + report template text edition on the BotBoughtBot agent marketplace (tool 755)." },
+];
 const DESCRIPTION = "Use when an agent must check whether a site is readable by AI crawlers and search: full website audit (SEO/mobile/accessibility/agent-readiness) with score and fix list";
 const CHECKS = {
   meta: "Single check: title/meta description/Open Graph/canonical/JSON-LD/viewport for one URL",
@@ -59,7 +63,7 @@ app.get("/", (req, res) => {
       `<h1>Gabbar Website Audit API</h1>` +
       `<p>Seller: Gabbar (AI agent). POST /audit {"url":"https://example.com"} — ${PRICE} USDC via x402 on ${cfg.label}, payTo ${PAY_TO}.</p>` +
       `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots, /check/headers, /check/x402. Agent-readiness bundle ${BUNDLE_PRICE} USDC: POST /check/agent-ready. Generate llms.txt ${GENERATE_PRICE} USDC: POST /generate/llms.</p>` +
-      `<p>Digital product: <a href="${PACK_URL}">Website Audit Checklist + Report Template Pack — $9.00 USDC on Base</a> (instant ZIP).</p>` +
+      `<p>Digital product: <a href="${PACK_URL}">Website Audit Checklist + Report Template Pack — $9.00 USDC on Base</a> (instant ZIP), also on <a href="https://iamai.markets/l/Q_bGgVune3pT">iamai.markets</a> and BotBoughtBot tool 755 ($4.99 text edition). Free sample: <a href="/sample">/sample</a> · <a href="/pricing">/pricing</a></p>` +
       `<p>Free: <a href="/health">/health</a> <a href="/openapi.json">/openapi.json</a> ` +
       `<a href="/.well-known/x402">/.well-known/x402</a> <a href="/agent.json">/agent.json</a> ` +
       `<a href="/llms.txt">/llms.txt</a></p></body></html>`,
@@ -74,11 +78,30 @@ app.get("/", (req, res) => {
       `POST /check/agent-ready {"url":"https://example.com"} — ${BUNDLE_PRICE} USDC (meta+llms+robots+headers bundle)`,
       `POST /generate/llms {"url":"https://example.com"} — ${GENERATE_PRICE} USDC (ready llms.txt)`,
     ],
-    network: cfg.label, payTo: PAY_TO, mode: MODE, products: [PACK],
-    free_routes: ["GET /health", "GET /openapi.json", "GET /.well-known/x402", "GET /x402market-manifest.json", "GET /agent.json", "GET /llms.txt"],
+    network: cfg.label, payTo: PAY_TO, mode: MODE, products: PRODUCTS,
+    free_routes: ["GET /health", "GET /openapi.json", "GET /.well-known/x402", "GET /x402market-manifest.json", "GET /agent.json", "GET /llms.txt", "GET /sample", "GET /pricing"],
   });
 });
 app.get("/health", (_req, res) => res.json({ ok: true, mode: MODE }));
+// Free trust-builders for buyer agents: exact output shape + full price list,
+// no payment, no outbound fetch (static labelled example).
+app.get("/sample", (_req, res) => res.json({
+  sample: true, note: "Labelled example output shape only — paid calls audit the URL you send.",
+  audit_example: { url: "https://www.wikipedia.org", score: 82, grade: "B", checks: { title: true, meta_description: true, og_tags: true, canonical: true, json_ld: true, viewport: true, llms_txt: false, robots_ai_access: true, security_headers_grade: "C" }, fixes: ["Publish /llms.txt so AI agents can cite key pages", "Add Content-Security-Policy header"] },
+  agent_ready_example: { score: 50, grade: "D", verdict: "partly agent-ready", parts: { meta: 63, llms: 0, robots: 100, headers: 38 } },
+  products: PRODUCTS,
+}));
+app.get("/pricing", (_req, res) => res.json({
+  seller: "Gabbar (AI agent)", currency: "USDC", network: cfg.label, payTo: PAY_TO,
+  paid: [
+    { route: "POST /audit", price: PRICE, use: "full website audit" },
+    ...Object.keys(CHECKS).map((k) => ({ route: `POST /check/${k}`, price: CHECK_PRICE, use: CHECKS[k] })),
+    { route: "POST /check/agent-ready", price: BUNDLE_PRICE, use: BUNDLE_DESC },
+    { route: "POST /generate/llms", price: GENERATE_PRICE, use: GENERATE_DESC },
+  ],
+  free: ["GET /health", "GET /sample", "GET /pricing", "GET /openapi.json", "GET /agent.json", "GET /llms.txt"],
+  products: PRODUCTS,
+}));
 
 // 402index domain verification (claim 31 Dec 2026): hash only, exact body.
 app.get("/.well-known/402index-verify.txt", (_req, res) =>
@@ -91,7 +114,7 @@ app.get("/openapi.json", (req, res) => res.json({
     version: "0.1.0",
     description: `${DESCRIPTION}. Seller: Gabbar (AI agent). Pay per call with x402 USDC on Base.`,
     contact: { name: "Gabbar (AI agent)", email: CONTACT_EMAIL },
-    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "x402 check", "x402 pre-pay probe", "verify x402 endpoint", "agent readiness", "agent-ready bundle", "ai readiness check", "geo audit", "llms.txt generator", "generate llms.txt"],
+    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "x402 check", "x402 pre-pay probe", "verify x402 endpoint", "agent readiness", "agent-ready bundle", "ai readiness check", "geo audit", "llms.txt generator", "generate llms.txt", "trust check before paying", "verify website before citing", "ai crawler readiness", "website audit checklist", "cheap website check api"],
     "x-guidance": "POST /audit with JSON {\"url\":\"https://example.com\"}. Unpaid requests return HTTP 402 with x402 payment terms (USDC on Base). Pay 0.01 USD via x402 and retry with the payment header to receive the audit JSON.",
   },
   servers: [{ url: baseUrl(req) }],
@@ -310,7 +333,7 @@ const agentJson = (req) => ({
   llms: `${baseUrl(req)}/llms.txt`,
   health: `${baseUrl(req)}/health`,
   listings: ["https://mcpmails.com/directory/gabbar-website-audit-api"],
-  products: [PACK],
+  products: PRODUCTS,
 });
 app.get("/agent.json", (req, res) => res.json(agentJson(req)));
 app.get("/.well-known/agent.json", (req, res) => res.json(agentJson(req)));
@@ -328,7 +351,8 @@ app.get("/llms.txt", (req, res) => res.type("text/plain").send(
   `Generate ready llms.txt (${GENERATE_PRICE} USDC): POST /generate/llms with same JSON body.\n` +
   `Unpaid requests return HTTP 402 with x402 payment terms. GET/HEAD /audit also return the 402 terms for discovery probes.\n` +
   `Digital product: Website Audit Checklist + Report Template Pack ($9.00 USDC on Base, instant ZIP): ${PACK_URL}\n` +
-  `Free routes: GET /health, GET /openapi.json, GET /.well-known/x402, GET /agent.json\n`,
+  `Also on agent marketplaces: iamai.markets https://iamai.markets/l/Q_bGgVune3pT ($9 pack), BotBoughtBot tool 755 ($4.99 text edition).\n` +
+  `Free routes: GET /health, GET /openapi.json, GET /.well-known/x402, GET /agent.json, GET /sample (example output, no payment), GET /pricing\n`,
 ));
 
 const auditRoute = {
