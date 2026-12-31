@@ -6,7 +6,7 @@
 //    challenge only, no payment sent.
 import { spawn } from "node:child_process";
 import assert from "node:assert";
-import { analyzeHtml, assertPublicUrl } from "./audit.mjs";
+import { analyzeHtml, analyzeLlms, analyzeMeta, analyzeRobots, assertPublicUrl } from "./audit.mjs";
 
 const PAY_TO = "0x18422236484b899438833c60aE719E6C0E14Dd50";
 let n = 0;
@@ -30,6 +30,25 @@ for (const u of ["http://127.0.0.1/admin", "http://localhost:4021/", "file:///et
   await assert.rejects(() => assertPublicUrl(u), undefined, u);
 }
 ok("SSRF guard rejects loopback/private/local/file URLs");
+
+const meta = analyzeMeta(
+  `<html><head><title>A Very Good Website Title Here</title><meta name="description" content="${"x".repeat(80)}">
+   <meta name="viewport" content="width=device-width"><meta property="og:title" content="T">
+   <meta property="og:image" content="https://example.com/i.png"><link rel="canonical" href="https://example.com/">
+   <script type="application/ld+json">{}</script></head><body><h1>Hi</h1></body></html>`,
+  "https://example.com/", 200);
+assert.equal(meta.score, 100, JSON.stringify(meta.checks));
+ok(`check/meta fixture scores 100 (${meta.passed})`);
+
+const llms = analyzeLlms("# Site\n\n## Docs\n- [A](https://example.com/a)\n- [B](https://example.com/b)\n- [C](https://example.com/c)\n", 200, "https://example.com/llms.txt");
+assert.equal(llms.score, 100, JSON.stringify(llms.checks));
+assert.equal(analyzeLlms("not found", 404, "https://example.com/llms.txt").present, false);
+ok("check/llms fixture scores 100, 404 -> present=false");
+
+const robots = analyzeRobots("User-agent: GPTBot\nDisallow: /\n\nUser-agent: *\nAllow: /\nSitemap: https://example.com/sitemap.xml\n", 200, "https://example.com/robots.txt");
+assert.equal(robots.aiCrawlers.GPTBot, "blocked");
+assert.equal(robots.aiCrawlers.ClaudeBot, "allowed");
+ok(`check/robots: GPTBot blocked, ClaudeBot allowed, score ${robots.score}`);
 
 // 2+3) server 402 challenges
 async function challenge(mode, port) {
@@ -68,6 +87,20 @@ async function challenge(mode, port) {
       assert.ok(probe.headers.get("payment-required"), `${method} /audit PAYMENT-REQUIRED header`);
     }
     ok(`${mode}: GET/HEAD /audit probes -> 402 payment terms (not 404)`);
+    for (const k of ["meta", "llms", "robots"]) {
+      const r = await fetch(`http://localhost:${port}/check/${k}`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: "https://example.com" }),
+      });
+      assert.equal(r.status, 402, `POST /check/${k} expected 402 got ${r.status}`);
+      const t = JSON.parse(Buffer.from(r.headers.get("payment-required"), "base64").toString("utf8"));
+      assert.equal(String(t.accepts?.[0]?.amount), "2000", `/check/${k} amount $0.002`);
+      assert.equal((t.accepts?.[0]?.payTo || "").toLowerCase(), PAY_TO.toLowerCase());
+      assert.ok(t.extensions?.bazaar?.info?.input?.body?.url, `/check/${k} bazaar extension`);
+      const probe = await fetch(`http://localhost:${port}/check/${k}`);
+      assert.equal(probe.status, 402, `GET /check/${k} probe expected 402`);
+    }
+    ok(`${mode}: POST /check/meta|llms|robots unpaid -> 402 amount=2000 ($0.002), bazaar declared, GET probes 402`);
     for (const path of ["/openapi.json", "/.well-known/x402", "/.well-known/x402-service.json", "/llms.txt"]) {
       const doc = await fetch(`http://localhost:${port}${path}`);
       assert.equal(doc.status, 200, `${path} expected 200 got ${doc.status}`);
@@ -76,6 +109,11 @@ async function challenge(mode, port) {
     }
     const openapi = await (await fetch(`http://localhost:${port}/openapi.json`)).json();
     assert.equal(openapi.paths["/audit"].post["x-payment-info"].price.amount, "0.01");
+    for (const k of ["meta", "llms", "robots"])
+      assert.equal(openapi.paths[`/check/${k}`].post["x-payment-info"].price.amount, "0.002", `openapi /check/${k} price`);
+    const manifest = await (await fetch(`http://localhost:${port}/.well-known/x402`)).json();
+    assert.equal(manifest.resources.length, 4, "manifest lists audit + 3 checks");
+    assert.ok(manifest.resources.some((r) => r.url.endsWith("/check/llms") && r.price === "$0.002"));
     assert.equal(openapi.info.contact.email, "dddjd682@gmail.com");
     ok(`${mode}: /openapi.json (x-payment-info) + /.well-known/x402(+service.json) + /llms.txt -> 200`);
     return terms;

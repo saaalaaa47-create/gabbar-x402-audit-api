@@ -6,6 +6,14 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 
 - **Paid route:** `POST /audit {"url":"https://example.com"}` → SEO/mobile/a11y
   checks, score /100, fix list. **Price $0.01 USDC/call.**
+- **Cheap single checks ($0.002 USDC/call, added 31 Dec 2026, not yet deployed):**
+  `POST /check/meta` (title/meta/OG/canonical/JSON-LD/viewport),
+  `POST /check/llms` (valid `/llms.txt` for AI agents),
+  `POST /check/robots` (AI-crawler access in `/robots.txt` + sitemap).
+  Same JSON body, bazaar discovery declared, GET/HEAD probes return 402.
+  Local proof: `node test.mjs` ALL 16 PASS. Parent: push server.mjs/audit.mjs/
+  test.mjs/README.md to repo + Railway "Deploy latest commit", then re-verify
+  live 402 amount=2000 on each /check/* route.
 - **Free routes:** `GET /` (service info), `GET /health`, `GET /openapi.json`,
   `GET /.well-known/x402`, `GET /.well-known/x402-service.json`, `GET /llms.txt`.
 - **Live:** https://gabbar-x402-audit-api-production.up.railway.app (Railway, mainnet).

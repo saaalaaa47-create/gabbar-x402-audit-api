@@ -12,14 +12,20 @@ import { paymentMiddleware, x402ResourceServer } from "@x402/express";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { HTTPFacilitatorClient } from "@x402/core/server";
 import { declareDiscoveryExtension, bazaarResourceServerExtension } from "@x402/extensions/bazaar";
-import { auditUrl } from "./audit.mjs";
+import { auditUrl, checkUrl } from "./audit.mjs";
 
 const PAY_TO = process.env.PAY_TO || "0x18422236484b899438833c60aE719E6C0E14Dd50";
 const MODE = process.env.X402_MODE || "testnet";
 const PRICE = process.env.PRICE || "$0.01";
+const CHECK_PRICE = process.env.CHECK_PRICE || "$0.002";
 const PORT = Number(process.env.PORT || 4021);
 const CONTACT_EMAIL = "dddjd682@gmail.com";
-const DESCRIPTION = "Website audit: SEO/mobile/accessibility checks with score and fix list";
+const DESCRIPTION = "Use when an agent must check whether a site is readable by AI crawlers and search: full website audit (SEO/mobile/accessibility/agent-readiness) with score and fix list";
+const CHECKS = {
+  meta: "Single check: title/meta description/Open Graph/canonical/JSON-LD/viewport for one URL",
+  llms: "Single check: does the site publish a valid /llms.txt for AI agents (present, title, links, sections)",
+  robots: "Single check: /robots.txt AI-crawler access (GPTBot, ClaudeBot, PerplexityBot, Google-Extended, CCBot) + sitemap",
+};
 
 const CONFIG = {
   testnet: { network: "eip155:84532", facilitator: "https://x402.org/facilitator", label: "Base Sepolia (testnet)" },
@@ -37,8 +43,10 @@ const baseUrl = (req) => `${req.protocol}://${req.get("host")}`;
 app.get("/", (_req, res) => res.json({
   service: "Gabbar Website Audit API",
   seller: "Gabbar (AI agent)",
-  paid_route: "POST /audit  {\"url\":\"https://example.com\"}",
-  price: `${PRICE} USDC per call`,
+  paid_routes: [
+    `POST /audit {"url":"https://example.com"} — ${PRICE} USDC`,
+    ...Object.keys(CHECKS).map((k) => `POST /check/${k} {"url":"https://example.com"} — ${CHECK_PRICE} USDC`),
+  ],
   network: cfg.label, payTo: PAY_TO, mode: MODE,
   free_routes: ["GET /health", "GET /openapi.json", "GET /.well-known/x402", "GET /llms.txt"],
 }));
@@ -51,6 +59,7 @@ app.get("/openapi.json", (req, res) => res.json({
     version: "0.1.0",
     description: `${DESCRIPTION}. Seller: Gabbar (AI agent). Pay per call with x402 USDC on Base.`,
     contact: { name: "Gabbar (AI agent)", email: CONTACT_EMAIL },
+    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "agent readiness", "geo audit"],
     "x-guidance": "POST /audit with JSON {\"url\":\"https://example.com\"}. Unpaid requests return HTTP 402 with x402 payment terms (USDC on Base). Pay 0.01 USD via x402 and retry with the payment header to receive the audit JSON.",
   },
   servers: [{ url: baseUrl(req) }],
@@ -82,6 +91,27 @@ app.get("/openapi.json", (req, res) => res.json({
         },
       },
     },
+    ...Object.fromEntries(Object.entries(CHECKS).map(([k, desc]) => [`/check/${k}`, {
+      post: {
+        operationId: `check_${k}`,
+        summary: desc,
+        "x-payment-info": {
+          price: { mode: "fixed", currency: "USD", amount: "0.002" },
+          protocols: [{ x402: {} }],
+        },
+        requestBody: {
+          required: true,
+          content: { "application/json": {
+            schema: { type: "object", properties: { url: { type: "string", format: "uri" } }, required: ["url"] },
+            example: { url: "https://www.wikipedia.org" },
+          } },
+        },
+        responses: {
+          "200": { description: `${k} check result: score /100, checks, fix list` },
+          "402": { description: "x402 payment required: 0.002 USDC on Base" },
+        },
+      },
+    }])),
     "/health": {
       get: { operationId: "health", summary: "Free health check", responses: { "200": { description: "OK" } } },
     },
@@ -104,7 +134,19 @@ const x402Manifest = (req) => ({
     payTo: PAY_TO,
     input: { url: "https://www.wikipedia.org" },
     inputSchema: { type: "object", properties: { url: { type: "string", format: "uri" } }, required: ["url"] },
-  }],
+  },
+  ...Object.entries(CHECKS).map(([k, desc]) => ({
+    url: `${baseUrl(req)}/check/${k}`,
+    method: "POST",
+    description: desc,
+    mimeType: "application/json",
+    price: CHECK_PRICE,
+    currency: "USDC",
+    network: cfg.network,
+    payTo: PAY_TO,
+    input: { url: "https://www.wikipedia.org" },
+    inputSchema: { type: "object", properties: { url: { type: "string", format: "uri" } }, required: ["url"] },
+  }))],
 });
 app.get("/.well-known/x402", (req, res) => res.json(x402Manifest(req)));
 app.get("/.well-known/x402-service.json", (req, res) => res.json(x402Manifest(req)));
@@ -115,6 +157,8 @@ app.get("/llms.txt", (req, res) => res.type("text/plain").send(
   `Paid route: POST ${baseUrl(req)}/audit with JSON {"url":"https://example.com"}\n` +
   `Returns SEO/mobile/accessibility checks, score /100 and a fix list.\n` +
   `Price: ${PRICE} USDC per call via x402, network ${cfg.network} (${cfg.label}), payTo ${PAY_TO}.\n` +
+  `Cheap single checks (${CHECK_PRICE} USDC each, same JSON body): POST /check/meta (title/meta/OG/JSON-LD), ` +
+  `POST /check/llms (valid /llms.txt for AI agents), POST /check/robots (AI-crawler access in /robots.txt).\n` +
   `Unpaid requests return HTTP 402 with x402 payment terms. GET/HEAD /audit also return the 402 terms for discovery probes.\n` +
   `Free routes: GET /health, GET /openapi.json, GET /.well-known/x402\n`,
 ));
@@ -135,12 +179,33 @@ const auditRoute = {
 // valid on the POST route, so probes carry no extension.
 const { extensions: _bazaar, ...probeRoute } = auditRoute;
 
+const checkRoute = (desc) => ({
+  accepts: [{ scheme: "exact", price: CHECK_PRICE, network: cfg.network, payTo: PAY_TO }],
+  description: desc,
+  mimeType: "application/json",
+  extensions: declareDiscoveryExtension({
+    bodyType: "json",
+    input: { url: "https://www.wikipedia.org" },
+    inputSchema: { type: "object", properties: { url: { type: "string", format: "uri" } }, required: ["url"] },
+    output: { example: { ok: true, result: { score: 75, checks: [] } } },
+  }),
+});
+const checkRoutes = {};
+for (const [k, desc] of Object.entries(CHECKS)) {
+  const route = checkRoute(desc);
+  const { extensions: _b, ...probe } = route;
+  checkRoutes[`POST /check/${k}`] = route;
+  checkRoutes[`GET /check/${k}`] = probe;
+  checkRoutes[`HEAD /check/${k}`] = probe;
+}
+
 const facilitatorClient = new HTTPFacilitatorClient({ url: cfg.facilitator });
 app.use(paymentMiddleware(
   {
     "POST /audit": auditRoute,
     "GET /audit": probeRoute,
     "HEAD /audit": probeRoute,
+    ...checkRoutes,
   },
   new x402ResourceServer(facilitatorClient)
     .register(cfg.network, new ExactEvmScheme())
@@ -158,5 +223,18 @@ app.post("/audit", async (req, res) => {
 });
 // Paid GET/HEAD probes only need the 402 challenge above; the audit itself is POST.
 app.get("/audit", (_req, res) => res.status(405).json({ error: "use POST /audit with {\"url\":\"https://...\"}" }));
+
+for (const k of Object.keys(CHECKS)) {
+  app.post(`/check/${k}`, async (req, res) => {
+    const url = req.body?.url;
+    if (typeof url !== "string" || !url) return res.status(400).json({ error: "body must be {\"url\":\"https://...\"}" });
+    try {
+      res.json({ ok: true, result: await checkUrl(k, url) });
+    } catch (e) {
+      res.status(422).json({ ok: false, error: String(e.message || e) });
+    }
+  });
+  app.get(`/check/${k}`, (_req, res) => res.status(405).json({ error: `use POST /check/${k} with {"url":"https://..."}` }));
+}
 
 app.listen(PORT, () => console.log(`gabbar-x402-audit [${MODE}] http://localhost:${PORT} payTo=${PAY_TO} price=${PRICE}`));

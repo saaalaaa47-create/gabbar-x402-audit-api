@@ -60,8 +60,7 @@ export function analyzeHtml(html, finalUrl, status, ms, headers) {
   };
 }
 
-export async function auditUrl(raw) {
-  const u = await assertPublicUrl(raw);
+async function fetchCapped(u) {
   const t0 = Date.now();
   const res = await fetch(u, {
     redirect: "follow",
@@ -70,7 +69,91 @@ export async function auditUrl(raw) {
   });
   const ms = Date.now() - t0;
   const buf = Buffer.from(await res.arrayBuffer());
-  const html = buf.subarray(0, 512 * 1024).toString("utf8");
-  const headers = Object.fromEntries(res.headers.entries());
-  return analyzeHtml(html, res.url || u.href, res.status, ms, headers);
+  const text = buf.subarray(0, 512 * 1024).toString("utf8");
+  return { text, finalUrl: res.url || u.href, status: res.status, ms,
+    headers: Object.fromEntries(res.headers.entries()) };
+}
+
+export async function auditUrl(raw) {
+  const u = await assertPublicUrl(raw);
+  const f = await fetchCapped(u);
+  return analyzeHtml(f.text, f.finalUrl, f.status, f.ms, f.headers);
+}
+
+// --- Cheap single checks ($0.002 routes) ---
+
+export function analyzeMeta(html, finalUrl, status) {
+  const base = analyzeHtml(html, finalUrl, status, 0, {});
+  const og = (prop) => new RegExp(`<meta[^>]+property=["']og:${prop}["'][^>]+content=["'][^"']+["']`, "i").test(html) ||
+    new RegExp(`<meta[^>]+content=["'][^"']+["'][^>]+property=["']og:${prop}["']`, "i").test(html);
+  const checks = [
+    ...base.checks.filter((c) => ["title", "meta_description", "viewport_mobile", "single_h1"].includes(c.id)),
+    { id: "og_title", pass: og("title"), detail: og("title") ? "present" : "missing og:title" },
+    { id: "og_image", pass: og("image"), detail: og("image") ? "present" : "missing og:image" },
+    { id: "canonical", pass: /<link[^>]+rel=["']canonical["']/i.test(html), detail: "canonical link" },
+    { id: "json_ld", pass: /application\/ld\+json/i.test(html), detail: "structured data for AI/search" },
+  ];
+  const passed = checks.filter((c) => c.pass).length;
+  return { check: "meta", url: finalUrl, status, title: base.title,
+    score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
+    checks, fixes: checks.filter((c) => !c.pass).map((c) => c.id) };
+}
+
+export function analyzeLlms(text, status, finalUrl) {
+  const present = status === 200 && text.trim().length > 0;
+  const checks = [
+    { id: "llms_present", pass: present, detail: `HTTP ${status}, ${Buffer.byteLength(text)} bytes` },
+    { id: "llms_h1", pass: /^#\s+\S/m.test(text), detail: "starts with # title" },
+    { id: "llms_links", pass: (text.match(/\]\(https?:\/\//g) || []).length >= 3,
+      detail: `${(text.match(/\]\(https?:\/\//g) || []).length} markdown links` },
+    { id: "llms_sections", pass: /^##\s+\S/m.test(text), detail: "has ## sections" },
+  ];
+  const passed = checks.filter((c) => c.pass).length;
+  return { check: "llms", url: finalUrl, status, present,
+    score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
+    checks, fixes: checks.filter((c) => !c.pass).map((c) => c.id) };
+}
+
+const AI_CRAWLERS = ["GPTBot", "ClaudeBot", "PerplexityBot", "Google-Extended", "CCBot", "OAI-SearchBot"];
+
+export function analyzeRobots(text, status, finalUrl) {
+  const present = status === 200 && text.trim().length > 0;
+  // crude group parse: agent blocks with their Disallow rules
+  const groups = {};
+  let agents = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*(user-agent|disallow|allow)\s*:\s*(.*)$/i);
+    if (!m) continue;
+    const [, key, val] = m.map((s) => s.trim());
+    if (key.toLowerCase() === "user-agent") { agents = [val]; groups[val] ??= []; }
+    else for (const a of agents) groups[a]?.push(`${key.toLowerCase()}:${val}`);
+  }
+  const blocked = (bot) => {
+    const rules = groups[bot] ?? groups["*"] ?? [];
+    return rules.includes("disallow:/");
+  };
+  const crawlers = Object.fromEntries(AI_CRAWLERS.map((b) => [b, present ? (blocked(b) ? "blocked" : "allowed") : "no robots.txt"]));
+  const checks = [
+    { id: "robots_present", pass: present, detail: `HTTP ${status}, ${Buffer.byteLength(text)} bytes` },
+    { id: "sitemap_declared", pass: /^\s*sitemap\s*:/im.test(text), detail: "Sitemap: line" },
+    { id: "ai_crawlers_allowed", pass: present && AI_CRAWLERS.some((b) => !blocked(b)),
+      detail: AI_CRAWLERS.filter((b) => present && !blocked(b)).join(",") || "none allowed" },
+  ];
+  const passed = checks.filter((c) => c.pass).length;
+  return { check: "robots", url: finalUrl, status, present, aiCrawlers: crawlers,
+    score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
+    checks, fixes: checks.filter((c) => !c.pass).map((c) => c.id) };
+}
+
+export async function checkUrl(kind, raw) {
+  const u = await assertPublicUrl(raw);
+  if (kind === "meta") {
+    const f = await fetchCapped(u);
+    return analyzeMeta(f.text, f.finalUrl, f.status);
+  }
+  const file = kind === "llms" ? "/llms.txt" : "/robots.txt";
+  const target = await assertPublicUrl(new URL(file, u.origin).href);
+  const f = await fetchCapped(target);
+  return kind === "llms" ? analyzeLlms(f.text, f.status, f.finalUrl)
+    : analyzeRobots(f.text, f.status, f.finalUrl);
 }
