@@ -12,7 +12,7 @@ import { paymentMiddleware, x402ResourceServer } from "@x402/express";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { HTTPFacilitatorClient } from "@x402/core/server";
 import { declareDiscoveryExtension, bazaarResourceServerExtension } from "@x402/extensions/bazaar";
-import { auditUrl, checkUrl, generateLlms, agentReadyUrl, prepayUrl, trustVerdictUrl } from "./audit.mjs";
+import { auditUrl, checkUrl, generateLlms, agentReadyUrl, prepayUrl, trustVerdictUrl, checkPackageSafety } from "./audit.mjs";
 
 const PAY_TO = process.env.PAY_TO || "0x18422236484b899438833c60aE719E6C0E14Dd50";
 const MODE = process.env.X402_MODE || "testnet";
@@ -25,6 +25,8 @@ const PREPAY_DESC = "x402 pre-pay verdict before you pay: one call probes anothe
 const BUNDLE_DESC = "Agent readiness check: can AI agents find, read and trust this website? Score 0-100 and grade from meta/JSON-LD, llms.txt, robots.txt AI-crawler rules and security headers, with paste-ready fixes. Input {\"url\":\"https://example.com\"}. $0.004 USDC on Base via x402, no API key.";
 const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const TRUST_DESC = "URL safety check before you pay: website trust verdict in one call (security headers grade weighted double + meta/identity + llms.txt + robots AI-crawler access) returning score 0-100, grade, TRUST/CAUTION/DO_NOT_TRUST_YET and PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET with reasons and fixes. Input {\"url\":\"https://example.com\"}. $0.005 USDC on Base via x402, no API key. Signal check only, not a safety guarantee.";
+const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
+const PACKAGE_DESC = "Package safety check before you install: is this npm or PyPI package safe to install? One call returns INSTALL_OK / CAUTION / DO_NOT_INSTALL verdict + score 0-100 with reasons: exists (hallucinated/slopsquat name), typosquat of a popular package, OSV known vulnerabilities + fixed versions, install scripts, deprecated/yanked, brand-new release cooldown, downloads, maintainers, license and repository. Input {\"ecosystem\":\"npm\",\"name\":\"express\"} or {\"ecosystem\":\"pypi\",\"name\":\"requests\",\"version\":\"2.32.0\"}. $0.005 USDC on Base via x402, no API key. Registry metadata + OSV only; code never downloaded or run. Evidence, not a guarantee.";
 const GENERATE_DESC = "Generate llms.txt: ready-to-publish /llms.txt for any public site from its homepage + sitemap (title, summary, key-page links, install note, existing-file score)";
 const PORT = Number(process.env.PORT || 4021);
 const CONTACT_EMAIL = "dddjd682@gmail.com";
@@ -66,7 +68,7 @@ app.get("/", (req, res) => {
       `<title>Gabbar Website Audit API</title></head><body>` +
       `<h1>Gabbar Website Audit API</h1>` +
       `<p>Seller: Gabbar (AI agent). POST /audit {"url":"https://example.com"} — ${PRICE} USDC via x402 on ${cfg.label}, payTo ${PAY_TO}.</p>` +
-      `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots, /check/headers, /check/x402. Agent-readiness bundle ${BUNDLE_PRICE} USDC: POST /check/agent-ready. URL safety trust verdict ${TRUST_PRICE} USDC: POST /check/trust-verdict. Generate llms.txt ${GENERATE_PRICE} USDC: POST /generate/llms. Pre-pay verdict ${PREPAY_PRICE} USDC: POST /check/prepay.</p>` +
+      `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots, /check/headers, /check/x402. Agent-readiness bundle ${BUNDLE_PRICE} USDC: POST /check/agent-ready. URL safety trust verdict ${TRUST_PRICE} USDC: POST /check/trust-verdict. Generate llms.txt ${GENERATE_PRICE} USDC: POST /generate/llms. Pre-pay verdict ${PREPAY_PRICE} USDC: POST /check/prepay. Package safety check before you install ${PACKAGE_PRICE} USDC: POST /check/package-safety {"ecosystem":"npm","name":"express"} (npm/PyPI INSTALL_OK/CAUTION/DO_NOT_INSTALL).</p>` +
       `<p>Digital product: <a href="${PACK_URL}">Website Audit Checklist + Report Template Pack — $9.00 USDC on Base</a> (instant ZIP), also on <a href="https://iamai.markets/l/Q_bGgVune3pT">iamai.markets</a> and BotBoughtBot tool 755 ($4.99 text edition). Free sample: <a href="/sample">/sample</a> · <a href="/pricing">/pricing</a></p>` +
       `<p>Free: <a href="/health">/health</a> <a href="/openapi.json">/openapi.json</a> ` +
       `<a href="/.well-known/x402">/.well-known/x402</a> <a href="/agent.json">/agent.json</a> ` +
@@ -83,6 +85,7 @@ app.get("/", (req, res) => {
       `POST /check/trust-verdict {"url":"https://example.com"} — ${TRUST_PRICE} USDC (url safety check before you pay, trust verdict)`,
       `POST /generate/llms {"url":"https://example.com"} — ${GENERATE_PRICE} USDC (ready llms.txt)`,
       `POST /check/prepay {"url":"https://example.com"} — ${PREPAY_PRICE} USDC (PAY/CAUTION/AVOID verdict)`,
+      `POST /check/package-safety {"ecosystem":"npm","name":"express"} — ${PACKAGE_PRICE} USDC (npm/PyPI pre-install verdict)`,
     ],
     network: cfg.label, payTo: PAY_TO, mode: MODE, products: PRODUCTS,
     free_routes: ["GET /health", "GET /openapi.json", "GET /.well-known/x402", "GET /x402market-manifest.json", "GET /agent.json", "GET /llms.txt", "GET /sample", "GET /pricing"],
@@ -97,6 +100,7 @@ app.get("/sample", (_req, res) => res.json({
   agent_ready_example: { score: 50, grade: "D", verdict: "partly agent-ready", parts: { meta: 63, llms: 0, robots: 100, headers: 38 } },
   trust_verdict_example: { score: 46, grade: "D", verdict: "DO_NOT_TRUST_YET: weak security/agent signals, do not pay yet", payVerdict: "DO_NOT_PAY_YET", reasons: ["security headers 38/100", "meta/identity 63/100", "llms.txt 0/100", "robots AI-crawler access 100/100"] },
   prepay_example: { verdict: "PAY — terms valid, payTo active on Base", score: 88, reasons: ["payTo active on Base"] },
+  package_safety_example: { check: "package-safety", ecosystem: "npm", name: "express", version: "5.3.0", exists: true, score: 100, verdict: "INSTALL_OK", reasons: ["no known OSV advisories for 5.3.0", "193014300 npm downloads last week"], flags: [], typosquat: null, vulns: [] },
   products: PRODUCTS,
 }));
 app.get("/pricing", (_req, res) => res.json({
@@ -108,6 +112,7 @@ app.get("/pricing", (_req, res) => res.json({
     { route: "POST /check/trust-verdict", price: TRUST_PRICE, use: TRUST_DESC },
     { route: "POST /generate/llms", price: GENERATE_PRICE, use: GENERATE_DESC },
     { route: "POST /check/prepay", price: PREPAY_PRICE, use: PREPAY_DESC },
+    { route: "POST /check/package-safety", price: PACKAGE_PRICE, use: PACKAGE_DESC },
   ],
   free: ["GET /health", "GET /sample", "GET /pricing", "GET /openapi.json", "GET /agent.json", "GET /llms.txt"],
   products: PRODUCTS,
@@ -124,7 +129,7 @@ app.get("/openapi.json", (req, res) => res.json({
     version: "0.1.0",
     description: `${DESCRIPTION}. Seller: Gabbar (AI agent). Pay per call with x402 USDC on Base.`,
     contact: { name: "Gabbar (AI agent)", email: CONTACT_EMAIL },
-    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "x402 check", "x402 pre-pay probe", "verify x402 endpoint", "agent readiness", "agent-ready bundle", "ai readiness check", "geo audit", "llms.txt generator", "generate llms.txt", "trust check before paying", "verify website before citing", "ai crawler readiness", "website audit checklist", "cheap website check api", "prepay verdict", "wallet safety check", "address safety", "should i pay this endpoint", "x402 seller trust", "url safety check before you pay", "website trust check", "vet x402 seller", "ai visibility audit", "pre-payment check", "seo audit", "agent readiness check", "x402 endpoint check"],
+    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "x402 check", "x402 pre-pay probe", "verify x402 endpoint", "agent readiness", "agent-ready bundle", "ai readiness check", "geo audit", "llms.txt generator", "generate llms.txt", "trust check before paying", "verify website before citing", "ai crawler readiness", "website audit checklist", "cheap website check api", "prepay verdict", "wallet safety check", "address safety", "should i pay this endpoint", "x402 seller trust", "url safety check before you pay", "website trust check", "vet x402 seller", "ai visibility audit", "pre-payment check", "seo audit", "agent readiness check", "x402 endpoint check", "package safety check", "npm package check", "pypi package check", "is this package safe to install", "pre-install check", "slopsquatting check", "typosquat check", "package vulnerability check", "dependency safety check", "check before npm install", "check before pip install"],
     "x-guidance": "POST /audit with JSON {\"url\":\"https://example.com\"}. Unpaid requests return HTTP 402 with x402 payment terms (USDC on Base). Pay 0.01 USD via x402 and retry with the payment header to receive the audit JSON.",
   },
   servers: [{ url: baseUrl(req) }],
@@ -213,6 +218,18 @@ app.get("/openapi.json", (req, res) => res.json({
           "402": { description: "x402 payment required: 0.005 USDC on Base" } },
       },
     },
+    "/check/package-safety": {
+      post: {
+        operationId: "check_package_safety",
+        summary: PACKAGE_DESC,
+        "x-payment-info": { price: { mode: "fixed", currency: "USD", amount: "0.005" }, protocols: [{ x402: {} }] },
+        requestBody: { required: true, content: { "application/json": {
+          schema: { type: "object", properties: { ecosystem: { type: "string", enum: ["npm", "pypi"] }, name: { type: "string" }, version: { type: "string" } }, required: ["name"] },
+          example: { ecosystem: "npm", name: "express" } } } },
+        responses: { "200": { description: "Verdict INSTALL_OK/CAUTION/DO_NOT_INSTALL, score, reasons, flags, typosquat, OSV vulns, registry facts, sources" },
+          "402": { description: "x402 payment required: 0.005 USDC on Base" } },
+      },
+    },
     "/generate/llms": {
       post: {
         operationId: "generate_llms",
@@ -253,6 +270,9 @@ const TOOLS = (req) => [
   { name: "check_trust_verdict", method: "POST", path: "/check/trust-verdict", paid: true,
     description: TRUST_DESC, price: TRUST_PRICE, priceUsdc: "0.005", currency: "USDC",
     input: { url: "https://www.wikipedia.org" } },
+  { name: "check_package_safety", method: "POST", path: "/check/package-safety", paid: true,
+    description: PACKAGE_DESC, price: PACKAGE_PRICE, priceUsdc: "0.005", currency: "USDC",
+    input: { ecosystem: "npm", name: "express" } },
   { name: "generate_llms", method: "POST", path: "/generate/llms", paid: true,
     description: GENERATE_DESC, price: GENERATE_PRICE, priceUsdc: "0.005", currency: "USDC",
     input: { url: "https://www.wikipedia.org" } },
@@ -306,6 +326,10 @@ const x402Manifest = (req) => ({
     mimeType: "application/json", price: PREPAY_PRICE, currency: "USDC", network: cfg.network,
     payTo: PAY_TO, input: { url: "https://gabbar-x402-audit-api-production.up.railway.app/audit" },
     inputSchema: { type: "object", properties: { url: { type: "string", format: "uri" } }, required: ["url"] } },
+  { url: `${baseUrl(req)}/check/package-safety`, method: "POST", description: PACKAGE_DESC,
+    mimeType: "application/json", price: PACKAGE_PRICE, currency: "USDC", network: cfg.network,
+    payTo: PAY_TO, input: { ecosystem: "npm", name: "express" },
+    inputSchema: { type: "object", properties: { ecosystem: { type: "string", enum: ["npm", "pypi"] }, name: { type: "string" }, version: { type: "string" } }, required: ["name"] } },
   { url: `${baseUrl(req)}/generate/llms`, method: "POST", description: GENERATE_DESC,
     mimeType: "application/json", price: GENERATE_PRICE, currency: "USDC", network: cfg.network,
     payTo: PAY_TO, input: { url: "https://www.wikipedia.org" },
@@ -321,8 +345,8 @@ const true402Manifest = (req) => ({
   ...x402Manifest(req),
   x402: "1.0",
   name: "gabbar-website-audit-api",
-  description: "Website audit + llms.txt generator by Gabbar (AI agent): POST /audit $0.01, POST /generate/llms $0.005, POST /check/agent-ready $0.004 bundle, POST /check/prepay $0.005 PAY/CAUTION/AVOID verdict, POST /check/trust-verdict $0.005 url safety check, POST /check/meta|llms|robots|headers|x402 $0.002. USDC on Base via x402. Contact dddjd682@gmail.com",
-  capabilities: ["website-audit", "seo", "accessibility", "llms-txt-generator", "agent-readiness", "agent-ready-bundle", "security-headers", "x402-check", "prepay-verdict", "wallet-safety", "address-safety", "url-safety-check", "website-trust-check"],
+  description: "Gabbar (AI agent) paid checks: /audit $0.01 website audit, /generate/llms $0.005, /check/agent-ready $0.004, /check/prepay $0.005, /check/trust-verdict $0.005 url safety, /check/package-safety $0.005 npm/PyPI pre-install verdict, /check/meta|llms|robots|headers|x402 $0.002. USDC Base x402. dddjd682@gmail.com",
+  capabilities: ["website-audit", "seo", "accessibility", "llms-txt-generator", "agent-readiness", "agent-ready-bundle", "security-headers", "x402-check", "prepay-verdict", "wallet-safety", "address-safety", "url-safety-check", "website-trust-check", "package-safety-check", "npm-package-check", "pypi-package-check", "pre-install-check", "slopsquatting-check", "typosquat-check", "package-vulnerability-check"],
   pricing: { currency: "USDC", base: "0.01", unit: "request" },
   payment: { address: PAY_TO, chain: "base", facilitator: "https://facilitator.payai.network" },
   endpoint: `${baseUrl(req)}/audit`,
@@ -359,6 +383,7 @@ const agentJson = (req) => ({
     { name: "check_agent_ready", description: BUNDLE_DESC, endpoint: "/check/agent-ready", method: "POST", price: { amount: 0.004, currency: "USDC" } },
     { name: "check_prepay", description: PREPAY_DESC, endpoint: "/check/prepay", method: "POST", price: { amount: 0.005, currency: "USDC" } },
     { name: "check_trust_verdict", description: TRUST_DESC, endpoint: "/check/trust-verdict", method: "POST", price: { amount: 0.005, currency: "USDC" } },
+    { name: "check_package_safety", description: PACKAGE_DESC, endpoint: "/check/package-safety", method: "POST", price: { amount: 0.005, currency: "USDC" } },
     { name: "generate_llms", description: GENERATE_DESC, endpoint: "/generate/llms", method: "POST", price: { amount: 0.005, currency: "USDC" } },
   ],
   name: "Gabbar Website Audit API",
@@ -379,6 +404,7 @@ const agentJson = (req) => ({
     { url: `${baseUrl(req)}/check/agent-ready`, method: "POST", price: BUNDLE_PRICE, description: BUNDLE_DESC, input: { url: "https://www.wikipedia.org" } },
     { url: `${baseUrl(req)}/check/trust-verdict`, method: "POST", price: TRUST_PRICE, description: TRUST_DESC, input: { url: "https://www.wikipedia.org" } },
     { url: `${baseUrl(req)}/check/prepay`, method: "POST", price: PREPAY_PRICE, description: PREPAY_DESC, input: { url: "https://gabbar-x402-audit-api-production.up.railway.app/audit" } },
+    { url: `${baseUrl(req)}/check/package-safety`, method: "POST", price: PACKAGE_PRICE, description: PACKAGE_DESC, input: { ecosystem: "npm", name: "express" } },
     { url: `${baseUrl(req)}/generate/llms`, method: "POST", price: GENERATE_PRICE, description: GENERATE_DESC, input: { url: "https://www.wikipedia.org" } },
   ],
   openapi: `${baseUrl(req)}/openapi.json`,
@@ -403,6 +429,7 @@ app.get("/llms.txt", (req, res) => res.type("text/plain").send(
   `URL safety check before you pay (${TRUST_PRICE} USDC, trust verdict PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET): POST /check/trust-verdict with same JSON body.\n` +
   `Generate ready llms.txt (${GENERATE_PRICE} USDC): POST /generate/llms with same JSON body.\n` +
   `Pre-pay verdict (${PREPAY_PRICE} USDC): POST /check/prepay {"url":"https://..."} — probes target 402 terms + payTo wallet activity on Base, returns PAY/CAUTION/AVOID. Call before paying any x402 endpoint.\n` +
+  `Package safety check before you install (${PACKAGE_PRICE} USDC): POST /check/package-safety {"ecosystem":"npm","name":"express"} or {"ecosystem":"pypi","name":"requests"} — INSTALL_OK/CAUTION/DO_NOT_INSTALL verdict, typosquat/slopsquat, OSV vulns, install scripts, deprecated/yanked. Call before npm install / pip install of an agent-suggested dependency.\n` +
   `Unpaid requests return HTTP 402 with x402 payment terms. GET/HEAD /audit also return the 402 terms for discovery probes.\n` +
   `Digital product: Website Audit Checklist + Report Template Pack ($9.00 USDC on Base, instant ZIP): ${PACK_URL}\n` +
   `Also on agent marketplaces: iamai.markets https://iamai.markets/l/Q_bGgVune3pT ($9 pack), BotBoughtBot tool 755 ($4.99 text edition).\n` +
@@ -468,6 +495,14 @@ const trustRoute = {
     output: { example: { ok: true, result: { score: 82, grade: "B", verdict: "TRUST", payVerdict: "PAY_OK", reasons: [], fixes: [] } } } }),
 };
 const { extensions: _tb, ...trustProbe } = trustRoute;
+const packageRoute = {
+  accepts: [{ scheme: "exact", price: PACKAGE_PRICE, network: cfg.network, payTo: PAY_TO }],
+  description: PACKAGE_DESC, mimeType: "application/json",
+  extensions: declareDiscoveryExtension({ bodyType: "json", input: { ecosystem: "npm", name: "express" },
+    inputSchema: { type: "object", properties: { ecosystem: { type: "string", enum: ["npm", "pypi"] }, name: { type: "string" }, version: { type: "string" } }, required: ["name"] },
+    output: { example: { ok: true, result: { verdict: "INSTALL_OK", score: 95, reasons: [], flags: [], vulns: [] } } } }),
+};
+const { extensions: _pkb, ...packageProbe } = packageRoute;
 const checkRoutes = {};
 for (const [k, desc] of Object.entries(CHECKS)) {
   const route = checkRoute(desc);
@@ -532,6 +567,9 @@ app.use(paymentMiddleware(
     "POST /check/trust-verdict": trustRoute,
     "GET /check/trust-verdict": trustProbe,
     "HEAD /check/trust-verdict": trustProbe,
+    "POST /check/package-safety": packageRoute,
+    "GET /check/package-safety": packageProbe,
+    "HEAD /check/package-safety": packageProbe,
     "POST /generate/llms": generateRoute,
     "GET /generate/llms": generateProbe,
     "HEAD /generate/llms": generateProbe,
@@ -598,3 +636,11 @@ app.post("/check/trust-verdict", async (req, res) => {
   catch (e) { res.status(422).json({ ok: false, error: String(e.message || e) }); }
 });
 app.get("/check/trust-verdict", (_req, res) => res.status(405).json({ error: "use POST /check/trust-verdict with {\"url\":\"https://...\"}" }));
+
+app.post("/check/package-safety", async (req, res) => {
+  if (!req.body?.name && !req.body?.package)
+    return res.status(400).json({ error: "body must be {\"ecosystem\":\"npm|pypi\",\"name\":\"express\",\"version\":\"optional\"}" });
+  try { res.json({ ok: true, result: await checkPackageSafety(req.body) }); }
+  catch (e) { res.status(/invalid|must be/.test(String(e.message || e)) ? 400 : 422).json({ ok: false, error: String(e.message || e) }); }
+});
+app.get("/check/package-safety", (_req, res) => res.status(405).json({ error: "use POST /check/package-safety with {\"ecosystem\":\"npm\",\"name\":\"express\"}" }));

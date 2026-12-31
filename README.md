@@ -205,3 +205,46 @@ deploy-staged-v2 (sample/pricing), 3-way with v2 as ancestor.
   5000, /sample, /pricing -> resubmit true402 (expect tool_count 11)
   + Entangle (expect paid_count 10). Do NOT deploy v2/v3/prepay
   staged separately — v4 supersedes all three.
+
+## v5 SUPERSET (31 Dec 2026 lane B — staged, NOT deployed)
+v4 + 11th paid route, chosen by demand review token-safety vs
+package-safety (detail: `../../round-1752-lane-b.md`):
+- NEW `POST /check/package-safety` **$0.005 USDC** — package safety
+  check before you install (npm/PyPI): input
+  `{"ecosystem":"npm","name":"express"}` /
+  `{"ecosystem":"pypi","name":"requests","version":"2.32.0"}`
+  (also `name@version` / `name==version`). Returns
+  INSTALL_OK / CAUTION / DO_NOT_INSTALL + score 0-100 + reasons/flags:
+  exists (hallucinated/slopsquat), typosquat of popular package
+  (edit-distance vs curated top lists), OSV known vulnerabilities +
+  fixed versions (MAL- malicious = hard block), npm install scripts
+  (+suspicious pipe-to-shell/eval/env pattern), deprecated/yanked,
+  PyPI sdist-only, brand-new release <72h cooldown, weekly npm
+  downloads, maintainers, license, repository, not-latest.
+  Sources: registry.npmjs.org, api.npmjs.org, pypi.org JSON,
+  api.osv.dev — free official APIs, allowlisted hosts only (no
+  user-supplied URL). Package code never downloaded/installed/run.
+  Evidence, not a safety guarantee.
+- Why not token-safety: payers richer ($0.005 true402 to $0.03-0.05
+  deep verdicts; one token-safety service 49 wallets / $208 / 30d)
+  but incumbents run live honeypot sell simulation + liquidity +
+  holders; a shallow bytecode clone would be inferior and a false
+  SAFE can lose buyer money. Package gap: median $0.01, Q1 $0.005
+  (77 offers), combined verdict only 7/77 — we bundle at $0.005.
+- Wired everywhere: payment route + GET/HEAD 402 probes, bazaar
+  discovery (input example/schema), OpenAPI x-payment-info $0.005 +
+  11 new x-keywords, TOOLS/manifest resources/agent intents+endpoints
+  (11 paid, tools 12 incl health), true402 description+capabilities
+  (package-safety-check, npm/pypi-package-check, pre-install-check,
+  slopsquatting/typosquat-check), homepage/root/pricing/sample/llms.txt.
+- ALL 51 TESTS PASS (was 48; +package scorer fixtures, +package 402
+  amount=5000 testnet+mainnet, counts 10->11 paid). Live-function
+  sample (unpaid direct, no payment): express@5.3.0 INSTALL_OK 100;
+  lodash@4.17.20 DO_NOT_INSTALL 40 (4 OSV advisories, fixed 4.17.21+);
+  requests@2.34.2 INSTALL_OK 100; nonexistent name DO_NOT_INSTALL 0.
+- Parent deploy: upload these 4 files to GitHub root
+  (saaalaaa47-create/gabbar-x402-audit-api) -> Railway Deploy latest
+  -> verify live POST /check/package-safety unpaid 402 amount 5000
+  payTo Gabbar, /sample, /pricing (11 paid) -> resubmit true402
+  (expect tool_count 12) + Entangle (expect paid_count 11).
+  v5 supersedes v4; do not deploy v4 separately.

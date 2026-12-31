@@ -427,3 +427,203 @@ export function combineTrustVerdict(agentReady) {
 export async function trustVerdictUrl(raw) {
   return combineTrustVerdict(await agentReadyUrl(raw));
 }
+
+// --- Package safety pre-install verdict ($0.005, lane B 31 Dec 2026) ---
+// Demand: package-scan median $0.01 / Q1 $0.005 across 77 x402 offers
+// (Tanod Bazaar snapshot 2026-10-10, hand-checked); combined pre-install
+// verdict was only 7/77 primary function. Token-safety payers are richer
+// but incumbents run live honeypot sell simulation — a shallow bytecode
+// clone would be inferior/misleading, so package-safety is the honest MVP.
+// Sources (free, official, allowlisted hosts only — no user-supplied URL,
+// so no SSRF surface): registry.npmjs.org + api.npmjs.org downloads,
+// pypi.org JSON API, api.osv.dev /v1/query. Metadata + advisories only:
+// package code is never downloaded, installed or executed.
+const POPULAR_NPM = ["react","react-dom","express","lodash","axios","chalk","commander","debug","typescript","vite","webpack","eslint","prettier","jest","mocha","next","vue","angular","svelte","tailwindcss","zod","uuid","dotenv","cors","mongoose","prisma","socket.io","ws","yargs","inquirer","node-fetch","request","moment","dayjs","underscore","async","glob","rimraf","mkdirp","semver","minimist","qs","body-parser","jsonwebtoken","bcrypt","passport","pg","mysql2","redis","ioredis","openai","langchain","@types/node","@angular/core","@babel/core","@vue/compiler-sfc","three","babylonjs","electron","puppeteer","playwright","cheerio","sharp","jimp","ffmpeg-static"];
+const POPULAR_PYPI = ["requests","numpy","pandas","django","flask","fastapi","pytest","setuptools","pip","wheel","urllib3","certifi","charset-normalizer","idna","six","python-dateutil","pytz","pyyaml","click","jinja2","markupsafe","werkzeug","sqlalchemy","pydantic","typing-extensions","annotated-types","httpx","aiohttp","boto3","botocore","s3transfer","cryptography","cffi","pycparser","pillow","matplotlib","scipy","scikit-learn","tensorflow","torch","transformers","openai","langchain","beautifulsoup4","lxml","selenium","playwright","uvicorn","starlette","gunicorn","celery","redis","psycopg2","pymongo","mysql-connector-python","openpyxl","xlrd","tqdm","colorama","packaging","attrs","pluggy","iniconfig","exceptiongroup","tomli","regex","filelock","huggingface-hub","tokenizers","safetensors","numpy-financial","python-dotenv","loguru","rich","typer","black","flake8","mypy","ruff"];
+const editDistance = (a, b) => {
+  const dp = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 0; j <= b.length; j++) dp[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+    dp[i][j] = Math.min(dp[i-1][j] + 1, dp[i][j-1] + 1, dp[i-1][j-1] + (a[i-1] === b[j-1] ? 0 : 1));
+  return dp[a.length][b.length];
+};
+export function typosquatOf(ecosystem, name) {
+  const list = ecosystem === "npm" ? POPULAR_NPM : POPULAR_PYPI;
+  const n = name.toLowerCase();
+  if (list.includes(n)) return null;
+  const bare = n.replace(/^@[^/]+\//, "");
+  let best = null;
+  for (const p of list) {
+    const pb = p.replace(/^@[^/]+\//, "");
+    const sepVariant = bare.replace(/[-_.]/g, "") === pb.replace(/[-_.]/g, "") && bare !== pb;
+    const d = sepVariant ? 1 : editDistance(bare, pb);
+    if ((d === 1 || (d === 2 && bare.length >= 8)) && (!best || d < best.distance))
+      best = { closest: p, distance: d, separatorVariant: sepVariant };
+  }
+  return best;
+}
+export function normalizePackageInput(input = {}) {
+  let eco = String(input.ecosystem || "npm").toLowerCase().trim();
+  if (["py", "python", "pypi"].includes(eco)) eco = "pypi";
+  if (["js", "node", "nodejs", "npm"].includes(eco)) eco = "npm";
+  if (!["npm", "pypi"].includes(eco)) throw new Error("ecosystem must be npm or pypi");
+  let name = String(input.name || input.package || "").trim();
+  let version = input.version ? String(input.version).trim() : null;
+  if (eco === "pypi" && name.includes("==")) { const [a, b] = name.split("=="); name = a.trim(); version = version || b.trim(); }
+  if (eco === "npm" && !version) {
+    const at = name.lastIndexOf("@");
+    if (at > 0) { version = name.slice(at + 1); name = name.slice(0, at); }
+  }
+  if (eco === "npm") {
+    name = name.toLowerCase();
+    if (!/^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name) || name.length > 214)
+      throw new Error("invalid npm package name");
+  } else {
+    if (!/^[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]$/.test(name) || name.length > 100)
+      throw new Error("invalid PyPI package name");
+    name = name.toLowerCase().replace(/[-_.]+/g, "-");
+  }
+  if (version && !/^[A-Za-z0-9][A-Za-z0-9.+-]*$/.test(version)) throw new Error("invalid version");
+  return { ecosystem: eco, name, version };
+}
+const SUSPICIOUS_SCRIPT = /(curl|wget)[^|]*\|\s*(sh|bash)|eval\s*\(|base64\s+(-d|--decode)|child_process|process\.env|https?:\/\/\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/i;
+export function scorePackageSafety(f) {
+  const reasons = [], flags = [];
+  if (!f.exists) {
+    return { score: 0, verdict: "DO_NOT_INSTALL",
+      reasons: [`${f.ecosystem} package "${f.name}" does not exist on the registry — hallucinated/slopsquat name risk; do not install`],
+      flags: ["not_found", ...(f.typosquat ? ["typosquat"] : [])] };
+  }
+  let score = 100;
+  const vulns = f.vulns || [];
+  const malicious = vulns.some((v) => /^MAL-/i.test(v.id) || (v.aliases || []).some((a) => /^MAL-/i.test(a)));
+  if (malicious) { score = 0; flags.push("malicious_advisory"); reasons.push("OSV malicious-package advisory (MAL-) for this version"); }
+  else if (vulns.length) {
+    const sev = (v) => /CRITICAL/i.test(v.severity || "") ? 25 : /HIGH/i.test(v.severity || "") ? 20 : /MODERATE|MEDIUM/i.test(v.severity || "") ? 12 : 8;
+    const cut = Math.min(50, vulns.reduce((s, v) => s + sev(v), 0));
+    score -= cut; flags.push("known_vulnerabilities");
+    reasons.push(`${vulns.length} known OSV advisor${vulns.length === 1 ? "y" : "ies"} for ${f.version}` +
+      (vulns[0]?.fixed?.length ? `; fixed in ${vulns[0].fixed.join(", ")}` : ""));
+  } else reasons.push(`no known OSV advisories for ${f.version}`);
+  if (f.deprecated) { score -= 40; flags.push("deprecated"); reasons.push(`deprecated: ${String(f.deprecated).slice(0, 120)}`); }
+  if (f.yanked) { score -= 40; flags.push("yanked"); reasons.push("this version is yanked on PyPI"); }
+  const scripts = f.installScripts || [];
+  if (scripts.length) {
+    const bad = scripts.some((s) => SUSPICIOUS_SCRIPT.test(s.command || ""));
+    score -= bad ? 35 : 15; flags.push(bad ? "suspicious_install_script" : "install_script");
+    reasons.push(`runs install script(s) ${scripts.map((s) => s.name).join(", ")}${bad ? " with suspicious pattern (pipe-to-shell/eval/env/network)" : ""}`);
+  }
+  if (f.sdistOnly) { score -= 10; flags.push("sdist_only"); reasons.push("PyPI sdist-only release: install builds from source (setup.py execution risk)"); }
+  if (f.typosquat) {
+    score -= f.typosquat.distance === 1 ? 35 : 20; flags.push("typosquat");
+    reasons.push(`name is edit-distance ${f.typosquat.distance} from popular "${f.typosquat.closest}" — verify you meant this package`);
+  }
+  const days = (iso) => iso ? (Date.now() - Date.parse(iso)) / 864e5 : null;
+  const vAge = days(f.publishedAt), pAge = days(f.createdAt);
+  if (vAge !== null && vAge < 3) { score -= 15; flags.push("brand_new_release"); reasons.push(`version published ${Math.max(0, Math.floor(vAge))}d ago (<72h supply-chain cooldown)`); }
+  else if (vAge !== null && vAge < 14) { score -= 7; reasons.push(`version published ${Math.floor(vAge)}d ago`); }
+  if (pAge !== null && pAge < 30) { score -= 15; flags.push("new_package"); reasons.push(`package first published ${Math.max(0, Math.floor(pAge))}d ago`); }
+  else if (pAge !== null && pAge < 180) score -= 5;
+  if (f.weeklyDownloads != null) {
+    if (f.weeklyDownloads < 100) { score -= 15; flags.push("low_downloads"); reasons.push(`only ${f.weeklyDownloads} npm downloads last week`); }
+    else if (f.weeklyDownloads < 1000) { score -= 7; reasons.push(`${f.weeklyDownloads} npm downloads last week`); }
+    else reasons.push(`${f.weeklyDownloads} npm downloads last week`);
+  }
+  if (f.maintainers != null && f.maintainers <= 1) { score -= 5; reasons.push(`${f.maintainers} maintainer(s) — bus-factor risk`); }
+  if (!f.license) { score -= 10; flags.push("no_license"); reasons.push("no license declared"); }
+  if (!f.repository) { score -= 10; flags.push("no_repository"); reasons.push("no source repository declared"); }
+  if (f.latestVersion && f.version && f.version !== f.latestVersion) { score -= 5; reasons.push(`not latest (latest ${f.latestVersion})`); }
+  score = Math.max(0, Math.min(100, Math.round(score)));
+  const verdict = malicious || score < 50 ? "DO_NOT_INSTALL" : score >= 80 ? "INSTALL_OK" : "CAUTION";
+  return { score, verdict, reasons, flags };
+}
+async function fetchJsonCapped(url, opts = {}, cap = 8 * 1024 * 1024) {
+  const res = await fetch(url, { ...opts, signal: AbortSignal.timeout(10000),
+    headers: { "user-agent": "GabbarAuditBot/0.1 (AI agent; package safety check)", ...(opts.headers || {}) } });
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > cap) throw new Error(`upstream response too large: ${new URL(url).host}`);
+  let json = null;
+  try { json = JSON.parse(buf.subarray(0, cap).toString("utf8")); } catch { /* non-json */ }
+  return { status: res.status, json };
+}
+async function osvVulns(ecosystem, name, version) {
+  try {
+    const { status, json } = await fetchJsonCapped("https://api.osv.dev/v1/query", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ package: { name, ecosystem: ecosystem === "npm" ? "npm" : "PyPI" }, version }) });
+    if (status !== 200 || !json) return { vulns: [], osvOk: false };
+    return { osvOk: true, vulns: (json.vulns || []).slice(0, 20).map((v) => ({
+      id: v.id, aliases: v.aliases || [], summary: String(v.summary || "").slice(0, 200),
+      severity: v.database_specific?.severity || v.severity?.[0]?.score || null,
+      fixed: [...new Set((v.affected || []).flatMap((a) => (a.ranges || []).flatMap((r) =>
+        (r.events || []).filter((e) => e.fixed).map((e) => e.fixed))))].slice(0, 5),
+    })) };
+  } catch { return { vulns: [], osvOk: false }; }
+}
+export async function checkPackageSafety(input) {
+  const { ecosystem, name, version: asked } = normalizePackageInput(input);
+  const typosquat = typosquatOf(ecosystem, name);
+  let facts;
+  if (ecosystem === "npm") {
+    const enc = encodeURIComponent(name);
+    const [reg, dl] = await Promise.all([
+      fetchJsonCapped(`https://registry.npmjs.org/${enc}`),
+      fetchJsonCapped(`https://api.npmjs.org/downloads/point/last-week/${enc}`).catch(() => ({ status: 0, json: null })),
+    ]);
+    if (reg.status === 404) facts = { exists: false, ecosystem, name, typosquat };
+    else if (reg.status !== 200 || !reg.json) throw new Error(`npm registry upstream HTTP ${reg.status}`);
+    else {
+      const latestVersion = reg.json["dist-tags"]?.latest || null;
+      const version = asked || latestVersion;
+      const vm = reg.json.versions?.[version];
+      if (!vm) facts = { exists: true, ecosystem, name, version, latestVersion, typosquat,
+        deprecated: `version ${version} not found on registry`, vulns: [], license: null, repository: null };
+      else facts = { exists: true, ecosystem, name, version, latestVersion, typosquat,
+        deprecated: vm.deprecated || null, yanked: false,
+        installScripts: ["preinstall", "install", "postinstall"].filter((k) => vm.scripts?.[k])
+          .map((k) => ({ name: k, command: String(vm.scripts[k]).slice(0, 300) })),
+        publishedAt: reg.json.time?.[version] || null, createdAt: reg.json.time?.created || null,
+        weeklyDownloads: dl.json?.downloads ?? null,
+        maintainers: Array.isArray(reg.json.maintainers) ? reg.json.maintainers.length : null,
+        license: typeof vm.license === "string" ? vm.license : vm.license?.type || null,
+        repository: typeof vm.repository === "string" ? vm.repository : vm.repository?.url || reg.json.repository?.url || null };
+    }
+  } else {
+    const reg = await fetchJsonCapped(`https://pypi.org/pypi/${encodeURIComponent(name)}/json`);
+    if (reg.status === 404) facts = { exists: false, ecosystem, name, typosquat };
+    else if (reg.status !== 200 || !reg.json) throw new Error(`PyPI upstream HTTP ${reg.status}`);
+    else {
+      const info = reg.json.info || {};
+      const latestVersion = info.version || null;
+      const version = asked || latestVersion;
+      const files = reg.json.releases?.[version] || [];
+      const allTimes = Object.values(reg.json.releases || {}).flat().map((f) => f.upload_time_iso_8601).filter(Boolean).sort();
+      facts = { exists: true, ecosystem, name, version, latestVersion, typosquat,
+        deprecated: files.length === 0 ? `version ${version} has no files on PyPI` : null,
+        yanked: files.length > 0 && files.every((f) => f.yanked),
+        installScripts: [], sdistOnly: files.length > 0 && files.every((f) => f.packagetype === "sdist"),
+        publishedAt: files.map((f) => f.upload_time_iso_8601).filter(Boolean).sort()[0] || null,
+        createdAt: allTimes[0] || null, weeklyDownloads: null, maintainers: null,
+        license: info.license_expression || info.license || null,
+        repository: info.project_urls?.Source || info.project_urls?.Repository || info.project_urls?.Homepage || info.home_page || null };
+    }
+  }
+  let osvOk = null;
+  if (facts.exists && facts.version && !facts.deprecated?.includes("not found")) {
+    const o = await osvVulns(ecosystem, name, facts.version);
+    facts.vulns = o.vulns; osvOk = o.osvOk;
+  }
+  const s = scorePackageSafety(facts);
+  return { check: "package-safety", ecosystem, name, version: facts.version || asked || null,
+    latestVersion: facts.latestVersion || null, exists: facts.exists, ...s,
+    typosquat, vulns: facts.vulns || [],
+    facts: { deprecated: facts.deprecated || null, yanked: Boolean(facts.yanked),
+      installScripts: facts.installScripts || [], sdistOnly: Boolean(facts.sdistOnly),
+      publishedAt: facts.publishedAt || null, createdAt: facts.createdAt || null,
+      weeklyDownloads: facts.weeklyDownloads ?? null, maintainers: facts.maintainers ?? null,
+      license: facts.license || null, repository: facts.repository || null, osvOk },
+    sources: ecosystem === "npm"
+      ? [`https://registry.npmjs.org/${name}`, `https://api.npmjs.org/downloads/point/last-week/${name}`, "https://api.osv.dev/v1/query"]
+      : [`https://pypi.org/pypi/${name}/json`, "https://api.osv.dev/v1/query"],
+    note: "Registry metadata + OSV advisories only; package code was not downloaded or executed. Evidence, not a safety guarantee." };
+}
