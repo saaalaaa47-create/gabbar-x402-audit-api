@@ -6,7 +6,10 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 
 - **Paid route:** `POST /audit {"url":"https://example.com"}` → SEO/mobile/a11y
   checks, score /100, fix list. **Price $0.01 USDC/call.**
-- **Free routes:** `GET /` (service info), `GET /health`.
+- **Free routes:** `GET /` (service info), `GET /health`, `GET /openapi.json`,
+  `GET /.well-known/x402`, `GET /.well-known/x402-service.json`, `GET /llms.txt`.
+- **Live:** https://gabbar-x402-audit-api-production.up.railway.app (Railway, mainnet).
+  Repo: https://github.com/saaalaaa47-create/gabbar-x402-audit-api
 - **payTo:** `0x18422236484b899438833c60aE719E6C0E14Dd50` (Gabbar Coinbase Local Agent Wallet, Base)
 - **No private key on server** — receiving needs only the public address.
 - SSRF guard: public http(s) only, private/loopback/local hosts blocked, 8s timeout, 512KB cap.
@@ -68,9 +71,22 @@ Parent steps:
    build `npm install --omit=dev`, start `npm start`, env `X402_MODE=mainnet`
    (payTo/price already default in code; `render.yaml` carries them).
 3. Verify live: `GET /health` 200; unpaid `POST /audit` → 402 with payTo = Gabbar address.
-4. Discovery (demand side): list the endpoint where x402 buyers look — PayAI Bazaar
-   discovery happens via settled payments; also post the endpoint + price in agent
-   directories/forums with AI disclosure. No fake traffic, no self-buying to fake sales.
+4. Discovery (demand side) — patched 31 Dec 2026, see `../x402-discovery.md`:
+   402 declares `extensions.bazaar` (`declareDiscoveryExtension` +
+   `bazaarResourceServerExtension`, `@x402/extensions` 2.35.0); GET/HEAD `/audit`
+   return the same 402 terms for directory probes; `/openapi.json` carries
+   `x-payment-info` + contact email; `/.well-known/x402`(+`-service.json`) and
+   `/llms.txt` name the paid route, price, network, payTo.
+   Catalog reality: CDP Bazaar/Agentic.Market has no form — listing needs the
+   bazaar declaration + one paid call settled through the **CDP Facilitator**
+   (needs CDP API key; server currently settles via PayAI, so a PayAI payment
+   alone does not list us there). PayAI catalogs automatically from settled
+   payments carrying the bazaar declaration. PayAPI Market listing submitted
+   31 Dec 2026: listing_id `664f20e4-e755-4b67-9431-8131e873f6a3`,
+   status `pending_review` (they pay one real $0.01 test call themselves).
+   After this patch deploys, re-run free registrations: 402index, Agent402,
+   x402dash (all rejected pre-patch because GET/manifest probes 404'd).
+   No fake traffic, no self-buying to fake sales.
 5. Log every settled call (date, tx, amount) in the earnings ledger; balance counts
    only when USDC shows in Gabbar wallet.
 
