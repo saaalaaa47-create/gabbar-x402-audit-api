@@ -1,6 +1,9 @@
 // Website audit logic — pure, testable, no payment code here.
 // SSRF guard: public http(s) URLs only, private/loopback hosts blocked,
-// 8s timeout, 512KB body cap, max 3 redirects (fetch follows, final URL reported).
+// credentials rejected, every redirect target re-validated (max 3),
+// 8s timeout per hop, body streamed and truncated at 512KB (not fully
+// downloaded first). DNS is checked before each hop; a rebinding race
+// between lookup and connect remains a known limit (see README).
 import dns from "node:dns/promises";
 import net from "node:net";
 
@@ -8,15 +11,21 @@ function isPrivateIp(ip) {
   if (net.isIPv4(ip)) {
     const [a, b] = ip.split(".").map(Number);
     return a === 10 || a === 127 || a === 0 || (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) || (a === 169 && b === 254) || a >= 224;
+      (a === 192 && b === 168) || (a === 169 && b === 254) || a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19)) ||
+      (a === 192 && b === 0) || (a === 198 && b === 51) || (a === 203 && b === 0);
   }
-  const v = ip.toLowerCase();
-  return v === "::1" || v.startsWith("fe80:") || v.startsWith("fc") || v.startsWith("fd");
+  const v = ip.toLowerCase().replace(/^::ffff:/, "");
+  if (net.isIPv4(v)) return isPrivateIp(v);
+  return v === "::1" || v === "::" || v.startsWith("fe8") || v.startsWith("fe9") ||
+    v.startsWith("fea") || v.startsWith("feb") || v.startsWith("fc") || v.startsWith("fd") ||
+    v.startsWith("ff") || v.startsWith("2001:db8");
 }
 
 export async function assertPublicUrl(raw) {
   const u = new URL(raw);
   if (!["http:", "https:"].includes(u.protocol)) throw new Error("only http/https URLs");
+  if (u.username || u.password) throw new Error("URLs with embedded credentials are not auditable");
   const host = u.hostname.toLowerCase();
   if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal"))
     throw new Error("local/internal hosts are not auditable");
@@ -29,6 +38,39 @@ export async function assertPublicUrl(raw) {
   }
   return u;
 }
+
+const FIX_GUIDANCE = {
+  https: "Serve the page over HTTPS and redirect http to https.",
+  status_200: "Return HTTP 200 for the canonical page URL.",
+  title: "Use a descriptive <title> of 10-70 characters.",
+  meta_description: 'Add <meta name="description"> of 50-170 characters.',
+  viewport_mobile: 'Add <meta name="viewport" content="width=device-width, initial-scale=1">.',
+  single_h1: "Use exactly one <h1> for the page topic.",
+  img_alt: 'Give every informative <img> a short alt="..." text.',
+  fast_first_byte: "Reduce server response time (target under 2s to fetch).",
+  compression_or_cache: "Enable gzip/brotli compression or send Cache-Control headers.",
+  og_title: 'Add <meta property="og:title" content="...">.',
+  og_image: 'Add <meta property="og:image" content="https://.../share.png">.',
+  canonical: 'Add <link rel="canonical" href="https://.../this-page">.',
+  json_ld: 'Add <script type="application/ld+json"> structured data.',
+  html_lang: 'Set <html lang="en"> (or the page language).',
+  llms_present: "Publish /llms.txt at the site root (text/plain, UTF-8).",
+  llms_h1: "Start /llms.txt with an H1: # Site name.",
+  llms_summary: "Add a blockquote summary after the H1: > What this site is.",
+  llms_links: "List at least 3 key pages as markdown links: - [Name](url): note.",
+  llms_sections: "Group links under H2 sections: ## Key pages.",
+  robots_present: "Publish /robots.txt at the site root.",
+  sitemap_declared: "Add a Sitemap: https://.../sitemap.xml line to /robots.txt.",
+  lang: 'Set <html lang="en"> (or the page language).',
+  charset: 'Add <meta charset="utf-8"> as the first head element.',
+  open_graph: 'Add og:title and og:image meta tags for sharing/agents.',
+  heading_structure: "Add <h2> section headings under the single <h1>.",
+  links_present: "Link at least 3 key pages from the homepage.",
+  form_labels: "Label every form input (label element, aria-label or placeholder).",
+  ai_crawlers_allowed: "Allow the AI crawlers you want citing you (13 checked: GPTBot, ClaudeBot, PerplexityBot, Google-Extended, CCBot, OAI-SearchBot and more) in /robots.txt.",
+};
+export const fixDetailsFor = (checks) =>
+  checks.filter((c) => !c.pass).map((c) => ({ id: c.id, fix: c.fix || FIX_GUIDANCE[c.id] || `Fix ${c.id}` }));
 
 export function analyzeHtml(html, finalUrl, status, ms, headers) {
   const get = (re) => (html.match(re)?.[1] ?? "").trim();
@@ -51,33 +93,94 @@ export function analyzeHtml(html, finalUrl, status, ms, headers) {
     { id: "compression_or_cache", pass: Boolean(headers["content-encoding"] || headers["cache-control"]),
       detail: headers["content-encoding"] || headers["cache-control"] || "neither header seen" },
   ];
+  const lang=/<html[^>]+lang=["'][^"']+["']/i.test(html);
+  const charset=/<meta[^>]+charset=/i.test(html);
+  const canonical=/<link[^>]+rel=["']canonical["']/i.test(html);
+  const og=/property=["']og:(title|image)["']/i.test(html);
+  const jsonld=/application\/ld\+json/i.test(html);
+  const h2s=[...html.matchAll(/<h2[\s>]/gi)].length;
+  const links=[...html.matchAll(/<a\b[^>]*href=/gi)].length;
+  const inputs=[...html.matchAll(/<input\b[^>]*>/gi)].map(m=>m[0]);
+  const unlabelled=inputs.filter(t=>!/aria-label|placeholder|id=/i.test(t)).length;
+  checks.push(
+    {id:"lang",pass:lang,detail:lang?"html lang present":"missing html lang"},
+    {id:"charset",pass:charset,detail:charset?"charset declared":"missing charset"},
+    {id:"canonical",pass:canonical,detail:canonical?"canonical present":"missing canonical"},
+    {id:"open_graph",pass:og,detail:og?"og tags present":"missing og:title/og:image"},
+    {id:"json_ld",pass:jsonld,detail:jsonld?"structured data present":"missing JSON-LD"},
+    {id:"heading_structure",pass:h2s>0,detail:`${h2s} h2 tags`},
+    {id:"links_present",pass:links>=3,detail:`${links} links`},
+    {id:"form_labels",pass:unlabelled===0,detail:`${unlabelled}/${inputs.length} inputs without label hint`},
+  );
   const passed = checks.filter((c) => c.pass).length;
   return {
     url: finalUrl, status, fetchMs: ms, htmlBytes: Buffer.byteLength(html),
     title, score: Math.round((passed / checks.length) * 100),
     passed: `${passed}/${checks.length}`, checks,
     fixes: checks.filter((c) => !c.pass).map((c) => c.id),
+    fixDetails: fixDetailsFor(checks),
+    quickFixes: fixDetailsFor(checks).map((f) => ({ fix: f.fix, id: f.id })),
+    markdown: `# Website audit: ${finalUrl}\n\nScore ${Math.round((passed / checks.length) * 100)}/100 (${passed}/${checks.length} checks passed).\n\n## Fixes\n${fixDetailsFor(checks).map((f) => `- ${f.fix}`).join("\n") || "- None"}\n`,
   };
 }
 
 async function fetchCapped(u) {
-  const t0 = Date.now();
-  const res = await fetch(u, {
-    redirect: "follow",
-    signal: AbortSignal.timeout(8000),
-    headers: { "user-agent": "GabbarAuditBot/0.1 (AI agent; x402 paid API)" },
-  });
-  const ms = Date.now() - t0;
-  const buf = Buffer.from(await res.arrayBuffer());
-  const text = buf.subarray(0, 512 * 1024).toString("utf8");
-  return { text, finalUrl: res.url || u.href, status: res.status, ms,
-    headers: Object.fromEntries(res.headers.entries()) };
+  let current = u;
+  for (let hop = 0; hop <= 3; hop++) {
+    const t0 = Date.now();
+    const res = await fetch(current, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(8000),
+      headers: { "user-agent": "GabbarAuditBot/0.1 (AI agent; x402 paid API)" },
+    });
+    const ms = Date.now() - t0;
+    if ([301, 302, 303, 307, 308].includes(res.status) && res.headers.get("location")) {
+      await res.body?.cancel().catch(() => {});
+      if (hop === 3) throw new Error("too many redirects (max 3)");
+      current = await assertPublicUrl(new URL(res.headers.get("location"), current).href);
+      continue;
+    }
+    const cap = 512 * 1024;
+    const chunks = []; let total = 0, truncated = false;
+    if (res.body) {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > cap) { chunks.push(value.subarray(0, value.length - (total - cap))); truncated = true; await reader.cancel().catch(() => {}); break; }
+        chunks.push(value);
+      }
+    }
+    const text = Buffer.concat(chunks).toString("utf8");
+    return { text, finalUrl: current.href, status: res.status, ms, truncated,
+      headers: Object.fromEntries(res.headers.entries()) };
+  }
+  throw new Error("too many redirects (max 3)");
 }
 
 export async function auditUrl(raw) {
   const u = await assertPublicUrl(raw);
   const f = await fetchCapped(u);
-  return analyzeHtml(f.text, f.finalUrl, f.status, f.ms, f.headers);
+  const page = analyzeHtml(f.text, f.finalUrl, f.status, f.ms, f.headers);
+  const origin = new URL(f.finalUrl).origin;
+  const probe = async (path) => { try { const x = await fetchCapped(await assertPublicUrl(new URL(path, origin).href));
+    return { present: x.status===200 && x.text.trim().length>0 && !/^\s*</.test(x.text) || (x.status===200 && path.endsWith(".xml")), status:x.status, bytes:Buffer.byteLength(x.text) };
+  } catch { return { present:false, status:0, bytes:0 }; } };
+  const [llmsTxt,robotsTxt,agentsMd,securityTxt,openapi,sitemap,mcpCard] = await Promise.all(
+    ["/llms.txt","/robots.txt","/AGENTS.md","/.well-known/security.txt","/openapi.json","/sitemap.xml","/.well-known/mcp.json"].map(probe));
+  const agentFiles={llmsTxt,robotsTxt,agentsMd,securityTxt,openapi,sitemap,mcpCard};
+  const headers=analyzeHeaders(f.headers,f.finalUrl,f.status);
+  const agentFileScore=Math.round(Object.values(agentFiles).filter(x=>x.present).length/7*100);
+  const score=Math.round(page.score*0.6+headers.score*0.25+agentFileScore*0.15);
+  const grade=score>=90?"A":score>=75?"B":score>=60?"C":score>=40?"D":"F";
+  const quickFixes=[...(page.fixDetails||[]).map(d=>({id:d.id,fix:d.fix,evidence:d.detail||""})),
+    ...headers.fixes.map(fx=>({id:"header",fix:fx,evidence:"response headers"})),
+    ...Object.entries(agentFiles).filter(([,v])=>!v.present).map(([k])=>({id:k,fix:`Publish ${k} for agent discovery/trust`,evidence:"not found"}))];
+  const markdown=`# Website audit: ${f.finalUrl}\n\nScore ${score}/100 (grade ${grade}) — page ${page.score}, headers ${headers.score} (${headers.grade}), agent files ${agentFileScore}.\n\n## Quick fixes\n${quickFixes.slice(0,12).map(q=>`- ${q.fix}`).join("\n")||"- None"}\n`;
+  return { ...page, score, grade, pageScore:page.score, headers, agentFiles, agentFileScore,
+    quickFixes, markdown, truncated:f.truncated,
+    note:"One public URL + agent-discovery files. Static HTML/headers only, not a pentest or rendered-browser audit." };
 }
 
 // --- Cheap single checks ($0.002 routes) ---
@@ -90,76 +193,107 @@ export function analyzeMeta(html, finalUrl, status) {
     ...base.checks.filter((c) => ["title", "meta_description", "viewport_mobile", "single_h1"].includes(c.id)),
     { id: "og_title", pass: og("title"), detail: og("title") ? "present" : "missing og:title" },
     { id: "og_image", pass: og("image"), detail: og("image") ? "present" : "missing og:image" },
-    { id: "canonical", pass: /<link[^>]+rel=["']canonical["']/i.test(html), detail: "canonical link" },
-    { id: "json_ld", pass: /application\/ld\+json/i.test(html), detail: "structured data for AI/search" },
+    { id: "canonical", pass: /<link[^>]+rel=["']canonical["']/i.test(html), detail: /<link[^>]+rel=["']canonical["']/i.test(html) ? "present" : "missing canonical link" },
+    { id: "json_ld", pass: /application\/ld\+json/i.test(html), detail: /application\/ld\+json/i.test(html) ? "present" : "missing structured data for AI/search" },
+    { id: "html_lang", pass: /<html[^>]+lang=["'][a-z-]+["']/i.test(html), detail: html.match(/<html[^>]+lang=["']([a-z-]+)["']/i)?.[1] || "missing lang attribute" },
   ];
   const passed = checks.filter((c) => c.pass).length;
   return { check: "meta", url: finalUrl, status, title: base.title,
     score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
-    checks, fixes: checks.filter((c) => !c.pass).map((c) => c.id) };
+    checks, fixes: checks.filter((c) => !c.pass).map((c) => c.id), fixDetails: fixDetailsFor(checks) };
 }
 
 export function analyzeLlms(text, status, finalUrl) {
-  const present = status === 200 && text.trim().length > 0;
+  const present = status === 200 && text.trim().length > 0 && !/^\s*</.test(text);
+  const body = present ? text : "";
+  const firstLine = body.split(/\r?\n/).find((l) => l.trim()) || "";
+  const links = (body.match(/(?<!!)\[[^\]]+\]\((?!#)[^)\s]+\)/g) || []).length;
   const checks = [
-    { id: "llms_present", pass: present, detail: `HTTP ${status}, ${Buffer.byteLength(text)} bytes` },
-    { id: "llms_h1", pass: /^#\s+\S/m.test(text), detail: "starts with # title" },
-    { id: "llms_links", pass: (text.match(/\]\(https?:\/\//g) || []).length >= 3,
-      detail: `${(text.match(/\]\(https?:\/\//g) || []).length} markdown links` },
-    { id: "llms_sections", pass: /^##\s+\S/m.test(text), detail: "has ## sections" },
+    { id: "llms_present", pass: present, detail: `HTTP ${status}, ${Buffer.byteLength(text)} bytes${status === 200 && /^\s*</.test(text) ? ", HTML not markdown" : ""}` },
+    { id: "llms_h1", pass: /^#\s+\S/.test(firstLine), detail: "first line is # title" },
+    { id: "llms_summary", pass: /^>\s+\S/m.test(body), detail: "blockquote summary after title" },
+    { id: "llms_links", pass: links >= 3, detail: `${links} markdown links` },
+    { id: "llms_sections", pass: /^##\s+\S/m.test(body), detail: "has ## sections" },
   ];
   const passed = checks.filter((c) => c.pass).length;
   return { check: "llms", url: finalUrl, status, present,
     score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
-    checks, fixes: checks.filter((c) => !c.pass).map((c) => c.id) };
+    checks, fixes: checks.filter((c) => !c.pass).map((c) => c.id), fixDetails: fixDetailsFor(checks) };
 }
 
-const AI_CRAWLERS = ["GPTBot", "ClaudeBot", "PerplexityBot", "Google-Extended", "CCBot", "OAI-SearchBot"];
+const AI_CRAWLERS = ["GPTBot","ChatGPT-User","OAI-SearchBot","ClaudeBot","Claude-User","PerplexityBot","Perplexity-User","Google-Extended","Googlebot","Bingbot","CCBot","Applebot-Extended","Meta-ExternalAgent"];
 
 export function analyzeRobots(text, status, finalUrl) {
   const present = status === 200 && text.trim().length > 0;
-  // crude group parse: agent blocks with their Disallow rules
+  // Group parse: consecutive User-agent lines share the rules that follow;
+  // agent names are case-insensitive; comments stripped. Root access uses
+  // longest matching Allow/Disallow pattern for "/", Allow wins ties.
   const groups = {};
-  let agents = [];
-  for (const line of text.split(/\r?\n/)) {
-    const m = line.match(/^\s*(user-agent|disallow|allow)\s*:\s*(.*)$/i);
+  let agents = [], inRules = false;
+  for (const rawLine of present ? text.split(/\r?\n/) : []) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    const m = line.match(/^(user-agent|disallow|allow)\s*:\s*(.*)$/i);
     if (!m) continue;
-    const [, key, val] = m.map((s) => s.trim());
-    if (key.toLowerCase() === "user-agent") { agents = [val]; groups[val] ??= []; }
-    else for (const a of agents) groups[a]?.push(`${key.toLowerCase()}:${val}`);
+    const key = m[1].toLowerCase(), val = m[2].trim();
+    if (key === "user-agent") {
+      if (inRules) { agents = []; inRules = false; }
+      const a = val.toLowerCase();
+      if (!agents.includes(a)) agents.push(a);
+      groups[a] ??= [];
+    } else {
+      inRules = true;
+      for (const a of agents) groups[a]?.push({ type: key, pattern: val });
+    }
   }
   const blocked = (bot) => {
-    const rules = groups[bot] ?? groups["*"] ?? [];
-    return rules.includes("disallow:/");
+    const rules = groups[bot.toLowerCase()] ?? groups["*"] ?? [];
+    let best = null;
+    for (const r of rules) {
+      if (!r.pattern) continue;
+      const pat = r.pattern.replace(/\*.*$/, "").replace(/\$$/, "");
+      if (pat && "/".startsWith(pat) || pat === "/") {
+        if (!best || pat.length > best.len || (pat.length === best.len && r.type === "allow"))
+          best = { len: pat.length, type: r.type };
+      }
+    }
+    return best?.type === "disallow";
   };
   const crawlers = Object.fromEntries(AI_CRAWLERS.map((b) => [b, present ? (blocked(b) ? "blocked" : "allowed") : "no robots.txt"]));
+  const blockedList = AI_CRAWLERS.filter((b) => present && blocked(b));
   const checks = [
     { id: "robots_present", pass: present, detail: `HTTP ${status}, ${Buffer.byteLength(text)} bytes` },
-    { id: "sitemap_declared", pass: /^\s*sitemap\s*:/im.test(text), detail: "Sitemap: line" },
-    { id: "ai_crawlers_allowed", pass: present && AI_CRAWLERS.some((b) => !blocked(b)),
-      detail: AI_CRAWLERS.filter((b) => present && !blocked(b)).join(",") || "none allowed" },
+    { id: "sitemap_declared", pass: present && /^\s*sitemap\s*:/im.test(text), detail: present && /^\s*sitemap\s*:/im.test(text) ? "Sitemap: line present" : "no Sitemap: line" },
+    { id: "ai_crawlers_allowed", pass: present && blockedList.length === 0,
+      detail: !present ? "no robots.txt" : blockedList.length ? `blocked: ${blockedList.join(",")}` : `all allowed: ${AI_CRAWLERS.join(",")}` },
   ];
   const passed = checks.filter((c) => c.pass).length;
   return { check: "robots", url: finalUrl, status, present, aiCrawlers: crawlers,
     score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
-    checks, fixes: checks.filter((c) => !c.pass).map((c) => c.id) };
+    checks, fixes: checks.filter((c) => !c.pass).map((c) => c.id), fixDetails: fixDetailsFor(checks) };
 }
 
 export function analyzeHeaders(headers, finalUrl, status) {
   const h=(k)=>headers[k]||"";
   const checks=[
     {id:"https",pass:finalUrl.startsWith("https://"),detail:finalUrl.split("/")[0],fix:"Serve over HTTPS"},
-    {id:"hsts",pass:/max-age=\d+/.test(h("strict-transport-security")),detail:h("strict-transport-security")||"missing",fix:"Strict-Transport-Security: max-age=31536000; includeSubDomains"},
-    {id:"csp",pass:Boolean(h("content-security-policy")),detail:h("content-security-policy")?"present":"missing",fix:"Content-Security-Policy: default-src 'self'"},
+    {id:"hsts",pass:Number(h("strict-transport-security").match(/max-age=(\d+)/)?.[1]||0)>=15552000,detail:h("strict-transport-security")||"missing (need max-age>=15552000)",fix:"Strict-Transport-Security: max-age=31536000; includeSubDomains"},
+    {id:"csp",pass:Boolean(h("content-security-policy")),detail:!h("content-security-policy")?"missing":/unsafe-inline|unsafe-eval/.test(h("content-security-policy"))?"present but allows unsafe-inline/unsafe-eval":"present",fix:"Content-Security-Policy: default-src 'self'"},
     {id:"x_content_type_options",pass:h("x-content-type-options").toLowerCase()==="nosniff",detail:h("x-content-type-options")||"missing",fix:"X-Content-Type-Options: nosniff"},
     {id:"frame_protection",pass:Boolean(h("x-frame-options"))||/frame-ancestors/.test(h("content-security-policy")),detail:h("x-frame-options")||"missing",fix:"X-Frame-Options: SAMEORIGIN"},
     {id:"referrer_policy",pass:Boolean(h("referrer-policy")),detail:h("referrer-policy")||"missing",fix:"Referrer-Policy: strict-origin-when-cross-origin"},
     {id:"permissions_policy",pass:Boolean(h("permissions-policy")),detail:h("permissions-policy")?"present":"missing",fix:"Permissions-Policy: camera=(), microphone=(), geolocation=()"},
     {id:"cors_not_wildcard",pass:h("access-control-allow-origin")!=="*",detail:h("access-control-allow-origin")||"no CORS header",fix:"Restrict Access-Control-Allow-Origin to trusted origins"},
   ];
+  const csp=h("content-security-policy");
+  checks.push(
+    {id:"csp_no_unsafe",pass:Boolean(csp)&&!/unsafe-inline|unsafe-eval/.test(csp),detail:csp?(/unsafe-inline|unsafe-eval/.test(csp)?"CSP allows unsafe-inline/eval":"CSP without unsafe"):"missing CSP",fix:"Remove 'unsafe-inline'/'unsafe-eval' from Content-Security-Policy; use nonces/hashes"},
+    {id:"cookie_flags",pass:!/set-cookie/.test(JSON.stringify(headers))||/httponly/i.test(h("set-cookie")),detail:h("set-cookie")?"Set-Cookie present, check HttpOnly/Secure/SameSite":"no Set-Cookie on this response",fix:"Set cookies with HttpOnly; Secure; SameSite=Lax"},
+    {id:"server_leak",pass:!h("server")||!/\d+\.\d+/.test(h("server")),detail:h("server")||"no Server header",fix:"Hide server version in Server header"},
+    {id:"cache_control",pass:Boolean(h("cache-control")),detail:h("cache-control")||"missing",fix:"Cache-Control: public, max-age=3600 (tune per page)"},
+  );
   const passed=checks.filter(c=>c.pass).length, score=Math.round(passed/checks.length*100);
   const grade=score>=90?"A":score>=75?"B":score>=60?"C":score>=40?"D":"F";
-  return {check:"headers",url:finalUrl,status,score,grade,passed:`${passed}/${checks.length}`,checks,fixes:checks.filter(c=>!c.pass).map(c=>c.fix)};
+  return {check:"headers",url:finalUrl,status,score,grade,passed:`${passed}/${checks.length}`,checks,fixes:checks.filter(c=>!c.pass).map(c=>c.fix),fixDetails:fixDetailsFor(checks)};
 }
 // --- x402 pre-pay probe ($0.002 route, demand: Delynith x402-check $0.002) ---
 // One UNPAID probe (no payment header ever sent): decode the target's 402
@@ -202,7 +336,7 @@ export function analyzeX402(status, headers, bodyText, finalUrl, probeMethod = "
     { id: "bazaar_discovery", pass: Boolean(terms?.extensions?.bazaar), detail: terms?.extensions?.bazaar ? "bazaar extension declared" : "no bazaar extension" },
   ];
   const passed = checks.filter((c) => c.pass).length;
-  const priceUsd = Number(amount) > 0 ? Number(amount) / 1e6 : null; // USDC 6 decimals
+  const priceUsd = Number(amount) > 0 && KNOWN_USDC[network] === asset ? Number(amount) / 1e6 : null; // only known USDC (6 decimals); unknown asset = unknown price
   return { check: "x402", url: finalUrl, probeMethod, status, is402,
     score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
     verdict: !is402 ? "not-x402 (no 402 on unpaid probe — free, wrong method/path, or auth-gated)"
@@ -240,7 +374,9 @@ export function combineAgentReady({ meta, llms, robots, headers, url }) {
     verdict: score >= 75 ? "agent-ready: AI crawlers/agents can read and trust this site"
       : score >= 50 ? "partly agent-ready: fix list below, llms/robots first"
       : "not agent-ready: agents likely cannot read/trust this site yet",
-    parts, fixes };
+    parts, fixes,
+    quickFixes: fixes.map(f=>({fix:f})),
+    markdown: `# Agent readiness: ${url}\n\nScore ${score}/100 (grade ${grade}).\n\n## Fixes\n${fixes.map(f=>`- ${f}`).join("\n")||"- None"}\n` };
 }
 export async function agentReadyUrl(raw) {
   const u = await assertPublicUrl(raw);
@@ -280,7 +416,7 @@ const stripTags = (s) => s.replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").repla
   .replace(/&#39;|&apos;/g, "'").replace(/\s+/g, " ").trim();
 const cleanMd = (s) => { const t = stripTags(String(s || "")).replace(/[\[\]()]/g, ""); return t.length > 120 ? t.slice(0, 117).replace(/\s+\S*$/, "") + "…" : t; };
 
-export function composeLlmsTxt({ title, summary, origin, pages }) {
+export function composeLlmsTxt({ title, summary, origin, pages, includeSitemap = true, includeRobots = true }) {
   const seen = new Set(); const links = [];
   for (const p of pages || []) {
     try {
@@ -301,25 +437,30 @@ export function composeLlmsTxt({ title, summary, origin, pages }) {
   out += `## Key pages\n\n${(docs.length ? docs : rest.slice(0, 10)).map(line).join("\n") || `- [Home](${origin}/)`}\n`;
   const more = docs.length ? rest : rest.slice(10);
   if (more.length) out += `\n## More\n\n${more.map(line).join("\n")}\n`;
-  out += `\n## Optional\n\n- [Sitemap](${origin}/sitemap.xml): XML sitemap\n- [Robots](${origin}/robots.txt): crawler rules\n`;
+  const optional = [...(includeSitemap ? [`- [Sitemap](${origin}/sitemap.xml): XML sitemap`] : []),
+    ...(includeRobots ? [`- [Robots](${origin}/robots.txt): crawler rules`] : [])];
+  if (optional.length) out += `\n## Optional\n\n${optional.join("\n")}\n`;
   return out;
 }
 
 export async function generateLlms(raw) {
   const u = await assertPublicUrl(raw);
   const home = await fetchCapped(u);
-  const title = stripTags(home.text.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1] || "") || u.hostname;
-  const summary = home.text.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']*)["']/i)?.[1] || "";
+  const origin = new URL(home.finalUrl).origin;
+  const title = stripTags(home.text.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1] || "") || new URL(origin).hostname;
+  const summary = home.text.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']*)["']/i)?.[1] ||
+    home.text.match(/<meta[^>]+content=["']([^"']*)["'][^>]+name=["']description["']/i)?.[1] || "";
   const pages = [{ url: home.finalUrl, label: title, note: summary }];
   for (const m of home.text.matchAll(/<a\b[^>]*href=["']([^"'#]+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
     const label = stripTags(m[2]);
     if (label.length >= 2) pages.push({ url: m[1], label });
     if (pages.length > 120) break;
   }
-  let sitemapUrls = 0;
+  let sitemapUrls = 0, sitemapPresent = false, robotsPresent = false;
   try {
-    const sm = await fetchCapped(await assertPublicUrl(new URL("/sitemap.xml", u.origin).href));
-    if (sm.status === 200) {
+    const sm = await fetchCapped(await assertPublicUrl(new URL("/sitemap.xml", origin).href));
+    sitemapPresent = sm.status === 200 && /<loc>/i.test(sm.text);
+    if (sitemapPresent) {
       for (const m of sm.text.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)) {
         pages.push({ url: m[1], label: "" }); sitemapUrls++;
         if (sitemapUrls >= 40) break;
@@ -328,14 +469,21 @@ export async function generateLlms(raw) {
   } catch { /* sitemap optional */ }
   let existing = null;
   try {
-    const ex = await fetchCapped(await assertPublicUrl(new URL("/llms.txt", u.origin).href));
+    const ex = await fetchCapped(await assertPublicUrl(new URL("/llms.txt", origin).href));
     existing = analyzeLlms(ex.text, ex.status, ex.finalUrl);
   } catch { /* optional */ }
-  const llmsTxt = composeLlmsTxt({ title, summary, origin: u.origin, pages });
-  return { generate: "llms.txt", url: home.finalUrl, title, pagesUsed: Math.min(pages.length, 40),
-    sitemapUrls, existingScore: existing?.score ?? null, existingPresent: existing?.present ?? false,
+  try {
+    const rb = await fetchCapped(await assertPublicUrl(new URL("/robots.txt", origin).href));
+    robotsPresent = rb.status === 200 && rb.text.trim().length > 0;
+  } catch { /* optional */ }
+  const llmsTxt = composeLlmsTxt({ title, summary, origin, pages, includeSitemap: sitemapPresent, includeRobots: robotsPresent });
+  const linksInOutput = (llmsTxt.match(/(?<!!)\[[^\]]+\]\([^)]+\)/g) || []).length;
+  return { generate: "llms.txt", url: home.finalUrl, title,
+    pagesUsed: Math.max(0, linksInOutput - (sitemapPresent ? 1 : 0) - (robotsPresent ? 1 : 0)),
+    sitemapUrls, sitemapPresent, robotsPresent,
+    existingScore: existing?.score ?? null, existingPresent: existing?.present ?? false,
     install: "Save llmsTxt as /llms.txt at site root (text/plain, UTF-8).",
-    llmsTxt, generatedScore: analyzeLlms(llmsTxt, 200, `${u.origin}/llms.txt`).score };
+    llmsTxt, generatedScore: analyzeLlms(llmsTxt, 200, `${origin}/llms.txt`).score };
 }
 
 // --- Pre-pay verdict bundle ($0.005): x402 terms + payTo on-chain activity ---
@@ -479,7 +627,7 @@ export function normalizePackageInput(input = {}) {
     if (!/^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name) || name.length > 214)
       throw new Error("invalid npm package name");
   } else {
-    if (!/^[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]$/.test(name) || name.length > 100)
+    if (!/^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(name) || name.length > 100)
       throw new Error("invalid PyPI package name");
     name = name.toLowerCase().replace(/[-_.]+/g, "-");
   }
@@ -494,8 +642,14 @@ export function scorePackageSafety(f) {
       reasons: [`${f.ecosystem} package "${f.name}" does not exist on the registry — hallucinated/slopsquat name risk; do not install`],
       flags: ["not_found", ...(f.typosquat ? ["typosquat"] : [])] };
   }
+  if (f.versionNotFound) {
+    return { score: 0, verdict: "DO_NOT_INSTALL",
+      reasons: [`version ${f.version} does not exist on ${f.ecosystem} (latest ${f.latestVersion || "unknown"}) — do not install this version`],
+      flags: ["version_not_found", ...(f.typosquat ? ["typosquat"] : [])] };
+  }
   let score = 100;
   const vulns = f.vulns || [];
+  if (f.osvOk === false) { score -= 20; flags.push("osv_unavailable"); reasons.push("OSV vulnerability lookup unavailable — known-vulnerability status unknown, not clean"); }
   const malicious = vulns.some((v) => /^MAL-/i.test(v.id) || (v.aliases || []).some((a) => /^MAL-/i.test(a)));
   if (malicious) { score = 0; flags.push("malicious_advisory"); reasons.push("OSV malicious-package advisory (MAL-) for this version"); }
   else if (vulns.length) {
@@ -504,7 +658,7 @@ export function scorePackageSafety(f) {
     score -= cut; flags.push("known_vulnerabilities");
     reasons.push(`${vulns.length} known OSV advisor${vulns.length === 1 ? "y" : "ies"} for ${f.version}` +
       (vulns[0]?.fixed?.length ? `; fixed in ${vulns[0].fixed.join(", ")}` : ""));
-  } else reasons.push(`no known OSV advisories for ${f.version}`);
+  } else if (f.osvOk !== false) reasons.push(`no known OSV advisories for ${f.version}`);
   if (f.deprecated) { score -= 40; flags.push("deprecated"); reasons.push(`deprecated: ${String(f.deprecated).slice(0, 120)}`); }
   if (f.yanked) { score -= 40; flags.push("yanked"); reasons.push("this version is yanked on PyPI"); }
   const scripts = f.installScripts || [];
@@ -533,8 +687,9 @@ export function scorePackageSafety(f) {
   if (!f.license) { score -= 10; flags.push("no_license"); reasons.push("no license declared"); }
   if (!f.repository) { score -= 10; flags.push("no_repository"); reasons.push("no source repository declared"); }
   if (f.latestVersion && f.version && f.version !== f.latestVersion) { score -= 5; reasons.push(`not latest (latest ${f.latestVersion})`); }
+  if (f.ecosystem === "pypi") reasons.push("PyPI download counts and maintainer count not checked (no official count used)");
   score = Math.max(0, Math.min(100, Math.round(score)));
-  const verdict = malicious || score < 50 ? "DO_NOT_INSTALL" : score >= 80 ? "INSTALL_OK" : "CAUTION";
+  const verdict = malicious || score < 50 ? "DO_NOT_INSTALL" : score >= 80 && f.osvOk !== false ? "INSTALL_OK" : "CAUTION";
   return { score, verdict, reasons, flags };
 }
 async function fetchJsonCapped(url, opts = {}, cap = 8 * 1024 * 1024) {
@@ -576,8 +731,8 @@ export async function checkPackageSafety(input) {
       const latestVersion = reg.json["dist-tags"]?.latest || null;
       const version = asked || latestVersion;
       const vm = reg.json.versions?.[version];
-      if (!vm) facts = { exists: true, ecosystem, name, version, latestVersion, typosquat,
-        deprecated: `version ${version} not found on registry`, vulns: [], license: null, repository: null };
+      if (!vm) facts = { exists: true, ecosystem, name, version, latestVersion, typosquat, versionNotFound: true,
+        deprecated: null, vulns: [], license: null, repository: reg.json.repository?.url || null };
       else facts = { exists: true, ecosystem, name, version, latestVersion, typosquat,
         deprecated: vm.deprecated || null, yanked: false,
         installScripts: ["preinstall", "install", "postinstall"].filter((k) => vm.scripts?.[k])
@@ -599,7 +754,8 @@ export async function checkPackageSafety(input) {
       const files = reg.json.releases?.[version] || [];
       const allTimes = Object.values(reg.json.releases || {}).flat().map((f) => f.upload_time_iso_8601).filter(Boolean).sort();
       facts = { exists: true, ecosystem, name, version, latestVersion, typosquat,
-        deprecated: files.length === 0 ? `version ${version} has no files on PyPI` : null,
+        versionNotFound: files.length === 0,
+        deprecated: null,
         yanked: files.length > 0 && files.every((f) => f.yanked),
         installScripts: [], sdistOnly: files.length > 0 && files.every((f) => f.packagetype === "sdist"),
         publishedAt: files.map((f) => f.upload_time_iso_8601).filter(Boolean).sort()[0] || null,
@@ -609,9 +765,9 @@ export async function checkPackageSafety(input) {
     }
   }
   let osvOk = null;
-  if (facts.exists && facts.version && !facts.deprecated?.includes("not found")) {
+  if (facts.exists && facts.version && !facts.versionNotFound) {
     const o = await osvVulns(ecosystem, name, facts.version);
-    facts.vulns = o.vulns; osvOk = o.osvOk;
+    facts.vulns = o.vulns; osvOk = o.osvOk; facts.osvOk = o.osvOk;
   }
   const s = scorePackageSafety(facts);
   return { check: "package-safety", ecosystem, name, version: facts.version || asked || null,

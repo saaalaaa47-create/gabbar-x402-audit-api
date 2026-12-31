@@ -14,9 +14,9 @@ const ok = (name) => console.log(`PASS ${++n}. ${name}`);
 
 // 1) audit logic
 const good = analyzeHtml(
-  `<html><head><title>A Very Good Website Title Here</title>
-   <meta name="description" content="${"x".repeat(80)}"><meta name="viewport" content="width=device-width"></head>
-   <body><h1>Hi</h1><img src="a.png" alt="a"></body></html>`,
+  `<html lang="en"><head><meta charset="utf-8"><title>A Very Good Website Title Here</title>
+   <meta name="description" content="${"x".repeat(80)}"><meta name="viewport" content="width=device-width"><meta property="og:title" content="T"><link rel="canonical" href="https://example.com/"><script type="application/ld+json">{}</script></head>
+   <body><h1>Hi</h1><h2>Section</h2><a href="/a">A</a><a href="/b">B</a><a href="/c">C</a><img src="a.png" alt="a"></body></html>`,
   "https://example.com/", 200, 300, { "content-encoding": "gzip" });
 assert.equal(good.score, 100, JSON.stringify(good.checks));
 ok(`audit fixture good site scores 100 (${good.passed})`);
@@ -26,13 +26,13 @@ const bad = analyzeHtml(`<html><head><title>x</title></head><body><img src="a.pn
 assert.ok(bad.score < 50 && bad.fixes.includes("viewport_mobile") && bad.fixes.includes("img_alt"));
 ok(`audit fixture bad site scores ${bad.score}, fixes=${bad.fixes.join(",")}`);
 
-for (const u of ["http://127.0.0.1/admin", "http://localhost:4021/", "file:///etc/passwd", "http://192.168.1.1/"]) {
+for (const u of ["http://127.0.0.1/admin", "http://localhost:4021/", "file:///etc/passwd", "http://192.168.1.1/", "https://user:pass@example.com/", "http://[::ffff:127.0.0.1]/", "http://100.64.0.1/"]) {
   await assert.rejects(() => assertPublicUrl(u), undefined, u);
 }
 ok("SSRF guard rejects loopback/private/local/file URLs");
 
 const meta = analyzeMeta(
-  `<html><head><title>A Very Good Website Title Here</title><meta name="description" content="${"x".repeat(80)}">
+  `<html lang="en"><head><title>A Very Good Website Title Here</title><meta name="description" content="${"x".repeat(80)}">
    <meta name="viewport" content="width=device-width"><meta property="og:title" content="T">
    <meta property="og:image" content="https://example.com/i.png"><link rel="canonical" href="https://example.com/">
    <script type="application/ld+json">{}</script></head><body><h1>Hi</h1></body></html>`,
@@ -40,7 +40,7 @@ const meta = analyzeMeta(
 assert.equal(meta.score, 100, JSON.stringify(meta.checks));
 ok(`check/meta fixture scores 100 (${meta.passed})`);
 
-const llms = analyzeLlms("# Site\n\n## Docs\n- [A](https://example.com/a)\n- [B](https://example.com/b)\n- [C](https://example.com/c)\n", 200, "https://example.com/llms.txt");
+const llms = analyzeLlms("# Site\n\n> Summary here\n\n## Docs\n- [A](https://example.com/a)\n- [B](https://example.com/b)\n- [C](https://example.com/c)\n", 200, "https://example.com/llms.txt");
 assert.equal(llms.score, 100, JSON.stringify(llms.checks));
 assert.equal(analyzeLlms("not found", 404, "https://example.com/llms.txt").present, false);
 ok("check/llms fixture scores 100, 404 -> present=false");
@@ -49,7 +49,7 @@ const robots = analyzeRobots("User-agent: GPTBot\nDisallow: /\n\nUser-agent: *\n
 assert.equal(robots.aiCrawlers.GPTBot, "blocked");
 assert.equal(robots.aiCrawlers.ClaudeBot, "allowed");
 ok(`check/robots: GPTBot blocked, ClaudeBot allowed, score ${robots.score}`);
-const hdrs = analyzeHeaders({"strict-transport-security":"max-age=31536000","content-security-policy":"default-src 'self'","x-content-type-options":"nosniff","x-frame-options":"SAMEORIGIN","referrer-policy":"strict-origin","permissions-policy":"camera=()"}, "https://example.com/", 200);
+const hdrs = analyzeHeaders({"strict-transport-security":"max-age=31536000","content-security-policy":"default-src 'self'","x-content-type-options":"nosniff","x-frame-options":"SAMEORIGIN","referrer-policy":"strict-origin","permissions-policy":"camera=()","cache-control":"public, max-age=3600"}, "https://example.com/", 200);
 assert.equal(hdrs.grade, "A"); assert.equal(analyzeHeaders({}, "http://example.com/", 200).grade, "F");
 ok(`check/headers fixture grade A good / F bare, paste-ready fixes`);
 
@@ -116,6 +116,30 @@ const pkgYanked = scorePackageSafety({ exists: true, ecosystem: "pypi", name: "r
   license: "Apache-2.0", repository: "https://github.com/psf/requests", typosquat: null });
 assert.ok(pkgYanked.flags.includes("yanked") && pkgYanked.verdict !== "INSTALL_OK", JSON.stringify(pkgYanked));
 ok(`package-safety scorer: good INSTALL_OK ${pkgGood.score}, typosquat+script+vuln DO_NOT_INSTALL ${pkgBad.score}, ghost 0, yanked flagged`);
+
+// v6 quality regressions (promo lane B): truthful shapes, no false-clean
+assert.equal(analyzeLlms("# T\n\n## Docs\n- [A](/a)\n- [B](/b)\n- [C](/c)\n", 200, "https://example.com/llms.txt").score, 80, "llms relative links count, missing blockquote summary loses points");
+assert.equal(analyzeLlms("# Fake\n\n> x\n\n## Docs\n- [A](https://e.com/a)\n- [B](https://e.com/b)\n- [C](https://e.com/c)\n", 404, "https://example.com/llms.txt").score, 0, "llms 404 body cannot score");
+assert.equal(analyzeLlms("<html><body>spa fallback</body></html>", 200, "https://example.com/llms.txt").present, false, "llms HTML fallback is not present");
+const robots2 = analyzeRobots("User-agent: gptbot\nUser-agent: ClaudeBot\nDisallow: /\n\nUser-agent: *\nAllow: /\n", 200, "https://example.com/robots.txt");
+assert.equal(robots2.aiCrawlers.GPTBot, "blocked", "robots consecutive UA group + case-insensitive");
+assert.equal(robots2.aiCrawlers.ClaudeBot, "blocked", "robots shared group rules");
+assert.equal(robots2.checks.find((c) => c.id === "ai_crawlers_allowed").pass, false, "robots any-blocked fails ai check");
+assert.equal(analyzeRobots("User-agent: *\nDisallow: /\nAllow: /\nSitemap: https://example.com/sitemap.xml\n", 200, "https://example.com/robots.txt").aiCrawlers.GPTBot, "allowed", "robots Allow wins tie at root");
+assert.equal(good.checks.length, 17, "audit page checks = 17");
+assert.ok(Array.isArray(good.quickFixes) && good.markdown.includes("Score 100/100"), "audit quickFixes+markdown");
+assert.equal(hdrs.checks.length, 12, "headers checks = 12");
+assert.equal(analyzeHeaders({ "strict-transport-security": "max-age=0" }, "https://example.com/", 200).checks.find((c) => c.id === "hsts").pass, false, "HSTS max-age=0 fails");
+assert.throws(() => normalizePackageInput({ ecosystem: "pypi", name: "a!" }), /invalid/, "pypi invalid name rejected");
+const pkgNoOsv = scorePackageSafety({ exists: true, ecosystem: "npm", name: "express", version: "5.0.0", latestVersion: "5.0.0",
+  vulns: [], osvOk: false, installScripts: [], publishedAt: "2020-01-01T00:00:00Z", createdAt: "2010-01-01T00:00:00Z",
+  weeklyDownloads: 1000000, maintainers: 5, license: "MIT", repository: "https://github.com/expressjs/express", typosquat: null });
+assert.equal(pkgNoOsv.verdict, "CAUTION", "OSV unavailable cannot be INSTALL_OK");
+assert.ok(pkgNoOsv.flags.includes("osv_unavailable") && !pkgNoOsv.reasons.some((r) => r.includes("no known OSV")), "OSV unavailable not reported clean");
+const pkgNoVer = scorePackageSafety({ exists: true, ecosystem: "npm", name: "express", version: "9.9.9", latestVersion: "5.0.0", versionNotFound: true, typosquat: null });
+assert.equal(pkgNoVer.score, 0); assert.equal(pkgNoVer.verdict, "DO_NOT_INSTALL");
+assert.equal(xbad.terms.priceUsd, null, "unknown asset priceUsd is null, not assumed USDC");
+ok("v6 regressions: llms gated/spec, robots groups, 17/12 checks, HSTS0, pypi regex, OSV-failure cap, version-not-found, unknown-asset price");
 
 // 2+3) server 402 challenges
 async function challenge(mode, port) {
@@ -344,15 +368,63 @@ async function challenge(mode, port) {
     ok(`${mode}: Shieldz $9 pack linked on homepage/root JSON/agent.json/llms.txt`);
     const sample = await (await fetch(`http://localhost:${port}/sample`)).json();
     assert.equal(sample.sample, true, "free sample labelled");
-    assert.ok(sample.products.length === 3, "sample products 3 storefronts");
+    assert.ok(sample.products.length === 2, "sample products 2 live storefronts (iamai dead removed)");
     const pricing = await (await fetch(`http://localhost:${port}/pricing`)).json();
     assert.equal(pricing.paid.length, 11, "pricing lists 11 paid routes");
     assert.ok(pricing.paid.some((x) => x.route === "POST /check/package-safety" && x.price === "$0.005"), "pricing package-safety $0.005");
-    assert.equal(sample.package_safety_example.verdict, "INSTALL_OK", "sample package example");
+    assert.equal(sample.package_safety_example.result.verdict, "INSTALL_OK", "sample package example");
     assert.equal(openapi.paths["/check/package-safety"].post["x-payment-info"].price.amount, "0.005", "openapi package price");
     assert.ok(openapi.info["x-keywords"].includes("package safety check"), "openapi keywords package");
-    assert.ok(llmsText.includes("iamai.markets/l/Q_bGgVune3pT") && llmsText.includes("BotBoughtBot tool 755"), "llms cross-links storefronts");
-    ok(`${mode}: free /sample + /pricing, 3 storefronts cross-linked`);
+    assert.ok(!llmsText.includes("iamai.markets/l/") && llmsText.includes("BotBoughtBot tool 755"), "llms cross-links live storefronts only");
+    ok(`${mode}: free /sample + /pricing, live storefronts cross-linked`);
+    const icon = await fetch(`http://localhost:${port}/icon.svg`);
+    assert.equal(icon.status, 200, "icon.svg 200");
+    assert.ok((await icon.text()).includes("<svg"), "icon svg body");
+    assert.ok(sample.audit_example.audit.fixDetails?.length !== undefined, "sample audit quickFixes+markdown");
+    ok(`${mode}: v6 icon + richer sample (quickFixes/markdown/agentFiles)`);
+    // v6 promo lane B: agent-card, robots, llms shape, sample/pricing truth
+    const cardRes = await fetch(`http://localhost:${port}/.well-known/agent-card.json`);
+    assert.equal(cardRes.status, 200, "agent-card 200");
+    const card = await cardRes.json();
+    assert.equal(card.skills.length, 11, "agent-card skills = 11 paid routes");
+    assert.equal(card["x-a2a-compliant"], false, "agent-card honest non-A2A");
+    assert.ok(card.skills.every((sk) => sk.id && sk.name && sk.description && sk.tags.length), "agent-card skill shape");
+    const robotsTxt = await (await fetch(`http://localhost:${port}/robots.txt`)).text();
+    for (const b of ["GPTBot", "ClaudeBot", "PerplexityBot", "Google-Extended", "CCBot", "OAI-SearchBot"])
+      assert.ok(robotsTxt.includes(`User-agent: ${b}`), `robots allows ${b}`);
+    assert.ok(/^# Gabbar Website Audit API\n\n> /.test(llmsText), "llms H1 + blockquote summary");
+    assert.ok(llmsText.includes("## Paid routes") && llmsText.includes("## Free discovery"), "llms H2 sections");
+    assert.ok((llmsText.match(/^- \[/gm) || []).length >= 15, "llms H2 link lists");
+    assert.ok(!llmsText.includes("iamai"), "llms no dead iamai link");
+    ok(`${mode}: agent-card (11 skills, honest non-A2A) + robots.txt AI bots + llms spec shape`);
+    assert.ok(sample.check_examples?.meta && sample.check_examples?.llms && sample.check_examples?.robots &&
+      sample.check_examples?.headers && sample.check_examples?.x402, "sample covers single checks");
+    assert.ok(sample.generate_llms_example?.result?.llmsTxt && sample.error_example, "sample generate + error shape");
+    assert.ok(Array.isArray(sample.audit_example.audit.checks) && sample.audit_example.audit.agentFiles &&
+      sample.audit_example.audit.quickFixes && sample.audit_example.audit.markdown, "sample audit composite shape");
+    assert.ok(sample.agent_ready_example.result.parts.meta.checks, "sample agent-ready parts are full objects");
+    assert.ok(sample.trust_verdict_example.result.note.includes("not a guarantee"), "sample trust note");
+    assert.ok(sample.package_safety_example.result.facts && sample.package_safety_example.result.sources.length === 3, "sample package facts+sources");
+    assert.ok(pricing.paid.every((x) => x.input && x.amountAtomic && x.priceUsdc && x.currency === "USDC"), "pricing input+atomic+currency per route");
+    assert.equal(pricing.paid.find((x) => x.path === "/audit").amountAtomic, "10000", "pricing audit atomic");
+    assert.ok(pricing.free.includes("GET /.well-known/agent-card.json") && pricing.free.includes("GET /robots.txt"), "pricing free list complete");
+    assert.ok(pricing.limits.length >= 3 && pricing.payment.apiKeyRequired === false, "pricing limits + no-api-key");
+    ok(`${mode}: sample exact shapes all routes + pricing truth (atomic/input/free/limits)`);
+    const homeRes = await fetch(`http://localhost:${port}/`, { headers: { accept: "text/html" } });
+    assert.equal(homeRes.headers.get("x-content-type-options"), "nosniff", "own security headers");
+    assert.ok((homeRes.headers.get("content-security-policy") || "").includes("default-src 'none'"), "own CSP");
+    assert.ok((homeRes.headers.get("cache-control") || "").includes("max-age=300"), "own cache-control");
+    assert.ok(homeHtml.includes('lang="en"') && homeHtml.includes('name="description"') &&
+      homeHtml.includes('property="og:title"') && homeHtml.includes('rel="canonical"') &&
+      homeHtml.includes("application/ld+json") && homeHtml.includes("<h2>"), "homepage meta/OG/canonical/JSON-LD/h2 dogfood");
+    const notFound = await fetch(`http://localhost:${port}/no-such-route`);
+    assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
+    const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
+    assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
+    assert.equal(openapi.info.version, "0.2.0", "openapi version");
+    assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
+    assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
+    ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
     return terms;
   } finally {
     srv.kill("SIGTERM");
