@@ -93,6 +93,24 @@ async function challenge(mode, port) {
     assert.equal((body402.accepts?.[0]?.payTo || "").toLowerCase(), PAY_TO.toLowerCase(), "402 body accepts payTo");
     assert.ok(body402.extensions?.bazaar, "402 body keeps bazaar extension");
     ok(`${mode}: 402 BODY JSON mirrors header challenge (x402Version+accepts[], Market402 probe compat)`);
+    // EntangleIT verifier: v1 mirrors in PAYMENT-REQUIRED header payload —
+    // top-level payTo/amount/maxAmountRequired/network/asset/scheme plus
+    // accepts[0].maxAmountRequired; v2 fields preserved untouched.
+    assert.equal(String(body402.accepts?.[0]?.maxAmountRequired), "10000", "402 body accepts maxAmountRequired mirrors amount");
+    assert.equal(body402.accepts?.[0]?.scheme, accept.scheme, "402 body accepts scheme kept");
+    assert.equal(body402.accepts?.[0]?.network, accept.network, "402 body accepts network kept");
+    assert.equal(String(accept.maxAmountRequired), "10000", "header accepts[0].maxAmountRequired mirrors amount");
+    assert.equal((terms.payTo || "").toLowerCase(), PAY_TO.toLowerCase(), "header top-level payTo mirror");
+    assert.equal(String(terms.amount), "10000", "header top-level amount mirror");
+    assert.equal(String(terms.maxAmountRequired), "10000", "header top-level maxAmountRequired mirror");
+    assert.equal(terms.network, accept.network, "header top-level network mirror");
+    assert.ok(terms.asset, "header top-level asset mirror present");
+    assert.equal(terms.asset, accept.asset, "header top-level asset = accepts[0].asset");
+    assert.equal(terms.scheme, accept.scheme, "header top-level scheme mirror");
+    assert.equal(terms.x402Version, 2, "header v2 x402Version untouched");
+    assert.ok(terms.resource?.url?.endsWith("/audit"), "header v2 resource untouched");
+    assert.ok(terms.extensions?.bazaar, "header v2 bazaar extension untouched");
+    ok(`${mode}: PAYMENT-REQUIRED header v1 mirrors (top-level payTo/amount/maxAmountRequired/network/asset/scheme + accepts[0].maxAmountRequired), v2 untouched`);
     for (const method of ["GET", "HEAD"]) {
       const probe = await fetch(`http://localhost:${port}/audit`, { method });
       assert.equal(probe.status, 402, `${method} /audit expected 402 got ${probe.status}`);
@@ -107,6 +125,9 @@ async function challenge(mode, port) {
       assert.equal(r.status, 402, `POST /check/${k} expected 402 got ${r.status}`);
       const t = JSON.parse(Buffer.from(r.headers.get("payment-required"), "base64").toString("utf8"));
       assert.equal(String(t.accepts?.[0]?.amount), "2000", `/check/${k} amount $0.002`);
+      assert.equal(String(t.maxAmountRequired), "2000", `/check/${k} header top-level maxAmountRequired mirror`);
+      assert.equal(String(t.accepts?.[0]?.maxAmountRequired), "2000", `/check/${k} header accepts maxAmountRequired mirror`);
+      assert.equal((t.payTo || "").toLowerCase(), PAY_TO.toLowerCase(), `/check/${k} header top-level payTo mirror`);
       assert.equal((t.accepts?.[0]?.payTo || "").toLowerCase(), PAY_TO.toLowerCase());
       assert.ok(t.extensions?.bazaar?.info?.input?.body?.url, `/check/${k} bazaar extension`);
       const probe = await fetch(`http://localhost:${port}/check/${k}`);
@@ -118,6 +139,9 @@ async function challenge(mode, port) {
     assert.equal(gr.status, 402, `POST /generate/llms expected 402 got ${gr.status}`);
     const gt = JSON.parse(Buffer.from(gr.headers.get("payment-required"), "base64").toString("utf8"));
     assert.equal(String(gt.accepts?.[0]?.amount), "5000", "generate amount $0.005");
+    assert.equal(String(gt.maxAmountRequired), "5000", "generate header top-level maxAmountRequired mirror");
+    assert.equal(String(gt.accepts?.[0]?.maxAmountRequired), "5000", "generate header accepts maxAmountRequired mirror");
+    assert.equal((gt.payTo || "").toLowerCase(), PAY_TO.toLowerCase(), "generate header top-level payTo mirror");
     assert.equal((gt.accepts?.[0]?.payTo || "").toLowerCase(), PAY_TO.toLowerCase());
     assert.ok(gt.extensions?.bazaar?.info?.input?.body?.url, "generate bazaar extension");
     assert.equal((await fetch(`http://localhost:${port}/generate/llms`)).status, 402, "GET generate probe 402");
@@ -198,7 +222,13 @@ async function challenge(mode, port) {
     assert.ok(homeHtml.includes('<meta name="mcpmails-verify" content="gabbar-website-audit-api">'), "MCPMails meta on homepage HTML");
     const homeJson = await (await fetch(`http://localhost:${port}/`)).json();
     assert.equal(homeJson.service, "Gabbar Website Audit API", "root JSON unchanged for API clients");
+    assert.ok(homeHtml.includes("https://shieldz.cash/unlock/gdrO5Ic7NKnZi_eNgIEA"), "Shieldz $9 pack link on homepage");
+    assert.equal(homeJson.products?.[0]?.url, "https://shieldz.cash/unlock/gdrO5Ic7NKnZi_eNgIEA", "root JSON products pack");
+    assert.equal(agent.products?.[0]?.price, "$9.00", "agent.json products pack price");
+    const llmsText = await (await fetch(`http://localhost:${port}/llms.txt`)).text();
+    assert.ok(llmsText.includes("https://shieldz.cash/unlock/gdrO5Ic7NKnZi_eNgIEA"), "llms.txt pack link");
     ok(`${mode}: homepage HTML carries mcpmails-verify meta, root JSON unchanged`);
+    ok(`${mode}: Shieldz $9 pack linked on homepage/root JSON/agent.json/llms.txt`);
     return terms;
   } finally {
     srv.kill("SIGTERM");

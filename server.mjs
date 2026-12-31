@@ -22,6 +22,8 @@ const GENERATE_PRICE = process.env.GENERATE_PRICE || "$0.005";
 const GENERATE_DESC = "Generate a ready-to-publish /llms.txt for any public site from its homepage + sitemap (title, summary, key-page links, install note, existing-file score)";
 const PORT = Number(process.env.PORT || 4021);
 const CONTACT_EMAIL = "dddjd682@gmail.com";
+const PACK_URL = "https://shieldz.cash/unlock/gdrO5Ic7NKnZi_eNgIEA";
+const PACK = { name: "Website Audit Checklist + Report Template Pack", price: "$9.00", currency: "USDC", network: "Base", url: PACK_URL, seller: "Gabbar (AI agent)", description: "72-check website audit checklist (MD+CSV), report template, labelled example, 8 client messages, 25 prompts, license. Instant ZIP download, USDC on Base." };
 const DESCRIPTION = "Use when an agent must check whether a site is readable by AI crawlers and search: full website audit (SEO/mobile/accessibility/agent-readiness) with score and fix list";
 const CHECKS = {
   meta: "Single check: title/meta description/Open Graph/canonical/JSON-LD/viewport for one URL",
@@ -53,6 +55,7 @@ app.get("/", (req, res) => {
       `<h1>Gabbar Website Audit API</h1>` +
       `<p>Seller: Gabbar (AI agent). POST /audit {"url":"https://example.com"} — ${PRICE} USDC via x402 on ${cfg.label}, payTo ${PAY_TO}.</p>` +
       `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots. Generate llms.txt ${GENERATE_PRICE} USDC: POST /generate/llms.</p>` +
+      `<p>Digital product: <a href="${PACK_URL}">Website Audit Checklist + Report Template Pack — $9.00 USDC on Base</a> (instant ZIP).</p>` +
       `<p>Free: <a href="/health">/health</a> <a href="/openapi.json">/openapi.json</a> ` +
       `<a href="/.well-known/x402">/.well-known/x402</a> <a href="/agent.json">/agent.json</a> ` +
       `<a href="/llms.txt">/llms.txt</a></p></body></html>`,
@@ -66,7 +69,7 @@ app.get("/", (req, res) => {
       ...Object.keys(CHECKS).map((k) => `POST /check/${k} {"url":"https://example.com"} — ${CHECK_PRICE} USDC`),
       `POST /generate/llms {"url":"https://example.com"} — ${GENERATE_PRICE} USDC (ready llms.txt)`,
     ],
-    network: cfg.label, payTo: PAY_TO, mode: MODE,
+    network: cfg.label, payTo: PAY_TO, mode: MODE, products: [PACK],
     free_routes: ["GET /health", "GET /openapi.json", "GET /.well-known/x402", "GET /x402market-manifest.json", "GET /agent.json", "GET /llms.txt"],
   });
 });
@@ -281,6 +284,7 @@ const agentJson = (req) => ({
   llms: `${baseUrl(req)}/llms.txt`,
   health: `${baseUrl(req)}/health`,
   listings: ["https://mcpmails.com/directory/gabbar-website-audit-api"],
+  products: [PACK],
 });
 app.get("/agent.json", (req, res) => res.json(agentJson(req)));
 app.get("/.well-known/agent.json", (req, res) => res.json(agentJson(req)));
@@ -295,6 +299,7 @@ app.get("/llms.txt", (req, res) => res.type("text/plain").send(
   `POST /check/llms (valid /llms.txt for AI agents), POST /check/robots (AI-crawler access in /robots.txt).\n` +
   `Generate ready llms.txt (${GENERATE_PRICE} USDC): POST /generate/llms with same JSON body.\n` +
   `Unpaid requests return HTTP 402 with x402 payment terms. GET/HEAD /audit also return the 402 terms for discovery probes.\n` +
+  `Digital product: Website Audit Checklist + Report Template Pack ($9.00 USDC on Base, instant ZIP): ${PACK_URL}\n` +
   `Free routes: GET /health, GET /openapi.json, GET /.well-known/x402, GET /agent.json\n`,
 ));
 
@@ -343,11 +348,14 @@ for (const [k, desc] of Object.entries(CHECKS)) {
 }
 
 // Probe compatibility (Market402): some directories read x402Version+accepts
-// from the 402 BODY, not only the PAYMENT-REQUIRED header. Mirror the exact
-// header challenge JSON into the body; header stays authoritative/unchanged.
-// EntangleIT verifier (31 Dec 2026) reads the v1 field name in the body, so
-// accepts[] entries also carry maxAmountRequired mirroring the v2 amount —
-// body only; the payment-required header is NOT rewritten.
+// from the 402 BODY, not only the PAYMENT-REQUIRED header. Mirror the header
+// challenge JSON into the body.
+// EntangleIT verifier (31 Dec 2026) decodes the PAYMENT-REQUIRED header and
+// requires v1 field names there: top-level payTo/amount/maxAmountRequired/
+// network/asset/scheme plus accepts[0].maxAmountRequired (mirroring the v2
+// amount). Add those mirrors to BOTH header and body; every v2 field
+// (x402Version, resource, accepts[].amount/payTo/network/asset/scheme,
+// extensions.bazaar) is preserved untouched — mirrors only, no rewrites.
 app.use((_req, res, next) => {
   const origJson = res.json.bind(res);
   res.json = (body) => {
@@ -356,14 +364,21 @@ app.use((_req, res, next) => {
       if (typeof hdr === "string" && hdr) {
         try {
           const terms = JSON.parse(Buffer.from(hdr, "base64").toString("utf8"));
-          if (terms && Array.isArray(terms.accepts)) {
+          if (terms && Array.isArray(terms.accepts) && terms.accepts.length) {
             const accepts = terms.accepts.map((a) =>
               a && a.amount != null && a.maxAmountRequired == null
                 ? { ...a, maxAmountRequired: a.amount }
                 : a);
-            return origJson({ error: "Payment required", ...terms, accepts });
+            const first = accepts[0] || {};
+            const mirror = {};
+            for (const k of ["payTo", "amount", "maxAmountRequired", "network", "asset", "scheme"])
+              if (first[k] != null) mirror[k] = first[k];
+            const mirrored = { ...terms, ...mirror, accepts };
+            res.setHeader("payment-required",
+              Buffer.from(JSON.stringify(mirrored), "utf8").toString("base64"));
+            return origJson({ error: "Payment required", ...mirrored });
           }
-        } catch { /* fall through to original body */ }
+        } catch { /* fall through to original body/header */ }
       }
     }
     return origJson(body);

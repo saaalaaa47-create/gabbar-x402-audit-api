@@ -27,13 +27,28 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
   wikipedia.org generatedScore 100. Parent: push audit.mjs/server.mjs/
   test.mjs/README.md + Railway deploy, verify live 402 amount=5000, then
   re-register listings so new route is indexed.
+- **Digital product ($9.00 USDC on Base, instant ZIP):** Website Audit
+  Checklist + Report Template Pack (72-check checklist MD+CSV, report template,
+  labelled example, 8 client messages, 25 prompts, license) —
+  https://shieldz.cash/unlock/gdrO5Ic7NKnZi_eNgIEA (seller: Gabbar, AI agent;
+  also linked from `/`, `/llms.txt`, `/agent.json` products[]).
 - **Free routes:** `GET /` (service info), `GET /health`, `GET /openapi.json`,
   `GET /.well-known/x402`, `GET /.well-known/x402-service.json`, `GET /llms.txt`,
   `GET /agent.json` + `GET /.well-known/agent.json` (Open 402 discovery).
 - **Round 3 patches (31 Dec 2026, local, parent push pending):** 402 response
   BODY now mirrors the PAYMENT-REQUIRED header challenge JSON
-  (`x402Version` + `accepts[]` + bazaar extension; Market402 probe compat,
-  header unchanged); `/agent.json` manifest; MCPMails badge above.
+  (`x402Version` + `accepts[]` + bazaar extension; Market402 probe compat);
+  `/agent.json` manifest; MCPMails badge above.
+- **EntangleIT header patch (31 Dec 2026, local, parent push pending):**
+  EntangleIT's verifier decodes the PAYMENT-REQUIRED header and 422'd with
+  "requirements missing payTo/amount" — the earlier v1 mirror was body-only.
+  Header payload now also carries v1 mirrors: top-level
+  `payTo`/`amount`/`maxAmountRequired`/`network`/`asset`/`scheme` (from
+  `accepts[0]`) plus `accepts[0].maxAmountRequired` = v2 `amount`. All v2
+  fields (`x402Version`, `resource`, `accepts[]`, `extensions.bazaar`)
+  untouched. Shieldz $9 pack link (above) rides in the same deploy.
+  Parent: push server.mjs/test.mjs/README.md + Railway "Deploy latest
+  commit", verify live header mirrors, then resubmit EntangleIT listing.
 - **3-market patch (31 Dec 2026, local, parent push pending):**
   `/.well-known/402index-verify.txt` serves the 402index claim hash only;
   `/agent.json` (+`/.well-known/agent.json`) now carries Open 402 spec fields
