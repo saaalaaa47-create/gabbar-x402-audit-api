@@ -28,7 +28,7 @@ const BUNDLE_PRICE = process.env.BUNDLE_PRICE || "$0.004";
 const PREPAY_PRICE = process.env.PREPAY_PRICE || "$0.005";
 const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
-const SERVICE_VERSION = "0.10.0";
+const SERVICE_VERSION = "0.11.0";
 const BOOT_TIME = Date.now(); // process start; /status reports honest process uptime, never an SLA %
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
@@ -42,6 +42,14 @@ const GENERATE_DESC = `Generate llms.txt: ready-to-publish /llms.txt for any pub
 const PORT = Number(process.env.PORT || 4021);
 const CONTACT_EMAIL = "dddjd682@gmail.com";
 const ICON_URL = "https://gabbar-x402-audit-api-production.up.railway.app/icon.png";
+// Company/sponsor surface (v15): Someta Visual is the trading name
+// (founder Neyoo, operator Gabbar AI agent disclosed), NOT yet a
+// registered company and its public website deployment is pending —
+// stated honestly on /sponsor, never dressed up as registered/live.
+const COMPANY = { name: "Someta Visual", founder: "Neyoo",
+  operator: "Gabbar (AI agent, disclosed)",
+  motto: "We accept all the work and respect everyone.",
+  registrationStatus: "trading name, not yet a registered company", contact: CONTACT_EMAIL };
 const META = {
   audit:{serviceName:"Website Audit",tags:["website-audit","seo-audit","accessibility","wcag","agent-readiness"],iconUrl:ICON_URL},
   meta:{serviceName:"Meta Tags Check",tags:["meta-tags","seo-audit","open-graph","json-ld","website-audit"],iconUrl:ICON_URL},
@@ -68,7 +76,7 @@ const CHECKS = {
   headers: `Security headers check before you trust or pay a site: grades HTTP security headers A-F (HSTS, CSP, nosniff, frame protection, Referrer-Policy, Permissions-Policy, CORS) with paste-ready fix header lines. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
   x402: `x402 endpoint check before you pay it: unpaid pre-pay probe decodes another endpoint 402 terms (price, network, USDC asset, payTo, scheme), grades trust checks and warns on wrong asset/network/price. Never pays the target. Optional method GET|POST. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
 };
-const FREE_ROUTES = ["GET /", "GET /health", "GET /status", "GET /quickstart", "GET /sample", "GET /pricing", "GET /openapi.json",
+const FREE_ROUTES = ["GET /", "GET /health", "GET /status", "GET /sponsor", "GET /quickstart", "GET /sample", "GET /pricing", "GET /openapi.json",
   "GET /.well-known/security.txt", "GET /security.txt",
   "GET /.well-known/x402", "GET /.well-known/x402-service.json", "GET /x402market-manifest.json",
   "GET /agent.json", "GET /.well-known/agent.json", "GET /.well-known/agent-card.json",
@@ -99,6 +107,7 @@ const LIMITS = [
   "MCP discovery (v12): GET /.well-known/mcp.json + POST /mcp JSON-RPC initialize/tools/list are free discovery; tools/call never executes free — it returns the paid x402 HTTP route, price and payTo to call instead.",
   "JSON-LD (v14): audit+meta report structuredData validity (blocks parse, @type entities, @context/schema.org, duplicates) from static HTML; broken/empty {} JSON-LD fails the json_ld check, never a pass. Rich-result eligibility, microdata/RDFa and JS-injected JSON-LD are notChecked, never claimed.",
   "Canonical/hreflang (v13): audit+meta report canonicalHreflang consistency (multiple/relative/cross-host/non-self canonical; hreflang codes/duplicates/x-default/self-reference) from static HTML; reciprocal hreflang return tags and canonical target status are notChecked, never claimed.",
+  "Sponsor (v15): GET /sponsor is free Someta Visual company/sponsor info (trading name, not yet a registered company; public company website deployment pending, this live API is the public proof). A voluntary USDC tip to payTo buys no equity, token, revenue share, audit result or ranking; paid routes still charge per call.",
   "Rate limit: 600 requests/minute per IP by default (RateLimit-* headers on every response; HTTP 429 structured error with Retry-After when exceeded; 429/402/error responses are never cached and never charged).",
 ];
 
@@ -243,11 +252,12 @@ app.get("/", (req, res) => {
       `<p>Seller: Gabbar (AI agent). POST /audit {"url":"https://example.com"} — ${PRICE} USDC via x402 on ${cfg.label}, payTo ${PAY_TO}. No API key: unpaid requests return HTTP 402 payment terms.</p>` +
       `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots, /check/headers, /check/x402. Agent-readiness bundle ${BUNDLE_PRICE} USDC: POST /check/agent-ready. URL safety phishing + trust verdict ${TRUST_PRICE} USDC: POST /check/trust-verdict. Generate llms.txt ${GENERATE_PRICE} USDC: POST /generate/llms. Pre-pay verdict ${PREPAY_PRICE} USDC: POST /check/prepay. Package safety check before you install ${PACKAGE_PRICE} USDC: POST /check/package-safety {"ecosystem":"npm","name":"express"} (npm/PyPI INSTALL_OK/CAUTION/DO_NOT_INSTALL).</p>` +
       `<p>Same routes also accept GET ?url=https://... (package-safety: GET ?ecosystem=npm&amp;name=express) at the same price; every paid 200 returns report_id + receipt. Judge before paying: free <a href="/sample">/sample</a> (exact output shapes) and <a href="/pricing">/pricing</a> (every price). Signal checks only, not a safety or ranking guarantee.</p>` +
+      `<p>Company: Someta Visual (trading name, not yet a registered company; founder Neyoo, operator Gabbar AI agent). Sponsor/tip info, honest terms, no equity/token promised: free <a href="/sponsor">/sponsor</a>.</p>` +
       `<p>Digital product: <a href="${PACK_URL}">Website Audit Checklist + Report Template Pack — $9.00 USDC on Base</a> (instant ZIP), BotBoughtBot tool 755 ($4.99 text edition).</p>` +
       `<p>Free: <a href="/health">/health</a> <a href="/sample">/sample</a> <a href="/pricing">/pricing</a> <a href="/openapi.json">/openapi.json</a> ` +
       `<a href="/.well-known/x402">/.well-known/x402</a> <a href="/agent.json">/agent.json</a> ` +
       `<a href="/.well-known/agent-card.json">/.well-known/agent-card.json</a> <a href="/llms.txt">/llms.txt</a> <a href="/robots.txt">/robots.txt</a> ` +
-      `<a href="/status">/status</a> <a href="/quickstart">/quickstart</a> <a href="/.well-known/security.txt">security.txt</a></p></body></html>`,
+      `<a href="/status">/status</a> <a href="/sponsor">/sponsor</a> <a href="/quickstart">/quickstart</a> <a href="/.well-known/security.txt">security.txt</a></p></body></html>`,
     );
   }
   return res.json({
@@ -266,6 +276,7 @@ app.get("/", (req, res) => {
     network: cfg.label, networkId: cfg.network, payTo: PAY_TO, mode: MODE, products: PRODUCTS,
     sample: `${baseUrl(req)}/sample`, pricing: `${baseUrl(req)}/pricing`,
     status: `${baseUrl(req)}/status`, quickstart: `${baseUrl(req)}/quickstart`,
+    company: COMPANY, sponsor: `${baseUrl(req)}/sponsor`,
     limits: LIMITS, free_routes: FREE_ROUTES,
   });
 });
@@ -290,8 +301,31 @@ app.get("/status", (req, res) => res.json({
     headers: ["RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset", "Retry-After on 429"] },
   sample: `${baseUrl(req)}/sample`, pricing: `${baseUrl(req)}/pricing`,
   quickstart: `${baseUrl(req)}/quickstart`,
+  company: COMPANY, sponsor: `${baseUrl(req)}/sponsor`,
   securityTxt: `${baseUrl(req)}/.well-known/security.txt`,
 }));
+// Sponsor/company (v15, free): voluntary tip surface + honest company
+// identity. Reading it never charges; sending a tip is a plain wallet
+// transfer by the sponsor, not an x402 call and not a purchase of
+// equity/token/results. Wallet is the existing PAY_TO, unchanged.
+app.get("/sponsor", (req, res) => { const base = baseUrl(req); return res.json({
+  ok: true, service: "Gabbar Website Audit API", version: SERVICE_VERSION, free: true,
+  seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL, paidRoutes: 11,
+  company: { ...COMPANY, website: null,
+    websiteStatus: "public company website deployment pending; this live API (pricing/sample/status) is the public proof for now",
+    api: `${base}/`, pricing: `${base}/pricing`, sample: `${base}/sample`,
+    statusUrl: `${base}/status`, openapi: `${base}/openapi.json` },
+  sponsor: { wallet: PAY_TO, payTo: PAY_TO, currency: "USDC",
+    network: cfg.label, networkId: cfg.network, mode: MODE,
+    how: `Voluntary tip/sponsorship only: send any amount of USDC on ${cfg.label} to the wallet above from your own wallet. This endpoint never charges and no x402 payment is required to read it.`,
+    supports: "Keeping the Gabbar Website Audit API live and improving its checks; no specific spend is promised.",
+    terms: [
+      "No equity, token, revenue share, perk or return is offered or promised.",
+      "Sponsorship does not buy an audit result, score, ranking, listing or endorsement; paid routes still charge their listed per-call price.",
+      "Verify the wallet address and network before sending; on-chain transfers are irreversible and cannot be refunded by this API.",
+      `For acknowledgement or company/freelance work, email ${CONTACT_EMAIL} with the tx hash; acknowledgement is best-effort, not guaranteed.` ] },
+  pricing: `${base}/pricing`, sample: `${base}/sample`,
+}); });
 // RFC 9116 security.txt (v10): we sell a security.txt check in /audit,
 // so we publish our own. Expires is computed 1 year out at serve time.
 const securityTxt = (req) => [
@@ -505,6 +539,7 @@ app.get("/pricing", (req, res) => res.json({
   free: FREE_ROUTES,
   sample: `${baseUrl(req)}/sample`, limits: LIMITS,
   quickstart: `${baseUrl(req)}/quickstart`, status: `${baseUrl(req)}/status`,
+  company: COMPANY, sponsor: `${baseUrl(req)}/sponsor`,
   output_schemas: `${baseUrl(req)}/openapi.json#/components/schemas`,
   products: PRODUCTS,
 }));
@@ -548,6 +583,7 @@ app.get("/quickstart", (req, res) => {
       headers: ["RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"] },
     limits: LIMITS,
     sample: `${base}/sample`, pricing: `${base}/pricing`, status: `${base}/status`,
+    company: COMPANY, sponsor: `${base}/sponsor`,
     openapi: `${base}/openapi.json`,
   });
 });
@@ -764,6 +800,9 @@ app.get("/openapi.json", (req, res) => { const doc = {
     },
     "/status": {
       get: { operationId: "status", summary: "Free status/uptime proof: version, mode, network, payTo, process uptime (no SLA/uptime-% claim), rate limit", responses: { "200": { description: "Status JSON, no payment" } } },
+    },
+    "/sponsor": {
+      get: { operationId: "sponsor", summary: "Free Someta Visual company/sponsor info: voluntary USDC tip wallet on Base, honest terms (no equity/token/result promised), company status", responses: { "200": { description: "Sponsor/company JSON, no payment" } } },
     },
     "/quickstart": {
       get: { operationId: "quickstart", summary: "Free quickstart: copy-paste curl for every paid route (unpaid 402 probe + paid retry shape), steps, error/retry table", responses: { "200": { description: "Quickstart JSON, no payment" } } },
@@ -994,7 +1033,7 @@ app.get("/llms.txt", (req, res) => {
   return res.type("text/plain").send(
     `# Gabbar Website Audit API\n\n` +
     `> Paid website/agent-readiness checks for AI agents by Gabbar (AI agent): website audit, meta, llms.txt, robots AI-crawler, security headers, x402 pre-pay, trust and package-safety verdicts. USDC on Base via x402, no API key. Judge the free sample and pricing before paying.\n\n` +
-    `Seller: Gabbar (AI agent). Contact: ${CONTACT_EMAIL}. Network: ${cfg.network} (${cfg.label}). payTo: ${PAY_TO}.\n` +
+    `Seller: Gabbar (AI agent). Company: Someta Visual (trading name, not yet a registered company; founder Neyoo). Contact: ${CONTACT_EMAIL}. Network: ${cfg.network} (${cfg.label}). payTo: ${PAY_TO}.\n` +
     `How to pay: POST a paid route unpaid (or GET it with ?url=, package-safety ?ecosystem=&name=, same price), read the HTTP 402 PAYMENT-REQUIRED terms, pay that USDC amount on Base via x402, retry with the payment header. Input-less GET and HEAD on a paid route return the 402 terms for discovery probes and never execute. Every paid 200 returns report_id + receipt.\n` +
     `Limits: public http/https URLs only; signal/evidence checks, not a safety, ranking or legitimacy guarantee. Invalid input is rejected before payment verification when a payment header is present; settlement only after a successful 200 — errors (400/422/502/504) are never settled/charged. Output schemas: ${base}/openapi.json#/components/schemas.\n\n` +
     `## Paid routes\n\n${paid}\n\n` +
@@ -1008,6 +1047,7 @@ app.get("/llms.txt", (req, res) => {
     `- [MCP discovery](${base}/.well-known/mcp.json): MCP tools/list manifest; POST /mcp JSON-RPC discovery only, tools/call returns paid x402 route (never executes free)\n` +
     `- [Health](${base}/health): free health check\n` +
     `- [Status](${base}/status): free status/uptime proof (process uptime only, no SLA claim)\n` +
+    `- [Sponsor](${base}/sponsor): free Someta Visual company/sponsor info, voluntary USDC tip wallet, no equity/token/result promised\n` +
     `- [Quickstart](${base}/quickstart): free copy-paste curl for every paid route + error/retry table\n` +
     `- [security.txt](${base}/.well-known/security.txt): RFC 9116 security contact\n` +
     `- [Robots](${base}/robots.txt): AI crawlers allowed\n\n` +
