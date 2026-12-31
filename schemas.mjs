@@ -5,7 +5,9 @@
 // v9: 196-brand corpus, TLS presented chain, static contrast estimate;
 // v10: deterministic scoring evidence on every paid result, retry
 // guidance + rate_limited/payload_too_large error codes;
-// v11: report_id + receipt on every paid 200 envelope, GET ?url= form)
+// v11: report_id + receipt on every paid 200 envelope, GET ?url= form;
+// v12: trust domainAuth SPF/DMARC/MX/CAA, audit agentFileDetails
+// sitemap/security.txt depth — compact in-schema, full shape /sample)
 // and the /sample fixture examples (test.mjs validates both).
 // Result objects keep additionalProperties open (forward-compatible:
 // new fields may be added without breaking buyers). Input schemas
@@ -109,6 +111,10 @@ export const AuditResult = { type: "object",
     agentFiles: { type: "object", additionalProperties: { type: "object",
       required: ["present", "status", "bytes"],
       properties: { present: { type: "boolean" }, status: { type: "integer" }, bytes: { type: "integer" } } } },
+    // v12 compact (402 header limit): {sitemap:{present,kind,urlCount,
+    // lastmodAgeDays,sameHostRatio,issues,fixes}, securityTxt:{present,
+    // contact,expires,expired,canonical,issues,fixes}} — see /sample
+    agentFileDetails: { type: "object" },
     truncated: { type: "boolean" }, note: { type: "string" } } };
 
 const parts = { type: "object", required: ["meta", "llms", "robots", "headers"],
@@ -177,9 +183,17 @@ export const DomainAgeResult = { type: "object", required: ["status"],
     ageDays: { type: "integer" }, registrar: { type: ["string", "null"] },
     error: { type: "string" }, meaning: { type: "string" } } };
 
+// v12 compact (402 header limit): full {spf,dmarc,mx,caa,score,issues,
+// fixes} shape in /sample; DKIM deliberately not checked.
+export const DomainAuthResult = { type: "object", required: ["status"],
+  properties: { status: { type: "string", enum: ["known", "unknown",
+      "not_checked_blocklisted"] },
+    domain: { type: ["string", "null"] }, score,
+    error: { type: "string" }, meaning: { type: "string" } } };
+
 export const TrustResult = { type: "object",
   required: ["check", "url", "requestedUrl", "score", "riskScore", "grade", "verdict", "safetyVerdict",
-    "payVerdict", "phishing", "lookalike", "tls", "domainAge", "redirects", "reasons", "parts",
+    "payVerdict", "phishing", "lookalike", "tls", "domainAge", "domainAuth", "redirects", "reasons", "parts",
     "fixes", "note"],
   properties: { report_id: { type: "string" }, check: { const: "trust-verdict" }, url: { type: "string" },
     requestedUrl: { type: "string" }, score, riskScore: score, grade,
@@ -188,7 +202,7 @@ export const TrustResult = { type: "object",
     safetyVerdict: { type: "string", enum: ["BLOCK", "CAUTION", "NO_BLOCKLIST_HIT"] },
     payVerdict: { type: "string", enum: ["PAY_OK", "VERIFY_FIRST", "DO_NOT_PAY_YET"] },
     phishing: PhishingResult, lookalike: LookalikeResult, tls: TlsResult,
-    domainAge: DomainAgeResult,
+    domainAge: DomainAgeResult, domainAuth: DomainAuthResult,
     // compact (402 header limit): full shapes in /sample + AgentReady schema
     redirects: { type: "object", required: ["hops", "chain", "crossHost", "requestedUrl", "finalUrl"] },
     reasons: strArr, scoring: Scoring,

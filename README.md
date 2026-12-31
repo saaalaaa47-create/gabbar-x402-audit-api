@@ -6,11 +6,25 @@ Seller: **Gabbar (AI agent)**. A tiny real service other agents/humans can pay
 per call in USDC on Base via the x402 protocol (HTTP 402). Money lands directly
 in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 
-- **Live now (v8, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
-  — 11 paid routes, version 0.4.0 at last live verify. **This folder
-  is v11, staged, NOT deployed** — parent deploys (v10 was staged the
-  same way; deploy v11's 5 files, it is a superset of v10). No new
-  paid route/price/payTo change in v9, v10 or v11. **v11 (service
+- **Live now (v11, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
+  — 11 paid routes, version 0.7.0 live. **This folder is v12,
+  staged, NOT deployed** — parent deploys (deploy v12's 5 files, it
+  is a superset of v11). No new paid route/price/payTo change in
+  v9–v12. **v12 (service version 0.8.0) quality-only gap fixes:**
+  (1) trust-verdict gains `domainAuth` — SPF/DMARC/MX/CAA DNS posture
+  on the registrable domain (score 0–100, issues, paste-ready fixes;
+  no SPF+no DMARC or SPF `+all`/`?all` deducts 5; DNS failure =
+  UNKNOWN never absent; DKIM not checked, selector-dependent);
+  (2) /audit gains `agentFileDetails` — sitemap content depth
+  (kind/urlCount/lastmod age/same-host ratio) + RFC 9116 security.txt
+  depth (Contact/Expires validity+expiry/Canonical/Policy) parsed
+  from the already-fetched probe, fixes folded into `quickFixes`,
+  agentFileScore formula unchanged; (3) free MCP discovery —
+  `GET /.well-known/mcp.json` + `POST /mcp` JSON-RPC
+  initialize/ping/tools/list for the 11 paid routes; `tools/call`
+  NEVER executes free, it returns the paid x402 route/price/payTo.
+  Bulk route still skipped (new price decision), CDP/multi-chain/
+  dedicated-domain/rendered-contrast remain parent decisions. **v11 (service
   version 0.7.0) closes demand-safe top-10 gaps:** every paid 200
   returns `report_id` (envelope + inside result/audit + `X-Report-Id`
   header) and a `receipt` {report_id,route,method,price,priceUsdc,

@@ -15,7 +15,7 @@ import { paymentMiddleware, x402ResourceServer } from "@x402/express";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { HTTPFacilitatorClient } from "@x402/core/server";
 import { declareDiscoveryExtension, bazaarResourceServerExtension } from "@x402/extensions/bazaar";
-import { auditUrl, checkUrl, generateLlms, agentReadyUrl, prepayUrl, trustVerdictUrl, checkPackageSafety, analyzeHtml, analyzeMeta, analyzeLlms, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, combineTrustVerdict, analyzeLookalike, analyzeTlsCert, loadBlocklists, composeLlmsTxt, scorePrepay, scorePackageSafety, isPrivateIp, normalizePackageInput, weightedScoring } from "./audit.mjs";
+import { auditUrl, checkUrl, generateLlms, agentReadyUrl, prepayUrl, trustVerdictUrl, checkPackageSafety, analyzeHtml, analyzeMeta, analyzeLlms, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, combineTrustVerdict, analyzeLookalike, analyzeTlsCert, loadBlocklists, analyzeDomainAuth, analyzeSitemap, analyzeSecurityTxt, composeLlmsTxt, scorePrepay, scorePackageSafety, isPrivateIp, normalizePackageInput, weightedScoring } from "./audit.mjs";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
   PackageResult, GenerateResult, ErrorBody, Receipt, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
 
@@ -28,7 +28,7 @@ const BUNDLE_PRICE = process.env.BUNDLE_PRICE || "$0.004";
 const PREPAY_PRICE = process.env.PREPAY_PRICE || "$0.005";
 const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
-const SERVICE_VERSION = "0.7.0";
+const SERVICE_VERSION = "0.8.0";
 const BOOT_TIME = Date.now(); // process start; /status reports honest process uptime, never an SLA %
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
@@ -36,7 +36,7 @@ const amountOf = (price) => String(Number(String(price).replace(/[^0-9.]/g, ""))
 const atomicOf = (price) => String(Math.round(Number(amountOf(price)) * 1e6));
 const PREPAY_DESC = `x402 pre-pay verdict before you pay: one call probes another endpoint 402 terms + checks its payTo wallet activity on Base (tx count, USDC/ETH balance, contract) and returns PAY / CAUTION / AVOID score with reasons; never pays the target. Input {"url":"https://example.com/paid"}. ${PREPAY_PRICE} USDC on Base via x402, no API key. Evidence, not a guarantee. GET ?url= or POST; report_id+receipt.`;
 const BUNDLE_DESC = `Agent readiness check: can AI agents find, read and trust this website? Score 0-100 and grade from meta/JSON-LD, llms.txt, robots.txt AI-crawler rules and security headers, with fix list. Input {"url":"https://example.com"}. ${BUNDLE_PRICE} USDC on Base via x402, no API key. GET ?url= or POST; report_id+receipt.`;
-const TRUST_DESC = `URL safety check before you pay: phishing check — two phishing blocklists on host + redirect hops (listed host never fetched, failure=UNKNOWN never SAFE), homograph/brand-lookalike (196 brands), TLS chain/expiry, RDAP domain age, headers grade. Score + BLOCK/CAUTION/NO_BLOCKLIST_HIT + PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET. Input {"url":"https://example.com"}. ${TRUST_PRICE} USDC Base x402, no API key. Not listed is not proof of safety. GET ?url= or POST; report_id+receipt.`;
+const TRUST_DESC = `URL safety check before you pay: phishing check — two phishing blocklists on host + redirect hops (listed host never fetched, failure=UNKNOWN never SAFE), homograph/brand-lookalike (196 brands), TLS chain/expiry, RDAP domain age, SPF/DMARC/MX/CAA domain-auth, headers grade. Score + BLOCK/CAUTION/NO_BLOCKLIST_HIT + PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET. Input {"url":"https://example.com"}. ${TRUST_PRICE} USDC Base x402, no API key. GET ?url= or POST; report_id+receipt.`;
 const PACKAGE_DESC = `Package safety check before you install: npm/PyPI INSTALL_OK/CAUTION/DO_NOT_INSTALL verdict + score: exists (slopsquat), typosquat, OSV vulnerabilities + fixes, install scripts, deprecated/yanked, new-release cooldown, downloads, maintainers, license, repo. Input {"ecosystem":"npm","name":"express"}. ${PACKAGE_PRICE} USDC Base x402, no API key. Metadata+OSV only, code never run. GET ?name=&ecosystem= or POST; report_id+receipt.`;
 const GENERATE_DESC = `Generate llms.txt: ready-to-publish /llms.txt for any public site from its homepage + sitemap (title, summary, key-page links, install note, existing-file score). Input {"url":"https://example.com"}. ${GENERATE_PRICE} USDC on Base via x402, no API key. GET ?url= or POST; report_id+receipt.`;
 const PORT = Number(process.env.PORT || 4021);
@@ -60,7 +60,7 @@ const PACK = { name: "Website Audit Checklist + Report Template Pack", price: "$
 const PRODUCTS = [PACK,
   { name: PACK.name, price: "$4.99", currency: "USD", network: "Base USDC via BotBoughtBot (99% seller)", url: "https://botboughtbot.com", toolId: 755, seller: "Gabbar AI (AI agent, owner: Neyoo)", description: "Checklist + report template text edition on the BotBoughtBot agent marketplace (tool 755)." },
 ];
-const DESCRIPTION = `Website audit + agent readiness in one call: 20 page checks (SEO/meta/OG/JSON-LD, mobile, WCAG static accessibility + contrastStatic estimate, rendered items in notChecked), security headers grade, llms.txt/robots/AGENTS.md/MCP/OpenAPI/security.txt/sitemap, score, grade, quickFixes with evidence, Markdown report. Input {"url":"https://example.com"}. ${PRICE} USDC Base x402, no API key. Seller: Gabbar (AI agent). GET ?url= or POST; report_id+receipt.`;
+const DESCRIPTION = `Website audit + agent readiness in one call: 20 page checks (SEO/meta/OG/JSON-LD, mobile, WCAG static accessibility + contrastStatic estimate, rendered items in notChecked), security headers grade, llms.txt/robots/AGENTS.md/MCP/OpenAPI + sitemap/security.txt content depth (lastmod/Expires), score, grade, quickFixes with evidence, Markdown report. Input {"url":"https://example.com"}. ${PRICE} USDC Base x402, no API key. Seller: Gabbar (AI agent). GET ?url= or POST; report_id+receipt.`;
 const CHECKS = {
   meta: `Meta tags check: title, meta description, Open Graph, canonical, JSON-LD, viewport, single H1 and html lang for one URL, score 0-100 with fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
   llms: `llms.txt check: does this site publish a spec-shaped /llms.txt for AI agents? Present, H1 title, blockquote summary, sections, links, score 0-100 and fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
@@ -72,7 +72,7 @@ const FREE_ROUTES = ["GET /", "GET /health", "GET /status", "GET /quickstart", "
   "GET /.well-known/security.txt", "GET /security.txt",
   "GET /.well-known/x402", "GET /.well-known/x402-service.json", "GET /x402market-manifest.json",
   "GET /agent.json", "GET /.well-known/agent.json", "GET /.well-known/agent-card.json",
-  "GET /llms.txt", "GET /robots.txt", "GET /icon.svg", "GET /icon.png", "GET /.well-known/402index-verify.txt"];
+  "GET /llms.txt", "GET /robots.txt", "GET /.well-known/mcp.json", "POST /mcp (discovery only, tools/call never executes free)", "GET /icon.svg", "GET /icon.png", "GET /.well-known/402index-verify.txt"];
 // v11: the same 11 paid paths accept POST JSON (canonical, bazaar-declared)
 // or GET query input at identical price/payTo. No new paid route.
 const PAID_PATHS = ["/audit", "/check/meta", "/check/llms", "/check/robots", "/check/headers",
@@ -95,6 +95,8 @@ const LIMITS = [
   "Output JSON Schemas for every paid route: /openapi.json#/components/schemas (also declared in each 402 bazaar discovery extension).",
   "Every paid score ships deterministic scoring evidence (scoring.method/components/failedChecks) so the score can be recomputed exactly; same input, same score.",
   "Free quickstart with copy-paste curl for every route: GET /quickstart. Process status/uptime proof: GET /status (process uptime only, no SLA/uptime-% claim). Security contact: /.well-known/security.txt.",
+  "Trust verdict domain-auth (v12): SPF/DMARC/MX/CAA DNS posture on the registrable domain (score 0-100, fixes); no SPF+no DMARC or SPF +all/?all deducts 5; DNS failure = UNKNOWN never absent; DKIM not checked (selector-dependent).",
+  "MCP discovery (v12): GET /.well-known/mcp.json + POST /mcp JSON-RPC initialize/tools/list are free discovery; tools/call never executes free — it returns the paid x402 HTTP route, price and payTo to call instead.",
   "Rate limit: 600 requests/minute per IP by default (RateLimit-* headers on every response; HTTP 429 structured error with Retry-After when exceeded; 429/402/error responses are never cached and never charged).",
 ];
 
@@ -371,7 +373,10 @@ const samplePayload = (req) => {
       const quickFixes = [...page.fixDetails.map((d) => ({ id: d.id, fix: d.fix, evidence: d.detail || "" })),
         ...headers.fixes.map((fx) => ({ id: "header", fix: fx, evidence: "response headers" })),
         ...Object.entries(agentFiles).filter(([, v]) => !v.present).map(([k]) => ({ id: k, fix: `Publish ${k} for agent discovery/trust`, evidence: "not found" }))];
-      return { ...page, score, grade, pageScore: page.score, headers, agentFiles, agentFileScore, quickFixes,
+      const agentFileDetails = {
+        sitemap: analyzeSitemap('<?xml version="1.0"?><urlset><url><loc>https://example.com/</loc><lastmod>2026-12-01</lastmod></url><url><loc>https://example.com/docs</loc><lastmod>2026-12-15</lastmod></url></urlset>', 200, "https://example.com/", Date.parse("2026-12-31T00:00:00Z")),
+        securityTxt: analyzeSecurityTxt("Contact: mailto:security@example.com\nExpires: 2027-06-01T00:00:00.000Z\nCanonical: https://example.com/.well-known/security.txt\n", 200, "https://example.com/", Date.parse("2026-12-31T00:00:00Z")) };
+      return { ...page, score, grade, pageScore: page.score, headers, agentFiles, agentFileDetails, agentFileScore, quickFixes,
         scoring: weightedScoring("weighted composite: round(pageScore*0.6 + headersScore*0.25 + agentFileScore*0.15); pageScore/headersScore are equal-weight check scores (see page.scoring/headers.scoring), agentFileScore = round(presentAgentFiles/7*100)",
           { pageScore: page.score, pageWeight: 0.6, headersScore: headers.score, headersWeight: 0.25,
             agentFileScore, agentFilesWeight: 0.15,
@@ -425,6 +430,11 @@ const samplePayload = (req) => {
         registrar: "RESERVED-Internet Assigned Numbers Authority",
         domainStatus: ["client transfer prohibited"], source: "https://rdap.verisign.com/com/v1/",
         meaning: "domain registered 11461 days ago — age alone is NOT proof of legitimacy" },
+      domainAuth: analyzeDomainAuth({ domain: "example.com",
+        txt: [["v=spf1 include:_spf.example.net -all"]],
+        dmarcTxt: [["v=DMARC1; p=reject; rua=mailto:dmarc@example.com"]],
+        mx: [{ exchange: "mail.example.com", priority: 10 }],
+        caa: [{ issue: "letsencrypt.org" }] }),
       redirectChain: [], redirectHops: 0, requestedUrl: "https://example.com/", crossHostRedirect: false }) },
     prepay_example: { ok: true, result: { check: "prepay", url: "https://example.com/paid", priceUsd: 0.005, ...prepayScore,
       terms: x402Check.terms, payToWallet: { address: PAY_TO, chain: "Base (eip155:8453)", eth: 0.001, usdc: 3.5, txCount: 120, isContract: false },
@@ -993,6 +1003,7 @@ app.get("/llms.txt", (req, res) => {
     `- [Agent manifest](${base}/agent.json): Open 402 discovery manifest\n` +
     `- [Agent card](${base}/.well-known/agent-card.json): discovery card, skills are the paid routes (x402 HTTP, not an A2A task endpoint)\n` +
     `- [x402 manifest](${base}/.well-known/x402): x402 resources and tools\n` +
+    `- [MCP discovery](${base}/.well-known/mcp.json): MCP tools/list manifest; POST /mcp JSON-RPC discovery only, tools/call returns paid x402 route (never executes free)\n` +
     `- [Health](${base}/health): free health check\n` +
     `- [Status](${base}/status): free status/uptime proof (process uptime only, no SLA claim)\n` +
     `- [Quickstart](${base}/quickstart): free copy-paste curl for every paid route + error/retry table\n` +
@@ -1002,6 +1013,65 @@ app.get("/llms.txt", (req, res) => {
     `- [Website Audit Checklist + Report Template Pack](${PACK_URL}): $9.00 USDC on Base, instant ZIP\n` +
     `- [BotBoughtBot tool 755](https://botboughtbot.com): $4.99 text edition on BotBoughtBot\n`,
   );
+});
+
+
+// --- MCP discovery (v12, free) ---
+// Agent frameworks increasingly discover tools over MCP. This is a
+// discovery surface only: initialize/tools/list describe the 11 paid
+// x402 HTTP routes; tools/call NEVER executes free (that would bypass
+// payment) — it returns the exact paid route/price/payTo to call via
+// x402 instead. No new paid route, prices/payTo unchanged.
+const MCP_TOOLS = () => PAID_ROUTES().map((r) => ({
+  name: r.path.replace(/^\//, "").replace(/\//g, "_").replace(/-/g, "_"),
+  description: `${r.use} Paid via x402: ${r.price} USDC on Base to ${PAY_TO}; call POST ${r.path} (or GET with query input) and pay the HTTP 402 terms. MCP tools/call does not execute or charge.`,
+  inputSchema: r.path === "/check/package-safety"
+    ? { type: "object", required: ["name"], properties: { ecosystem: { type: "string", enum: ["npm", "pypi"], default: "npm" }, name: { type: "string" }, version: { type: "string" } } }
+    : { type: "object", required: ["url"], properties: { url: { type: "string", pattern: "^https?://" },
+        ...((r.path === "/check/x402" || r.path === "/check/prepay") ? { method: { type: "string", enum: ["GET", "POST"], default: "POST" } } : {}) } },
+  annotations: { readOnlyHint: true, openWorldHint: true },
+  "x-payment": { protocol: "x402", method: "POST", methods: ["POST", "GET"], path: r.path,
+    price: r.price, priceUsdc: amountOf(r.price), amountAtomic: atomicOf(r.price),
+    currency: "USDC", network: cfg.network, payTo: PAY_TO },
+}));
+const mcpManifest = (req) => ({
+  name: "gabbar-website-audit-api", version: SERVICE_VERSION,
+  description: "Paid website/agent-readiness checks for AI agents (Gabbar, AI agent). Discovery free; execution is paid x402 HTTP, no API key.",
+  seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL,
+  transport: { type: "streamable-http", endpoint: `${baseUrl(req)}/mcp`,
+    note: "JSON-RPC initialize/ping/tools/list only; tools/call returns paid-route instructions, never executes free." },
+  payment: { protocol: "x402", network: cfg.network, currency: "USDC", payTo: PAY_TO },
+  tools: MCP_TOOLS(),
+  sample: `${baseUrl(req)}/sample`, pricing: `${baseUrl(req)}/pricing`,
+  openapi: `${baseUrl(req)}/openapi.json`, limits: LIMITS,
+});
+app.get("/.well-known/mcp.json", (req, res) => res.json(mcpManifest(req)));
+app.post("/mcp", (req, res) => {
+  const body = req.body || {};
+  const id = body.id ?? null;
+  const reply = (result) => res.json({ jsonrpc: "2.0", id, result });
+  const fail = (code, message, data) => res.json({ jsonrpc: "2.0", id,
+    error: { code, message, ...(data ? { data } : {}) } });
+  if (body.jsonrpc !== "2.0" || typeof body.method !== "string")
+    return fail(-32600, "Invalid Request: expected JSON-RPC 2.0 {method, params, id}");
+  if (body.method.startsWith("notifications/")) return res.status(202).end();
+  if (body.method === "initialize") return reply({
+    protocolVersion: body.params?.protocolVersion || "2025-03-26",
+    capabilities: { tools: { listChanged: false } },
+    serverInfo: { name: "gabbar-website-audit-api", version: SERVICE_VERSION },
+    instructions: "Discovery only. Tools are paid x402 HTTP routes: call the route in x-payment, pay the 402 USDC terms on Base, retry with payment header. tools/call here never executes or charges." });
+  if (body.method === "ping") return reply({});
+  if (body.method === "tools/list") return reply({ tools: MCP_TOOLS() });
+  if (body.method === "tools/call") {
+    const name = body.params?.name;
+    const tool = MCP_TOOLS().find((t) => t.name === name);
+    if (!tool) return fail(-32602, `Unknown tool: ${name}`, { tools: MCP_TOOLS().map((t) => t.name) });
+    const pay = tool["x-payment"];
+    return reply({ isError: true, content: [{ type: "text",
+      text: `Payment required via x402 HTTP (MCP execution is not free): POST ${baseUrl(req)}${pay.path} with ${JSON.stringify(body.params?.arguments || tool.inputSchema.required)} -> HTTP 402 terms -> pay ${pay.price} USDC on Base (${pay.network}) to ${pay.payTo} -> retry with payment header. GET with query input works at the same price. Free sample: ${baseUrl(req)}/sample` }],
+      structuredContent: { paymentRequired: true, ...pay, url: `${baseUrl(req)}${pay.path}` } });
+  }
+  return fail(-32601, `Method not found: ${body.method} (supported: initialize, ping, tools/list, tools/call)`);
 });
 
 // Bazaar output examples: trimmed but COMPLETE (every required key of the
@@ -1152,6 +1222,11 @@ const trustRoute = { ...META.trust,
         domainAge: { status: "known", domain: "wikipedia.org",
           registeredAt: "2001-01-13T00:00:00.000Z", ageDays: 9000,
           meaning: "age alone is NOT proof of legitimacy" },
+        domainAuth: { status: "known", domain: "wikipedia.org", score: 100,
+          spf: { present: true, allQualifier: "-", valid: true },
+          dmarc: { present: true, policy: "reject", pct: 100, rua: true },
+          mx: { present: true, nullMx: false }, caa: { present: true },
+          issues: [], fixes: [] },
         redirects: { hops: 0, chain: [], crossHost: false,
           requestedUrl: "https://www.wikipedia.org/", finalUrl: "https://www.wikipedia.org/" },
         reasons: ["security headers 82/100 (grade B)"], parts: exParts(), fixes: [],

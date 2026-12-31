@@ -9,7 +9,7 @@ import http from "node:http";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
   PackageResult, GenerateResult, ErrorBody, Receipt, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
 import assert from "node:assert";
-import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, analyzeStaticContrast, contrastRatio, parseCssColor, extractTlsChain, LOOKALIKE_BRANDS, LOOKALIKE_BRAND_COUNT, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety, scoringEvidence, gradeFor } from "./audit.mjs";
+import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, analyzeDomainAuth, checkDomainAuth, analyzeSitemap, analyzeSecurityTxt, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, analyzeStaticContrast, contrastRatio, parseCssColor, extractTlsChain, LOOKALIKE_BRANDS, LOOKALIKE_BRAND_COUNT, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety, scoringEvidence, gradeFor } from "./audit.mjs";
 
 const PAY_TO = "0x18422236484b899438833c60aE719E6C0E14Dd50";
 let n = 0;
@@ -334,6 +334,66 @@ const trustTlsUnknown = combineTrustVerdict(bundle, { ...safetyGood, tls: tlsDow
 assert.ok(trustTlsUnknown.score <= 74 && trustTlsUnknown.safetyVerdict === "CAUTION");
 assert.ok(!JSON.stringify(trustV8Good).includes('"SAFE"'), "never SAFE verdict");
 ok("v8 combiner: lookalike/TLS-expired cap 39 DO_NOT_PAY, young-domain cap 59, TLS-unknown cap CAUTION");
+// v12 domain-auth: strong/weak/absent pure scoring + combiner deduction
+const authStrong = analyzeDomainAuth({ domain: "example.com",
+  txt: [["v=spf1 include:_spf.example.net -all"]],
+  dmarcTxt: [["v=DMARC1; p=reject; rua=mailto:dmarc@example.com"]],
+  mx: [{ exchange: "mail.example.com", priority: 10 }], caa: [{ issue: "letsencrypt.org" }] });
+assert.equal(authStrong.score, 100); assert.equal(authStrong.spf.allQualifier, "-");
+assert.equal(authStrong.dmarc.policy, "reject"); assert.equal(authStrong.dkim.checked, false);
+const authNone = analyzeDomainAuth({ domain: "example.com", txt: [], dmarcTxt: [], mx: [], caa: [] });
+assert.equal(authNone.score, 0); assert.ok(authNone.fixes.some((f) => f.includes("DMARC")));
+const authWeak = analyzeDomainAuth({ domain: "example.com",
+  txt: [["v=spf1 +all"]], dmarcTxt: [["v=DMARC1; p=none"]], mx: [], caa: [] });
+assert.ok(authWeak.issues.some((i) => i.includes("+all")) && authWeak.score < 30);
+const authMulti = analyzeDomainAuth({ domain: "example.com",
+  txt: [["v=spf1 -all"], ["v=spf1 ~all"]], dmarcTxt: [], mx: [{ exchange: ".", priority: 0 }], caa: [] });
+assert.equal(authMulti.spf.valid, false); assert.equal(authMulti.mx.nullMx, true);
+ok("v12 domain-auth pure: strong=100, absent=0+fixes, +all/p=none weak, multi-SPF invalid, null-MX, DKIM not claimed");
+const fakeResolver = {
+  resolveTxt: async (n) => n.startsWith("_dmarc.")
+    ? [["v=DMARC1; p=quarantine"]] : [["v=spf1 -all"]],
+  resolveMx: async () => [{ exchange: "mail.example.com", priority: 10 }],
+  resolveCaa: async () => { const e = new Error("no data"); e.code = "ENODATA"; throw e; },
+};
+const authLive = await checkDomainAuth("www.example.com", { dnsResolver: fakeResolver });
+assert.equal(authLive.status, "known"); assert.equal(authLive.domain, "example.com");
+assert.equal(authLive.caa.present, false, "ENODATA = positively absent");
+const authDown = await checkDomainAuth("www.example.com", { dnsResolver: {
+  resolveTxt: async () => { const e = new Error("servfail"); e.code = "ESERVFAIL"; throw e; },
+  resolveMx: async () => [], resolveCaa: async () => [] } });
+assert.equal(authDown.status, "unknown"); assert.ok(authDown.error.includes("UNKNOWN"));
+ok("v12 domain-auth DNS: injected resolver known, ENODATA=absent, SERVFAIL=unknown never absent");
+const trustAuthNone = combineTrustVerdict(bundle, { ...safetyGood, domainAuth: authNone });
+const trustAuthStrong = combineTrustVerdict(bundle, { ...safetyGood, domainAuth: authStrong });
+assert.equal(trustAuthStrong.score - trustAuthNone.score, 5, "no SPF+DMARC deducts exactly 5");
+assert.ok(trustAuthNone.reasons.some((r) => r.includes("no SPF and no DMARC")));
+assert.ok(trustAuthStrong.reasons.some((r) => r.includes("domain-auth 100/100")));
+assert.equal(trustV8Good.domainAuth.status, "unknown", "not-checked default unknown, no deduction");
+ok("v12 combiner: domain-auth absent -5, strong reason, unchecked=unknown no deduction");
+// v12 sitemap/security.txt depth
+const smGood = analyzeSitemap('<?xml version="1.0"?><urlset><url><loc>https://example.com/</loc><lastmod>2026-12-20</lastmod></url><url><loc>https://example.com/a</loc><lastmod>2026-12-01</lastmod></url></urlset>',
+  200, "https://example.com/", Date.parse("2026-12-31T00:00:00Z"));
+assert.equal(smGood.kind, "urlset"); assert.equal(smGood.urlCount, 2);
+assert.equal(smGood.lastmodAgeDays, 11); assert.equal(smGood.sameHostRatio, 1);
+assert.equal(smGood.issues.length, 0);
+const smStale = analyzeSitemap("<sitemapindex><sitemap><loc>https://other.example/s.xml</loc><lastmod>2024-01-01</lastmod></sitemap></sitemapindex>",
+  200, "https://example.com/", Date.parse("2026-12-31T00:00:00Z"));
+assert.equal(smStale.kind, "sitemapindex");
+assert.ok(smStale.issues.some((i) => i.includes("stale")) && smStale.issues.some((i) => i.includes("only 0/1")));
+assert.equal(analyzeSitemap("not found", 404, "https://example.com/").present, false);
+ok("v12 sitemap depth: urlset/index kind, urlCount, lastmod age, same-host ratio, stale+off-host issues");
+const secGood = analyzeSecurityTxt("Contact: mailto:security@example.com\nExpires: 2027-06-01T00:00:00.000Z\nCanonical: https://example.com/.well-known/security.txt\nPolicy: https://example.com/policy\n",
+  200, "https://example.com/", Date.parse("2026-12-31T00:00:00Z"));
+assert.equal(secGood.present, true); assert.equal(secGood.expired, false);
+assert.equal(secGood.issues.length, 0);
+const secExpired = analyzeSecurityTxt("Contact: mailto:security@example.com\nExpires: 2025-01-01T00:00:00.000Z\n",
+  200, "https://example.com/", Date.parse("2026-12-31T00:00:00Z"));
+assert.equal(secExpired.expired, true);
+assert.ok(secExpired.fixes.some((f) => f.includes("Renew")) && secExpired.issues.some((i) => i.includes("Canonical")));
+assert.equal(analyzeSecurityTxt("<html>hi</html>", 200, "https://example.com/").present, false);
+ok("v12 security.txt depth: RFC9116 contact/expires/canonical/policy, expired flagged + renew fix");
+
 // WCAG static: good/bad fixtures, placeholder is not a label, empty alt ok
 assert.equal(good.accessibility.passed, "6/6"); assert.equal(good.accessibility.score, 100);
 assert.ok(good.accessibility.notChecked.some((x) => x.includes("1.4.3 Contrast")), "contrast notChecked");
@@ -552,7 +612,7 @@ assertSchema(GenerateResult, { generate: "llms.txt", url: "https://example.com/"
 const fixtureReceipt = { report_id: "11111111-1111-4111-8111-111111111111",
   route: "POST /check/meta", method: "POST", price: "$0.002", priceUsdc: "0.002",
   amountAtomic: "2000", currency: "USDC", network: "Base mainnet", networkId: "eip155:8453",
-  payTo: PAY_TO, serviceVersion: "0.7.0", issuedAt: "2026-12-31T00:00:00.000Z",
+  payTo: PAY_TO, serviceVersion: "0.8.0", issuedAt: "2026-12-31T00:00:00.000Z",
   requestId: "fixture", input: { url: "https://example.com" }, sample: true,
   note: "Report reference; settlement proof is the x402 payment-response header." };
 assertSchema(Receipt, fixtureReceipt, "Receipt fixture");
@@ -844,7 +904,7 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
-    assert.equal(sample.version, "0.7.0", "sample version 0.7.0");
+    assert.equal(sample.version, "0.8.0", "sample version 0.8.0");
     assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
       "sample contrastStatic not rendered");
     assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
@@ -874,7 +934,7 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.7.0", "openapi version");
+    assert.equal(openapi.info.version, "0.8.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
@@ -990,7 +1050,7 @@ async function challenge(mode, port) {
     assert.equal(st.status, 200, "status 200");
     assert.equal(st.headers.get("cache-control"), "no-store", "status never cached");
     const stJson = await st.json();
-    assert.equal(stJson.version, "0.7.0", "status version");
+    assert.equal(stJson.version, "0.8.0", "status version");
     assert.equal(stJson.paidRoutes, 11, "status paidRoutes 11 (no new paid route)");
     assert.equal(stJson.payTo.toLowerCase(), PAY_TO.toLowerCase(), "status payTo unchanged");
     assert.ok(Number.isInteger(stJson.uptimeSeconds) && stJson.uptimeSeconds >= 0, "status process uptime");
@@ -1035,7 +1095,7 @@ async function challenge(mode, port) {
     const healthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(healthRes.headers.get("cache-control"), "no-store", "health never cached");
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.version, "0.7.0", "health version 0.7.0");
+    assert.equal(healthJson.version, "0.8.0", "health version 0.8.0");
     assert.ok(Number.isInteger(healthJson.uptimeSeconds), "health uptimeSeconds");
     ok(`${mode}: v10 cache policy (SWR+ETag 304 discovery, no-store health/status/402, Vary Accept) + rate-limit headers`);
     // OpenAPI examples + free paths + sample scoring shapes
@@ -1147,7 +1207,7 @@ async function challenge(mode, port) {
       assert.equal(ex.receipt.payTo.toLowerCase(), PAY_TO.toLowerCase(), `v11 sample ${route} receipt.payTo`);
       assert.equal(ex.receipt.networkId, mode === "mainnet" ? "eip155:8453" : "eip155:84532",
         `v11 sample ${route} receipt.networkId`);
-      assert.equal(ex.receipt.serviceVersion, "0.7.0", `v11 sample ${route} receipt.serviceVersion`);
+      assert.equal(ex.receipt.serviceVersion, "0.8.0", `v11 sample ${route} receipt.serviceVersion`);
       assert.equal(ex.receipt.sample, true, `v11 sample ${route} receipt labelled sample`);
       assert.ok(!Number.isNaN(Date.parse(ex.receipt.issuedAt)), `v11 sample ${route} receipt.issuedAt`);
       assert.ok(ex.receipt.input && typeof ex.receipt.input === "object", `v11 sample ${route} receipt.input`);
@@ -1181,6 +1241,33 @@ async function challenge(mode, port) {
     assert.ok(pricing.limits.some((l) => l.includes("report_id") && l.includes("receipt")),
       "v11 limits receipt honesty");
     ok(`${mode}: v11 pricing/quickstart/OpenAPI/homepage GET-form + receipt surfaces, GET price = POST price every route`);
+
+    // v12 MCP discovery: manifest + JSON-RPC tools/list, tools/call never executes free
+    const mcpManifest = await (await fetch(`http://localhost:${port}/.well-known/mcp.json`)).json();
+    assert.equal(mcpManifest.tools.length, 11, "mcp manifest 11 tools");
+    assert.equal(mcpManifest.payment.payTo, PAY_TO, "mcp manifest payTo");
+    assert.ok(mcpManifest.tools.every((t) => t["x-payment"].payTo === PAY_TO && t.inputSchema),
+      "mcp tools carry x-payment + inputSchema");
+    const mcpRpc = async (body) => (await fetch(`http://localhost:${port}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(body) })).json();
+    const mcpInit = await mcpRpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+    assert.equal(mcpInit.result.serverInfo.name, "gabbar-website-audit-api");
+    const mcpList = await mcpRpc({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    assert.equal(mcpList.result.tools.length, 11, "mcp tools/list 11");
+    const mcpCall = await mcpRpc({ jsonrpc: "2.0", id: 3, method: "tools/call",
+      params: { name: "check_trust_verdict", arguments: { url: "https://example.com" } } });
+    assert.equal(mcpCall.result.isError, true, "mcp tools/call does not execute free");
+    assert.equal(mcpCall.result.structuredContent.paymentRequired, true);
+    assert.equal(mcpCall.result.structuredContent.path, "/check/trust-verdict");
+    assert.equal(mcpCall.result.structuredContent.price, "$0.005", "mcp price = existing route price");
+    const mcpBad = await mcpRpc({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "nope" } });
+    assert.equal(mcpBad.error.code, -32602, "mcp unknown tool error");
+    // v12 sample surfaces domainAuth + agentFileDetails
+    assert.equal(sample.trust_verdict_example.result.domainAuth.score, 100, "sample domainAuth");
+    assert.equal(sample.audit_example.audit.agentFileDetails.sitemap.urlCount, 2, "sample sitemap depth");
+    assert.equal(sample.audit_example.audit.agentFileDetails.securityTxt.expired, false, "sample security.txt depth");
+    ok(`${mode}: v12 MCP discovery (manifest/tools/list, tools/call payment-required no free exec) + sample domainAuth/agentFileDetails`);
     return terms;
   } finally {
     srv.kill("SIGTERM");

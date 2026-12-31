@@ -439,26 +439,92 @@ async function fetchCapped(u, validate = assertPublicUrl) {
 }
 export { fetchCapped as _fetchCappedForTests };
 
+
+// --- Sitemap + security.txt depth (v12) ---
+// v11 only probed present/bytes for agent files. Lane sellers grade the
+// contents; these pure analyzers parse what was already fetched (same
+// capped probe, no extra requests) and never change agentFileScore.
+export function analyzeSitemap(text, status, finalUrl, now = Date.now()) {
+  const present = status === 200 && /<loc>/i.test(text || "");
+  if (!present) return { present: false, status, kind: null, urlCount: 0,
+    lastmodNewest: null, lastmodAgeDays: null, sameHostRatio: null,
+    issues: ["no parseable /sitemap.xml (HTTP " + status + ")"],
+    fixes: ["Publish /sitemap.xml (urlset or sitemapindex) listing canonical pages with <lastmod>."] };
+  const kind = /<sitemapindex[\s>]/i.test(text) ? "sitemapindex"
+    : /<urlset[\s>]/i.test(text) ? "urlset" : "unknown";
+  const locs = [...text.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)].map((m) => m[1]).slice(0, 5000);
+  const host = (() => { try { return new URL(finalUrl).hostname; } catch { return null; } })();
+  let sameHost = 0, parseable = 0;
+  for (const l of locs) { try { parseable++; if (new URL(l).hostname === host) sameHost++; } catch {} }
+  const lastmods = [...text.matchAll(/<lastmod>\s*([^<\s]+)\s*<\/lastmod>/gi)]
+    .map((m) => Date.parse(m[1])).filter((t) => !Number.isNaN(t));
+  const newest = lastmods.length ? Math.max(...lastmods) : null;
+  const ageDays = newest ? Math.max(0, Math.floor((now - newest) / 86400000)) : null;
+  const issues = [], fixes = [];
+  if (kind === "unknown") { issues.push("XML has <loc> but no <urlset>/<sitemapindex> root"); fixes.push("Use a standard <urlset> (or <sitemapindex>) root element in /sitemap.xml."); }
+  if (!lastmods.length) { issues.push("no <lastmod> dates"); fixes.push("Add <lastmod> to sitemap entries so crawlers/agents can judge freshness."); }
+  else if (ageDays > 365) { issues.push(`newest <lastmod> is ${ageDays} days old — sitemap looks stale`); fixes.push("Refresh /sitemap.xml <lastmod> dates; newest entry is over a year old."); }
+  if (parseable && sameHost / parseable < 0.9) { issues.push(`only ${sameHost}/${parseable} sitemap URLs are on this host`); fixes.push("Sitemap should list this host's canonical URLs, not other hosts."); }
+  if (locs.length >= 5000) issues.push("urlCount capped at 5000 counted entries (probe body cap) — count is a floor");
+  return { present: true, status, kind, urlCount: locs.length,
+    lastmodNewest: newest ? new Date(newest).toISOString() : null,
+    lastmodAgeDays: ageDays,
+    sameHostRatio: parseable ? Math.round((sameHost / parseable) * 100) / 100 : null,
+    issues, fixes };
+}
+export function analyzeSecurityTxt(text, status, finalUrl, now = Date.now()) {
+  const present = status === 200 && /^\s*contact\s*:/im.test(text || "");
+  if (!present) return { present: false, status, contact: [], expires: null,
+    expiresValid: false, expired: null, canonical: null, policy: null,
+    preferredLanguages: null, issues: ["no RFC 9116 security.txt with a Contact field (HTTP " + status + ")"],
+    fixes: ["Publish /.well-known/security.txt with Contact: mailto:..., Expires: <ISO date <1y> and Canonical: fields (RFC 9116)."] };
+  const field = (name) => [...text.matchAll(new RegExp("^\\s*" + name + "\\s*:\\s*(.+)$", "gim"))]
+    .map((m) => m[1].trim());
+  const contact = field("Contact"), expiresRaw = field("Expires")[0] || null;
+  const expT = expiresRaw ? Date.parse(expiresRaw) : NaN;
+  const expiresValid = !Number.isNaN(expT);
+  const expired = expiresValid ? expT < now : null;
+  const issues = [], fixes = [];
+  if (!expiresRaw) { issues.push("Expires field missing (required by RFC 9116)"); fixes.push("Add Expires: <ISO 8601 date within 1 year> to security.txt."); }
+  else if (!expiresValid) { issues.push(`Expires value not a parseable date: ${expiresRaw}`); fixes.push("Fix security.txt Expires to an ISO 8601 date, e.g. 2027-01-01T00:00:00.000Z."); }
+  else if (expired) { issues.push(`security.txt expired ${expiresRaw}`); fixes.push("Renew security.txt: Expires is in the past; set a new date within 1 year."); }
+  else if (expT - now > 366 * 86400000) issues.push("Expires is over 1 year out (RFC 9116 recommends <1 year)");
+  if (!field("Canonical").length) { issues.push("Canonical field missing"); fixes.push("Add Canonical: https://<host>/.well-known/security.txt to security.txt."); }
+  return { present: true, status, contact, expires: expiresValid ? new Date(expT).toISOString() : expiresRaw,
+    expiresValid, expired, canonical: field("Canonical")[0] || null,
+    policy: field("Policy")[0] || null,
+    preferredLanguages: field("Preferred-Languages")[0] || null, issues, fixes };
+}
+
 export async function auditUrl(raw) {
   const u = await assertPublicUrl(raw);
   const f = await fetchCapped(u);
   const page = analyzeHtml(f.text, f.finalUrl, f.status, f.ms, f.headers);
   const origin = new URL(f.finalUrl).origin;
   const probe = async (path) => { try { const x = await fetchCapped(await assertPublicUrl(new URL(path, origin).href));
-    return { present: x.status===200 && x.text.trim().length>0 && !/^\s*</.test(x.text) || (x.status===200 && path.endsWith(".xml")), status:x.status, bytes:Buffer.byteLength(x.text) };
-  } catch { return { present:false, status:0, bytes:0 }; } };
-  const [llmsTxt,robotsTxt,agentsMd,securityTxt,openapi,sitemap,mcpCard] = await Promise.all(
+    return { present: x.status===200 && x.text.trim().length>0 && !/^\s*</.test(x.text) || (x.status===200 && path.endsWith(".xml")), status:x.status, bytes:Buffer.byteLength(x.text), text:x.text };
+  } catch { return { present:false, status:0, bytes:0, text:"" }; } };
+  const probed = await Promise.all(
     ["/llms.txt","/robots.txt","/AGENTS.md","/.well-known/security.txt","/openapi.json","/sitemap.xml","/.well-known/mcp.json"].map(probe));
-  const agentFiles={llmsTxt,robotsTxt,agentsMd,securityTxt,openapi,sitemap,mcpCard};
+  const [llmsTxt,robotsTxt,agentsMd,securityTxt,openapi,sitemap,mcpCard] = probed;
+  // v12 depth: parse sitemap/security.txt contents already fetched.
+  const agentFileDetails = {
+    sitemap: analyzeSitemap(sitemap.text, sitemap.status, f.finalUrl),
+    securityTxt: analyzeSecurityTxt(securityTxt.text, securityTxt.status, f.finalUrl) };
+  const strip = ({ text, ...rest }) => rest;
+  const agentFiles={llmsTxt:strip(llmsTxt),robotsTxt:strip(robotsTxt),agentsMd:strip(agentsMd),
+    securityTxt:strip(securityTxt),openapi:strip(openapi),sitemap:strip(sitemap),mcpCard:strip(mcpCard)};
   const headers=analyzeHeaders(f.headers,f.finalUrl,f.status);
   const agentFileScore=Math.round(Object.values(agentFiles).filter(x=>x.present).length/7*100);
   const score=Math.round(page.score*0.6+headers.score*0.25+agentFileScore*0.15);
   const grade=gradeFor(score);
   const quickFixes=[...(page.fixDetails||[]).map(d=>({id:d.id,fix:d.fix,evidence:d.detail||""})),
     ...headers.fixes.map(fx=>({id:"header",fix:fx,evidence:"response headers"})),
-    ...Object.entries(agentFiles).filter(([,v])=>!v.present).map(([k])=>({id:k,fix:`Publish ${k} for agent discovery/trust`,evidence:"not found"}))];
+    ...Object.entries(agentFiles).filter(([,v])=>!v.present).map(([k])=>({id:k,fix:`Publish ${k} for agent discovery/trust`,evidence:"not found"})),
+    ...(agentFileDetails.sitemap.present ? agentFileDetails.sitemap.fixes.map((fx)=>({id:"sitemap_depth",fix:fx,evidence:agentFileDetails.sitemap.issues.join("; ")})) : []),
+    ...(agentFileDetails.securityTxt.present ? agentFileDetails.securityTxt.fixes.map((fx)=>({id:"security_txt_depth",fix:fx,evidence:agentFileDetails.securityTxt.issues.join("; ")})) : [])];
   const markdown=`# Website audit: ${f.finalUrl}\n\nScore ${score}/100 (grade ${grade}) — page ${page.score}, headers ${headers.score} (${headers.grade}), agent files ${agentFileScore}.\n\n## Quick fixes\n${quickFixes.slice(0,12).map(q=>`- ${q.fix}`).join("\n")||"- None"}\n`;
-  return { ...page, score, grade, pageScore:page.score, headers, agentFiles, agentFileScore,
+  return { ...page, score, grade, pageScore:page.score, headers, agentFiles, agentFileDetails, agentFileScore,
     scoring: weightedScoring("weighted composite: round(pageScore*0.6 + headersScore*0.25 + agentFileScore*0.15); pageScore/headersScore are equal-weight check scores (see page.scoring/headers.scoring), agentFileScore = round(presentAgentFiles/7*100)",
       { pageScore: page.score, pageWeight: 0.6, headersScore: headers.score, headersWeight: 0.25,
         agentFileScore, agentFilesWeight: 0.15,
@@ -1622,6 +1688,87 @@ export async function checkDomainAge(rawHost, opts = {}) {
   return result;
 }
 
+
+// --- Domain / email authentication (v12, inside trust-verdict) ---
+// Lane gap: domain-trust sellers grade SPF/DMARC; v11 had no email-auth
+// signal. DNS-only (TXT/MX/CAA on the registrable domain), no fetch of the
+// target, resolver injectable for tests. ENOTFOUND/ENODATA = positively
+// absent (known); any other DNS failure = unknown, never "absent".
+// DKIM is selector-dependent and deliberately not claimed.
+export function analyzeDomainAuth({ domain, txt = [], dmarcTxt = [], mx = [], caa = [] }) {
+  const flat = (rows) => rows.map((r) => Array.isArray(r) ? r.join("") : String(r));
+  const spfRecords = flat(txt).filter((t) => /^v=spf1(\s|$)/i.test(t.trim()));
+  const spf = spfRecords.length === 0 ? { present: false, record: null, allQualifier: null, valid: false }
+    : { present: true, record: spfRecords[0],
+        allQualifier: (spfRecords[0].match(/([+\-~?])all\b/i) || [])[1] || null,
+        valid: spfRecords.length === 1 };
+  const dmarcRecords = flat(dmarcTxt).filter((t) => /^v=DMARC1(\s|;|$)/i.test(t.trim()));
+  const tag = (rec, k) => (rec?.match(new RegExp("(?:^|;)\\s*" + k + "\\s*=\\s*([^;]+)", "i")) || [])[1]?.trim().toLowerCase() || null;
+  const dmarc = dmarcRecords.length === 0 ? { present: false, record: null, policy: null, pct: null, rua: false }
+    : { present: true, record: dmarcRecords[0], policy: tag(dmarcRecords[0], "p"),
+        pct: tag(dmarcRecords[0], "pct") ? Number(tag(dmarcRecords[0], "pct")) : 100,
+        rua: Boolean(tag(dmarcRecords[0], "rua")) };
+  const nullMx = mx.length === 1 && (mx[0].exchange === "." || mx[0].exchange === "");
+  const mxInfo = { present: mx.length > 0 && !nullMx, nullMx,
+    hosts: mx.map((m) => m.exchange).filter(Boolean).slice(0, 5) };
+  const caaInfo = { present: caa.length > 0,
+    issue: caa.filter((c) => c.issue).map((c) => c.issue),
+    issuewild: caa.filter((c) => c.issuewild).map((c) => c.issuewild),
+    iodef: caa.filter((c) => c.iodef).map((c) => c.iodef) };
+  const issues = [], fixes = [];
+  if (!spf.present) { issues.push("no SPF record — domain can be spoofed as mail sender"); fixes.push(`Publish SPF TXT on ${domain}: v=spf1 include:<your mail provider> -all`); }
+  else if (!spf.valid) { issues.push("multiple SPF records (invalid per RFC 7208)"); fixes.push("Merge SPF into exactly one v=spf1 TXT record."); }
+  else if (spf.allQualifier === "+" || spf.allQualifier === "?") { issues.push(`SPF ends ${spf.allQualifier}all — anyone may send as this domain`); fixes.push("Change SPF ending to -all (hard fail) or ~all (soft fail)."); }
+  else if (!spf.allQualifier) issues.push("SPF has no all mechanism");
+  if (!dmarc.present) { issues.push("no DMARC record at _dmarc." + domain); fixes.push(`Publish DMARC TXT at _dmarc.${domain}: v=DMARC1; p=quarantine; rua=mailto:dmarc@${domain}`); }
+  else if (dmarc.policy === "none") { issues.push("DMARC p=none (monitor only, no enforcement)"); fixes.push("Move DMARC from p=none to p=quarantine then p=reject."); }
+  if (!mxInfo.present && !nullMx) issues.push("no MX records (domain receives no mail — normal for non-mail domains)");
+  if (!caaInfo.present) { issues.push("no CAA records — any CA may issue certificates for this domain"); fixes.push(`Add CAA issue record on ${domain} naming your certificate authority.`); }
+  // Deterministic 0-100: SPF 30, DMARC 40, MX/null-MX declared 10, CAA 20.
+  let score = 0;
+  if (spf.present && spf.valid && (spf.allQualifier === "-" || spf.allQualifier === "~")) score += 30;
+  else if (spf.present) score += 10;
+  if (dmarc.present && (dmarc.policy === "reject" || dmarc.policy === "quarantine")) score += 40;
+  else if (dmarc.present) score += 15;
+  if (mxInfo.present || nullMx) score += 10;
+  if (caaInfo.present) score += 20;
+  return { status: "known", domain, score, spf, dmarc, mx: mxInfo, caa: caaInfo,
+    dkim: { checked: false, reason: "DKIM needs a provider selector; not claimed" },
+    issues, fixes,
+    meaning: "Email/domain-auth posture only; strong SPF/DMARC does not prove the site is legitimate, absence is a spoofing-risk signal." };
+}
+export async function checkDomainAuth(rawHost, opts = {}) {
+  const host = normHost(rawHost);
+  const domain = registrableDomain(host);
+  if (!domain || net.isIP(domain))
+    return { status: "unknown", host, domain: domain || null,
+      error: "IP-literal host has no registrable domain — domain-auth UNKNOWN, not safe" };
+  const resolver = opts.dnsResolver || dns;
+  const timeoutMs = opts.dnsTimeoutMs ?? 3000;
+  const query = async (fn, name) => {
+    let timer;
+    try {
+      return await Promise.race([fn.call(resolver, name),
+        new Promise((_, rej) => { timer = setTimeout(() => rej(Object.assign(new Error("DNS timeout"), { code: "ETIMEOUT" })), timeoutMs); })]);
+    } catch (e) {
+      if (e.code === "ENOTFOUND" || e.code === "ENODATA") return [];
+      throw e;
+    } finally { clearTimeout(timer); }
+  };
+  try {
+    const [txt, dmarcTxt, mx, caa] = await Promise.all([
+      query(resolver.resolveTxt, domain),
+      query(resolver.resolveTxt, `_dmarc.${domain}`),
+      query(resolver.resolveMx, domain),
+      query(resolver.resolveCaa, domain),
+    ]);
+    return { ...analyzeDomainAuth({ domain, txt, dmarcTxt, mx, caa }), host };
+  } catch (e) {
+    return { status: "unknown", host, domain,
+      error: `DNS domain-auth lookup failed (${e.code || e.message}) — domain-auth UNKNOWN, not absent, not safe` };
+  }
+}
+
 export function combineTrustVerdict(agentReady, safety = null) {
   const p = agentReady.parts;
   const phishing = safety?.phishing || { status: "unknown", listed: [], checkedHosts: [],
@@ -1637,6 +1784,9 @@ export function combineTrustVerdict(agentReady, safety = null) {
     analyzeLookalikeHosts([new URL(requestedUrl).hostname, new URL(agentReady.url).hostname]);
   const tlsInfo = safety?.tls || { status: "unknown", host: new URL(agentReady.url).hostname,
     error: "TLS not checked in this call — TLS status UNKNOWN, not safe" };
+  const domainAuth = safety?.domainAuth || { status: "unknown",
+    domain: registrableDomain(new URL(agentReady.url).hostname),
+    error: "domain-auth not checked in this call — SPF/DMARC UNKNOWN, not safe" };
   const domainAge = safety?.domainAge || { status: "unknown",
     host: new URL(agentReady.url).hostname,
     domain: registrableDomain(new URL(agentReady.url).hostname),
@@ -1694,6 +1844,22 @@ export function combineTrustVerdict(agentReady, safety = null) {
       reasons.push(`domain age UNKNOWN (${domainAge.error || "RDAP lookup failed"}) — not proof of safety`);
     }
   }
+  if (phishing.status !== "listed") {
+    if (domainAuth.status === "known") {
+      const spfWeak = domainAuth.spf?.present && (domainAuth.spf.allQualifier === "+" || domainAuth.spf.allQualifier === "?");
+      if (!domainAuth.spf?.present && !domainAuth.dmarc?.present) {
+        score = Math.max(0, score - 5);
+        reasons.push(`no SPF and no DMARC on ${domainAuth.domain} — domain is spoofable as a mail sender (domain-auth ${domainAuth.score}/100)`);
+      } else if (spfWeak) {
+        score = Math.max(0, score - 5);
+        reasons.push(`SPF ${domainAuth.spf.allQualifier}all on ${domainAuth.domain} — anyone may send mail as this domain (domain-auth ${domainAuth.score}/100)`);
+      } else {
+        reasons.push(`domain-auth ${domainAuth.score}/100 on ${domainAuth.domain}: SPF ${domainAuth.spf?.present ? domainAuth.spf.allQualifier + "all" : "absent"}, DMARC ${domainAuth.dmarc?.present ? "p=" + domainAuth.dmarc.policy : "absent"}, MX ${domainAuth.mx?.present ? "present" : domainAuth.mx?.nullMx ? "null-MX" : "absent"}, CAA ${domainAuth.caa?.present ? "present" : "absent"} — email-auth posture only, not proof of legitimacy`);
+      }
+    } else {
+      reasons.push(`domain-auth UNKNOWN (${domainAuth.error || "DNS lookup failed"}) — not proof of safety`);
+    }
+  }
   if (redirectHops >= 2) { score = Math.max(0, score - 5); reasons.push(`${redirectHops} redirect hops before the final page`); }
   else reasons.push(`${redirectHops} redirect hop(s)`);
   if (crossHostRedirect) { score = Math.max(0, score - 5); reasons.push(`redirects cross-host: ${requestedUrl} -> ${agentReady.url}`); }
@@ -1709,17 +1875,18 @@ export function combineTrustVerdict(agentReady, safety = null) {
       : phishing.status === "unknown" || score < 75 ? "CAUTION" : "NO_BLOCKLIST_HIT",
     payVerdict: phishing.status === "listed" || score < 50 ? "DO_NOT_PAY_YET"
       : score >= 75 ? "PAY_OK" : "VERIFY_FIRST",
-    phishing, lookalike, tls: tlsInfo, domainAge,
+    phishing, lookalike, tls: tlsInfo, domainAge, domainAuth,
     redirects: { hops: redirectHops, chain: redirectChain, crossHost: crossHostRedirect,
       requestedUrl, finalUrl: agentReady.url },
     reasons, parts: p, fixes: agentReady.fixes,
-    scoring: weightedScoring("base = round((headers*2+meta+llms+robots)/5), then deterministic caps/deductions: blocklist hit = 0; phishing/TLS unknown or plain http caps at 74; lookalike or bad TLS caps at 39; homograph/expiring-soon -10 capped 74; domain <30d -15 capped 59, <180d -5; >=2 redirect hops -5; cross-host redirect -5 (see reasons for which fired)",
+    scoring: weightedScoring("base = round((headers*2+meta+llms+robots)/5), then deterministic caps/deductions: blocklist hit = 0; phishing/TLS unknown or plain http caps at 74; lookalike or bad TLS caps at 39; homograph/expiring-soon -10 capped 74; domain <30d -15 capped 59, <180d -5; no SPF+no DMARC or SPF +all/?all -5; >=2 redirect hops -5; cross-host redirect -5 (see reasons for which fired)",
       { baseScore, headers: p.headers.score, headersWeight: 2, meta: p.meta.score,
         llms: p.llms.score, robots: p.robots.score, divisor: 5,
         phishingStatus: phishing.status, lookalikeStatus: lookalike.status,
         tlsStatus: tlsInfo.status, domainAgeStatus: domainAge.status,
+        domainAuthStatus: domainAuth.status, domainAuthScore: domainAuth.score ?? null,
         redirectHops, crossHostRedirect }, score),
-    note: "Signal + two phishing blocklists + lookalike/TLS/domain-age checks only, not a guarantee of safety or legitimacy. not_listed and unknown are not SAFE." };
+    note: "Signal + two phishing blocklists + lookalike/TLS/domain-age/domain-auth (SPF/DMARC/MX/CAA, DKIM not checked) checks only, not a guarantee of safety or legitimacy. not_listed and unknown are not SAFE." };
 }
 const blockedTrustResult = (parsed, phishing, extraReasons = []) => ({
   check: "trust-verdict", url: parsed.href, requestedUrl: parsed.href, score: 0, riskScore: 100,
@@ -1731,13 +1898,15 @@ const blockedTrustResult = (parsed, phishing, extraReasons = []) => ({
   domainAge: { status: "not_checked_blocklisted", host: normHost(parsed.hostname),
     domain: registrableDomain(parsed.hostname),
     meaning: "blocklisted host was not looked up — domain age not checked" },
+  domainAuth: { status: "not_checked_blocklisted", domain: registrableDomain(parsed.hostname),
+    meaning: "blocklisted host was not looked up — domain-auth not checked" },
   redirects: { hops: 0, chain: [], crossHost: false, requestedUrl: parsed.href, finalUrl: null },
   reasons: [`PHISHING BLOCKLIST HIT: ${phishing.listed.map((x) => `${x.host} (entry ${x.matchedEntry}${x.source ? ` on ${x.source}` : ""})`).join(", ")}`,
     "listed host was not fetched", ...extraReasons],
   parts: null, fixes: ["Do not open this URL, connect a wallet, or pay it."],
   scoring: { method: "phishing blocklist hit forces score 0 / riskScore 100; listed host is never fetched, so no part scores exist",
     deterministic: true, components: { phishingStatus: "listed" }, score: 0 },
-  note: "Signal + two phishing blocklists + lookalike/TLS/domain-age checks only, not a guarantee of safety or legitimacy. not_listed and unknown are not SAFE." });
+  note: "Signal + two phishing blocklists + lookalike/TLS/domain-age/domain-auth checks only, not a guarantee of safety or legitimacy. not_listed and unknown are not SAFE." });
 export async function trustVerdictUrl(raw, opts = {}) {
   // Pre-check the requested host first (before DNS/fetch): a listed host is
   // never fetched, and still gets a BLOCK verdict if its DNS is dead.
@@ -1772,17 +1941,21 @@ export async function trustVerdictUrl(raw, opts = {}) {
   const lookalike = analyzeLookalikeHosts(hosts);
   // Never connect to / look up a listed final host (guard should have
   // caught it; this is defence in depth if lists changed mid-flight).
-  const [tlsInfo, domainAge] = phishing.status === "listed"
-    ? [{ status: "not_checked_blocklisted", host: normHost(new URL(agentReady.url).hostname),
+  const listedHost = normHost(new URL(agentReady.url).hostname);
+  const [tlsInfo, domainAge, domainAuth] = phishing.status === "listed"
+    ? [{ status: "not_checked_blocklisted", host: listedHost,
          meaning: "blocklisted host was not connected to — TLS not checked" },
-       { status: "not_checked_blocklisted", host: normHost(new URL(agentReady.url).hostname),
-         domain: registrableDomain(new URL(agentReady.url).hostname),
-         meaning: "blocklisted host was not looked up — domain age not checked" }]
+       { status: "not_checked_blocklisted", host: listedHost,
+         domain: registrableDomain(listedHost),
+         meaning: "blocklisted host was not looked up — domain age not checked" },
+       { status: "not_checked_blocklisted", domain: registrableDomain(listedHost),
+         meaning: "blocklisted host was not looked up — domain-auth not checked" }]
     : await Promise.all([
         checkTlsCertificate(agentReady.url, opts),
         checkDomainAge(new URL(agentReady.url).hostname, opts),
+        checkDomainAuth(new URL(agentReady.url).hostname, opts),
       ]);
-  return combineTrustVerdict(agentReady, { phishing, lookalike, tls: tlsInfo, domainAge,
+  return combineTrustVerdict(agentReady, { phishing, lookalike, tls: tlsInfo, domainAge, domainAuth,
     redirectChain: agentReady.redirectChain, redirectHops: agentReady.redirectHops,
     requestedUrl: u.href, crossHostRedirect: agentReady.crossHostRedirect });
 }
