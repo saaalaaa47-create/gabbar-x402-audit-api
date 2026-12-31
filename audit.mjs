@@ -6,6 +6,8 @@
 // between lookup and connect remains a known limit (see README).
 import dns from "node:dns/promises";
 import net from "node:net";
+import tls from "node:tls";
+import { domainToUnicode } from "node:url";
 
 export function isPrivateIp(ip) {
   if (net.isIPv4(ip)) {
@@ -481,14 +483,15 @@ export function combineAgentReady({ meta, llms, robots, headers, url, redirectCh
     quickFixes: fixes.map(f=>({fix:f})),
     markdown: `# Agent readiness: ${url}\n\nScore ${score}/100 (grade ${grade}).\n\n## Fixes\n${fixes.map(f=>`- ${f}`).join("\n")||"- None"}\n` };
 }
-export async function agentReadyUrl(raw) {
-  const u = await assertPublicUrl(raw);
-  const home = await fetchCapped(u);
+export async function agentReadyUrl(raw, opts = {}) {
+  const validate = opts.validateUrl || assertPublicUrl;
+  const u = await validate(raw);
+  const home = await fetchCapped(u, validate);
   const meta = analyzeMeta(home.text, home.finalUrl, home.status);
   const headers = analyzeHeaders(home.headers, home.finalUrl, home.status);
   const origin = new URL(home.finalUrl).origin;
   const fetchPart = async (file, fn) => {
-    try { const f = await fetchCapped(await assertPublicUrl(new URL(file, origin).href));
+    try { const f = await fetchCapped(await validate(new URL(file, origin).href), validate);
       return fn(f.text, f.status, f.finalUrl);
     } catch (e) { return fn("", 0, new URL(file, origin).href); }
   };
@@ -653,48 +656,84 @@ export async function prepayUrl(raw, method = "POST") {
     note: "Unpaid probe only — no payment sent to target. Verdict is evidence, not a guarantee." };
 }
 
-// --- URL safety / trust verdict ($0.005 route, lane2 31 Dec 2026; v7) ---
-// v7 adds a real phishing-blocklist lookup + redirect-hop reporting.
-// Source (free, public, fetched at runtime, cached 6h, 6s timeout, 16MB
-// cap): MetaMask eth-phishing-detect src/config.json — "blacklist" hosts
-// (198k entries when checked 31 Dec 2026) + "whitelist". The list itself
-// is never republished in our output; only the matched host/entry for the
-// queried URL is reported, with attribution. Licence: Don't Be A Dick
-// Public License v1.2 — runtime lookup only.
-// Honesty rules: a fetch/parse failure or stale-only data is reported as
-// status "unknown" and caps the verdict at CAUTION (never fake SAFE);
-// "not_listed" means only "not in this one list", never "safe".
-// A listed requested host is NOT fetched at all (verdict from the list).
-// Redirect hops come from fetchCapped, which re-validates every hop with
-// assertPublicUrl (SSRF guard) and caps at 3 hops.
+// --- URL safety / trust verdict ($0.005 route, lane2 31 Dec 2026; v7+v8) ---
+// v7: phishing-blocklist lookup + redirect-hop reporting.
+// v8 (company-match round 3 lane A): second licence-clean blocklist,
+// punycode/homograph + brand-lookalike detection, TLS certificate
+// expiry/issuer check, RDAP domain-age check. Prices/routes unchanged.
+// Blocklist sources (free, public, fetched at runtime, cached 6h):
+//  1. MetaMask eth-phishing-detect src/config.json (blacklist+whitelist;
+//     Don't Be A Dick Public License v1.2 — runtime lookup only).
+//  2. Phishing.Database ACTIVE domains via phish.co.za/latest (MIT
+//     License, runtime lookup only, list not republished; live-checked
+//     31 Dec 2026: HTTP 200, 11,048,966 bytes, updated same day. The
+//     GitHub raw path 404s — that is why v7 did not wire it; the
+//     project's own distribution host works.) Rejected alternatives:
+//     OpenPhish community feed (non-commercial only) and abuse.ch
+//     URLhaus (authenticated, not-for-profit free use, commercial use
+//     may need a paid Spamhaus subscription) — neither is licence-clean
+//     for a paid API, so neither is used.
+// Honesty rules: a fetch/parse failure is status "unknown" and caps the
+// verdict at CAUTION (never fake SAFE); "not_listed" means only "not in
+// the checked lists", never "safe". A listed requested host is NOT
+// fetched at all, and every redirect hop is checked against the loaded
+// lists BEFORE it is fetched (blocklist guard), so a redirect to a
+// listed host is never fetched either. TLS/RDAP failures are "unknown",
+// never safe. Lookalike detection is a small curated brand list +
+// confusable-skeleton heuristics — absence of a hit is not proof.
+
 export const PHISHING_SOURCE = {
   name: "MetaMask eth-phishing-detect",
   url: "https://raw.githubusercontent.com/MetaMask/eth-phishing-detect/master/src/config.json",
   repo: "https://github.com/MetaMask/eth-phishing-detect",
   license: "Don't Be A Dick Public License v1.2 (runtime lookup only, list not republished)",
 };
+export const PHISHING_DB_SOURCE = {
+  name: "Phishing.Database ACTIVE domains",
+  url: "https://phish.co.za/latest/phishing-domains-ACTIVE.txt",
+  repo: "https://github.com/Phishing-Database/Phishing.Database",
+  license: "MIT License (runtime lookup only, list not republished)",
+};
 const PHISHING_TTL_MS = 6 * 60 * 60 * 1000;
 let phishingCache = null; // {blacklist:Set, whitelist:Set, fetchedAt, entries, version}
 let phishingInflight = null;
-export function resetPhishingBlocklistCache() { phishingCache = null; phishingInflight = null; }
+let phishingDbCache = null;
+let phishingDbInflight = null;
+// Failure backoff: a dead/slow list must not add its full timeout to
+// every buyer call. After a cold failure, report UNKNOWN fast for
+// 10 minutes, then retry. (Phishing.Database is ~11MB and its host
+// throttled to ~14s in live checks 31 Dec 2026; server boot warm-up +
+// 5h refresh keep the 6h cache hot so buyers normally never wait.)
+let phishingLastFailure = null;
+let phishingDbLastFailure = null;
+const BLOCKLIST_FAILURE_BACKOFF_MS = 10 * 60 * 1000;
+export function resetPhishingBlocklistCache() {
+  phishingCache = null; phishingInflight = null;
+  phishingDbCache = null; phishingDbInflight = null;
+  phishingLastFailure = null; phishingDbLastFailure = null;
+}
 const normHost = (h) => String(h || "").trim().toLowerCase().replace(/^\*\./, "").replace(/\.$/, "");
-async function fetchPhishingConfig(fetchImpl) {
-  const res = await fetchImpl(PHISHING_SOURCE.url, {
-    signal: AbortSignal.timeout(6000),
-    headers: { "user-agent": "GabbarAuditBot/0.1 (AI agent; x402 url-safety blocklist lookup)" },
+async function fetchCappedText(fetchImpl, url, cap, timeoutMs, ua) {
+  const res = await fetchImpl(url, {
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: { "user-agent": ua },
   });
-  if (!res.ok) throw new Error(`blocklist HTTP ${res.status}`);
-  const cap = 16 * 1024 * 1024;
+  if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
   let text;
   if (res.body?.getReader) {
     const reader = res.body.getReader(); const chunks = []; let total = 0;
     for (;;) { const { done, value } = await reader.read(); if (done) break;
       total += value.length;
-      if (total > cap) { await reader.cancel().catch(() => {}); throw new Error("blocklist response too large"); }
+      if (total > cap) { await reader.cancel().catch(() => {}); throw new Error("response too large"); }
       chunks.push(value); }
     text = Buffer.concat(chunks).toString("utf8");
   } else text = await res.text();
-  if (Buffer.byteLength(text) > cap) throw new Error("blocklist response too large");
+  if (Buffer.byteLength(text) > cap) throw new Error("response too large");
+  return text;
+}
+async function fetchPhishingConfig(fetchImpl) {
+  const text = await fetchCappedText(fetchImpl, PHISHING_SOURCE.url, 16 * 1024 * 1024, 6000,
+    "GabbarAuditBot/0.1 (AI agent; x402 url-safety blocklist lookup)");
   const cfg = JSON.parse(text);
   if (!Array.isArray(cfg.blacklist) || cfg.blacklist.length < 1000)
     throw new Error("blocklist config shape unexpected (no blacklist array)");
@@ -706,20 +745,63 @@ export async function loadPhishingBlocklist(opts = {}) {
   const now = opts.now ?? Date.now();
   if (phishingCache && now - phishingCache.fetchedAt < PHISHING_TTL_MS)
     return { ...phishingCache, stale: false };
+  if (!phishingCache && phishingLastFailure &&
+      now - phishingLastFailure.at < BLOCKLIST_FAILURE_BACKOFF_MS)
+    throw new Error(phishingLastFailure.error);
   if (!phishingInflight) {
     phishingInflight = fetchPhishingConfig(opts.fetchImpl || fetch)
       .then((cfg) => { phishingCache = cfg; return cfg; })
       .finally(() => { phishingInflight = null; });
   }
-  try { return { ...(await phishingInflight), stale: false }; }
+  try { const cfg = await phishingInflight; phishingLastFailure = null;
+    return { ...cfg, stale: false }; }
   catch (e) {
+    phishingLastFailure = { at: Date.now(), error: String(e.message || e) };
     if (phishingCache) return { ...phishingCache, stale: true, refreshError: String(e.message || e) };
+    throw e;
+  }
+}
+// Phishing.Database ACTIVE domains: one hostname per line, ~11MB live.
+// Parse defensively: hostname-shaped lines only, comments/blank skipped.
+export function parsePhishingDatabaseList(text) {
+  const blacklist = new Set();
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const h = normHost(line);
+    if (!h || h.startsWith("#")) continue;
+    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(h)) continue;
+    blacklist.add(h);
+  }
+  if (blacklist.size < 1000)
+    throw new Error("Phishing.Database list shape unexpected (too few hostname lines)");
+  return { blacklist, whitelist: new Set(), entries: blacklist.size,
+    version: null, fetchedAt: Date.now() };
+}
+export async function loadPhishingDatabaseBlocklist(opts = {}) {
+  const now = opts.now ?? Date.now();
+  if (phishingDbCache && now - phishingDbCache.fetchedAt < PHISHING_TTL_MS)
+    return { ...phishingDbCache, stale: false };
+  if (!phishingDbCache && phishingDbLastFailure &&
+      now - phishingDbLastFailure.at < BLOCKLIST_FAILURE_BACKOFF_MS)
+    throw new Error(phishingDbLastFailure.error);
+  if (!phishingDbInflight) {
+    phishingDbInflight = fetchCappedText(opts.fetchImpl || fetch, PHISHING_DB_SOURCE.url,
+        24 * 1024 * 1024, 20000,
+        "GabbarAuditBot/0.1 (AI agent; x402 url-safety blocklist lookup)")
+      .then((text) => { const cfg = parsePhishingDatabaseList(text); phishingDbCache = cfg; return cfg; })
+      .finally(() => { phishingDbInflight = null; });
+  }
+  try { const cfg = await phishingDbInflight; phishingDbLastFailure = null;
+    return { ...cfg, stale: false }; }
+  catch (e) {
+    phishingDbLastFailure = { at: Date.now(), error: String(e.message || e) };
+    if (phishingDbCache) return { ...phishingDbCache, stale: true, refreshError: String(e.message || e) };
     throw e;
   }
 }
 // Longest-suffix match wins: a specific blacklist entry beats a whitelist
 // parent, and a whitelist entry beats a blacklist parent.
 function suffixMatch(host, set) {
+  if (!set) return null;
   const labels = normHost(host).split(".").filter(Boolean);
   for (let i = 0; i + 1 < labels.length; i++) {
     const cand = labels.slice(i).join(".");
@@ -734,32 +816,436 @@ export function matchPhishingHost(host, list) {
   if (white && white.split(".").length >= black.split(".").length) return null;
   return black;
 }
-export async function checkPhishingHosts(hosts, opts = {}) {
-  const checkedHosts = [...new Set((hosts || []).map(normHost).filter(Boolean))];
-  const base = { source: PHISHING_SOURCE.name, sourceUrl: PHISHING_SOURCE.url, checkedHosts };
-  let list;
-  try { list = opts.list || await loadPhishingBlocklist(opts); }
-  catch (e) {
+// Load both lists (parallel). Fixture injection for tests: opts.lists =
+// {primary, secondary} uses exactly those (null = that source unknown);
+// legacy opts.list alone = single-source fixture (v7 test contract);
+// opts.list/opts.list2 individually override that source. A failed load
+// is returned as {loadError} so callers report UNKNOWN, never SAFE.
+export async function loadBlocklists(opts = {}) {
+  if (opts.lists) return { primary: opts.lists.primary ?? null,
+    secondary: opts.lists.secondary ?? null, fixture: true };
+  if (opts.list && !opts.list2)
+    return { primary: opts.list, secondary: null, fixtureSingle: true };
+  const settle = async (p) => { try { return await p; }
+    catch (e) { return { loadError: String(e.message || e) }; } };
+  const [primary, secondary] = await Promise.all([
+    opts.list ? Promise.resolve(opts.list) : settle(loadPhishingBlocklist(opts)),
+    opts.list2 ? Promise.resolve(opts.list2) : settle(loadPhishingDatabaseBlocklist(opts)),
+  ]);
+  return { primary, secondary };
+}
+const listUsable = (l) => Boolean(l && l.blacklist && !l.loadError);
+function sourceReport(meta, list, checkedHosts, whitelist, now) {
+  const base = { name: meta.name, url: meta.url, license: meta.license };
+  if (!listUsable(list))
     return { ...base, status: "unknown", listed: [], entries: null, fetchedAt: null,
-      error: `blocklist fetch failed: ${String(e.message || e)} — phishing status UNKNOWN, not safe` };
-  }
+      error: `blocklist fetch failed: ${list?.loadError || "not loaded"} — phishing status UNKNOWN, not safe` };
   const listed = checkedHosts
-    .map((host) => ({ host, matchedEntry: matchPhishingHost(host, list) }))
-    .filter((x) => x.matchedEntry);
+    .map((host) => ({ host, matchedEntry: matchPhishingHost(host, list), source: meta.name }))
+    .filter((x) => x.matchedEntry)
+    // A MetaMask-whitelisted host (known-good) is not blocked by a
+    // less-specific second-list entry; a more specific entry still wins.
+    .filter((x) => {
+      const white = suffixMatch(x.host, whitelist);
+      return !(white && white.split(".").length >= x.matchedEntry.split(".").length &&
+        meta.name !== PHISHING_SOURCE.name);
+    });
   return { ...base, status: listed.length ? "listed" : "not_listed", listed,
     entries: list.entries, listVersion: list.version ?? null,
     fetchedAt: new Date(list.fetchedAt).toISOString(),
-    cacheAgeSeconds: Math.max(0, Math.round(((opts.now ?? Date.now()) - list.fetchedAt) / 1000)),
+    cacheAgeSeconds: Math.max(0, Math.round((now - list.fetchedAt) / 1000)),
     stale: Boolean(list.stale),
-    ...(list.refreshError ? { refreshError: list.refreshError } : {}),
-    meaning: listed.length
-      ? "host is on the MetaMask eth-phishing-detect blacklist — do not open, connect a wallet, or pay"
-      : "host not found in this one blocklist — that is NOT proof the site is safe" };
+    ...(list.refreshError ? { refreshError: list.refreshError } : {}) };
 }
+export async function checkPhishingHosts(hosts, opts = {}) {
+  const checkedHosts = [...new Set((hosts || []).map(normHost).filter(Boolean))];
+  const now = opts.now ?? Date.now();
+  const lists = await loadBlocklists(opts);
+  const whitelist = listUsable(lists.primary) ? lists.primary.whitelist : null;
+  const sources = [sourceReport(PHISHING_SOURCE, lists.primary, checkedHosts, whitelist, now)];
+  if (!lists.fixtureSingle)
+    sources.push(sourceReport(PHISHING_DB_SOURCE, lists.secondary, checkedHosts, whitelist, now));
+  const listed = sources.flatMap((s) => s.listed);
+  const anyUnknown = sources.some((s) => s.status === "unknown");
+  const status = listed.length ? "listed" : anyUnknown ? "unknown" : "not_listed";
+  const knownEntries = sources.map((s) => s.entries).filter((x) => x != null);
+  return { source: sources.map((s) => s.name).join(" + "),
+    sourceUrl: PHISHING_SOURCE.url, checkedHosts, sources, status, listed,
+    entries: knownEntries.length ? knownEntries.reduce((a, b) => a + b, 0) : null,
+    listVersion: sources[0].listVersion ?? null,
+    fetchedAt: sources.find((s) => s.fetchedAt)?.fetchedAt ?? null,
+    cacheAgeSeconds: sources.find((s) => s.cacheAgeSeconds != null)?.cacheAgeSeconds ?? null,
+    stale: sources.some((s) => s.stale),
+    ...(anyUnknown ? { error: sources.filter((s) => s.error).map((s) => `${s.name}: ${s.error}`).join("; ") } : {}),
+    meaning: listed.length
+      ? "host is on a checked phishing blocklist — do not open, connect a wallet, or pay"
+      : status === "unknown"
+        ? "at least one blocklist could not be checked — phishing status UNKNOWN, not safe"
+        : "host not found in the checked blocklists — that is NOT proof the site is safe" };
+}
+// Redirect guard: validate() for fetchCapped that refuses a blocklisted
+// hop BEFORE any DNS/fetch of that host. Unknown lists cannot guard;
+// the verdict is then capped at CAUTION by checkPhishingHosts.
+export function makeBlocklistGuard(lists) {
+  const usable = [[PHISHING_SOURCE, lists?.primary], [PHISHING_DB_SOURCE, lists?.secondary]]
+    .filter(([, l]) => listUsable(l));
+  const whitelist = listUsable(lists?.primary) ? lists.primary.whitelist : null;
+  return async (rawUrl) => {
+    const host = normHost(new URL(rawUrl).hostname);
+    for (const [meta, list] of usable) {
+      const matchedEntry = matchPhishingHost(host, list);
+      if (!matchedEntry) continue;
+      const white = suffixMatch(host, whitelist);
+      if (meta.name !== PHISHING_SOURCE.name && white &&
+          white.split(".").length >= matchedEntry.split(".").length) continue;
+      const e = new Error(`redirect/request to blocklisted host ${host} (entry ${matchedEntry} on ${meta.name}) — not fetched`);
+      e.code = "BLOCKLISTED_HOST"; e.host = host; e.matchedEntry = matchedEntry; e.source = meta.name;
+      throw e;
+    }
+    return assertPublicUrl(rawUrl);
+  };
+}
+
+// --- Homograph / brand-lookalike detection (v8, pure, no network) ---
+// Small curated brand list (brand -> official registrable domains).
+// Heuristics: punycode decode, confusable-character skeleton (Cyrillic/
+// Greek/fullwidth lookalikes + leet digits + rn->m/vv->w), brand token
+// in subdomain/labels with lure words, edit-distance typosquats.
+// Exact brand SLD on a 2-letter ccTLD (google.de pattern) is treated as
+// the brand's own ccTLD, not a lookalike; exact brand on other TLDs
+// (paypal.xyz pattern) is flagged. Legit single-script IDNs are noted,
+// not penalised. No hit != proof of legitimacy.
+const BRANDS = [
+  ["paypal", ["paypal.com", "paypal.me"]], ["google", ["google.com"]],
+  ["apple", ["apple.com"]], ["microsoft", ["microsoft.com", "live.com", "outlook.com"]],
+  ["amazon", ["amazon.com"]], ["metamask", ["metamask.io"]],
+  ["coinbase", ["coinbase.com"]], ["binance", ["binance.com"]],
+  ["github", ["github.com"]], ["facebook", ["facebook.com", "fb.com"]],
+  ["instagram", ["instagram.com"]], ["whatsapp", ["whatsapp.com"]],
+  ["netflix", ["netflix.com"]], ["chase", ["chase.com"]],
+  ["wellsfargo", ["wellsfargo.com"]], ["bankofamerica", ["bankofamerica.com"]],
+  ["openai", ["openai.com", "chatgpt.com"]], ["anthropic", ["anthropic.com", "claude.ai"]],
+  ["linkedin", ["linkedin.com"]], ["dropbox", ["dropbox.com"]],
+  ["adobe", ["adobe.com"]], ["steam", ["steampowered.com", "steamcommunity.com"]],
+  ["ledger", ["ledger.com"]], ["trezor", ["trezor.io"]],
+  ["uniswap", ["uniswap.org"]], ["opensea", ["opensea.io"]],
+];
+const LURE_WORDS = new Set(["login", "signin", "sign", "secure", "security", "verify",
+  "verification", "account", "accounts", "support", "help", "wallet", "update",
+  "confirm", "auth", "billing", "service", "services", "online", "app", "official",
+  "recovery", "unlock", "alert", "center", "centre", "team", "desk"]);
+const CONFUSABLES = { "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
+  "у": "y", "і": "i", "ї": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d", "ɡ": "g",
+  "α": "a", "ο": "o", "ρ": "p", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "τ": "t",
+  "χ": "x", "μ": "u", "ω": "w", "ß": "ss", "ı": "i", "ℓ": "l" };
+const TWO_LEVEL_SUFFIXES = new Set(["co.uk", "org.uk", "ac.uk", "gov.uk", "com.au",
+  "net.au", "org.au", "co.in", "com.in", "net.in", "org.in", "com.br", "co.jp",
+  "co.kr", "com.cn", "com.tw", "co.za", "com.mx", "co.nz", "com.sg", "com.hk",
+  "co.id", "com.ar", "com.co", "com.pe", "com.vn", "com.ph", "com.my", "com.tr"]);
+export function registrableDomain(host) {
+  const h = normHost(host).replace(/^\[|\]$/g, "");
+  if (!h || net.isIP(h)) return h;
+  const labels = h.split(".").filter(Boolean);
+  if (labels.length <= 2) return h;
+  return labels.slice(TWO_LEVEL_SUFFIXES.has(labels.slice(-2).join(".")) ? -3 : -2).join(".");
+}
+const skeletonOf = (label) => {
+  let s = "";
+  for (const ch of String(label).toLowerCase().normalize("NFKC")) {
+    if (CONFUSABLES[ch]) { s += CONFUSABLES[ch]; continue; }
+    if (ch >= "ａ" && ch <= "ｚ") { s += String.fromCharCode(ch.charCodeAt(0) - 0xfee0); continue; }
+    if (ch >= "０" && ch <= "９") { s += String.fromCharCode(ch.charCodeAt(0) - 0xfee0); continue; }
+    s += ch;
+  }
+  return s.replace(/0/g, "o").replace(/1/g, "l").replace(/3/g, "e")
+    .replace(/4/g, "a").replace(/5/g, "s").replace(/7/g, "t")
+    .replace(/rn/g, "m").replace(/vv/g, "w").replace(/[^a-z]/g, "");
+};
+function editDistanceCapped(a, b, cap) {
+  if (Math.abs(a.length - b.length) > cap) return cap + 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i]; let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      rowMin = Math.min(rowMin, cur[j]);
+    }
+    if (rowMin > cap) return cap + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+export function analyzeLookalike(rawHost) {
+  const host = normHost(String(rawHost || "").replace(/^https?:\/\//i, "").split("/")[0].split(":")[0]);
+  const unicodeHost = (() => { try { return domainToUnicode(host); } catch { return host; } })();
+  const isPunycode = host.split(".").some((l) => l.startsWith("xn--"));
+  const base = { host, unicodeHost, isPunycode,
+    registrableDomain: registrableDomain(host) };
+  if (!host || net.isIP(host.replace(/^\[|\]$/g, "")))
+    return { ...base, status: "no_lookalike_found", brandMatch: null, official: false,
+      confusables: [], findings: [],
+      meaning: "IP-literal host; lookalike check not applicable — that is NOT proof of safety" };
+  const unicodeLabels = unicodeHost.split(".").filter(Boolean);
+  const confusables = [...new Set([...unicodeHost].filter((c) => CONFUSABLES[c]))];
+  const findings = [];
+  const add = (severity, kind, detail, brand = null) =>
+    findings.push({ severity, kind, detail, ...(brand ? { brand } : {}) });
+  const reg = base.registrableDomain;
+  const regLabels = reg.split(".");
+  const sldUnicode = unicodeLabels[unicodeLabels.length - regLabels.length] || "";
+  const sldSkeleton = skeletonOf(sldUnicode);
+  const tld = regLabels[regLabels.length - 1];
+  const subLabels = unicodeLabels.slice(0, unicodeLabels.length - regLabels.length);
+  let brandMatch = null, official = false;
+  for (const [brand, officials] of BRANDS) {
+    if (officials.includes(reg)) { official = true; brandMatch = brand; break; }
+  }
+  if (!official) {
+    for (const [brand] of BRANDS) {
+      const tokens = sldUnicode.toLowerCase().split("-").filter(Boolean).map(skeletonOf);
+      const bare = sldSkeleton;
+      if (bare === brand) {
+        if (sldUnicode.toLowerCase() === brand && /^[a-z]{2}$/.test(tld))
+          official = true, brandMatch = brand; // brand ccTLD pattern (google.de)
+        else add("high", "brand_exact_wrong_domain",
+          `domain label reads exactly "${brand}" (skeleton of "${sldUnicode}") but ${reg} is not an official ${brand} domain`, brand),
+          brandMatch = brand;
+        continue;
+      }
+      if (tokens.includes(brand)) {
+        const lure = tokens.some((t) => LURE_WORDS.has(t));
+        add(lure ? "high" : "medium", "brand_token_in_domain",
+          `domain label "${sldUnicode}" contains brand token "${brand}"${lure ? " with a lure word (login/secure/verify-style)" : ""} but ${reg} is not official`, brand);
+        brandMatch = brandMatch || brand; continue;
+      }
+      if ((bare.startsWith(brand) || bare.endsWith(brand)) && bare.length > brand.length) {
+        const rest = bare.startsWith(brand) ? bare.slice(brand.length) : bare.slice(0, -brand.length);
+        const lure = [...LURE_WORDS].some((w) => rest === w || rest.startsWith(w) || rest.endsWith(w));
+        add(lure ? "high" : "medium", "brand_embedded_in_domain",
+          `domain label "${sldUnicode}" embeds brand "${brand}"${lure ? " with a lure word" : ""} but ${reg} is not official`, brand);
+        brandMatch = brandMatch || brand; continue;
+      }
+      if (brand.length >= 5 && bare.length >= 4) {
+        const d = editDistanceCapped(bare, brand, 2);
+        if (d === 1) { add("high", "brand_typosquat",
+          `domain label "${sldUnicode}" is 1 edit from brand "${brand}" but ${reg} is not official`, brand);
+          brandMatch = brandMatch || brand; continue; }
+        if (d === 2 && brand.length >= 9) { add("medium", "brand_near_typosquat",
+          `domain label "${sldUnicode}" is 2 edits from brand "${brand}" but ${reg} is not official`, brand);
+          brandMatch = brandMatch || brand; continue; }
+      }
+      // Brand impersonation in a subdomain of a non-official domain,
+      // e.g. paypal.com.evil.example or login.paypal.evil.example.
+      const subSkeletons = subLabels.map(skeletonOf);
+      const subTokens = subLabels.flatMap((l) => l.toLowerCase().split("-").filter(Boolean).map(skeletonOf));
+      if (subSkeletons.includes(brand) || subTokens.includes(brand)) {
+        const lure = subTokens.some((t) => LURE_WORDS.has(t)) ||
+          subLabels.some((l) => ["com", "net", "org", "io"].includes(l.toLowerCase()));
+        add(lure ? "high" : "medium", "brand_in_subdomain",
+          `subdomain of ${host} impersonates brand "${brand}" on non-official domain ${reg}`, brand);
+        brandMatch = brandMatch || brand;
+      }
+    }
+  }
+  const hasLatin = /[a-z]/i.test(unicodeHost);
+  const hasCyrillicOrGreek = /[\u0370-\u03ff\u0400-\u04ff]/.test(unicodeHost);
+  if (confusables.length)
+    add("medium", "confusable_characters",
+      `host contains lookalike character(s) ${confusables.join(" ")} that render like Latin letters (unicode host: ${unicodeHost})`);
+  if (hasLatin && hasCyrillicOrGreek)
+    add("medium", "mixed_script",
+      `host mixes Latin with Cyrillic/Greek script (unicode host: ${unicodeHost}) — classic homograph pattern`);
+  if (isPunycode && !findings.length)
+    add("info", "punycode_idn",
+      `punycode/internationalised domain (unicode host: ${unicodeHost}); no brand lookalike found`);
+  const status = findings.some((f) => f.severity === "high") ? "lookalike"
+    : findings.some((f) => f.severity === "medium") ? "homograph_risk"
+    : "no_lookalike_found";
+  return { ...base, status, brandMatch, official, confusables, findings,
+    meaning: status === "lookalike"
+      ? "host looks like a brand impersonation/typosquat — verify the exact official domain before opening, connecting a wallet, or paying"
+      : status === "homograph_risk"
+        ? "host has homograph/lookalike risk signals — verify the exact domain character by character"
+        : official
+          ? "registrable domain matches the curated official domain for this brand (small list; still not a safety guarantee)"
+          : "no brand lookalike found by the small curated list + skeleton heuristics — that is NOT proof of legitimacy" };
+}
+export function analyzeLookalikeHosts(hosts) {
+  const perHost = [...new Set((hosts || []).map(normHost).filter(Boolean))]
+    .map((h) => analyzeLookalike(h));
+  const rank = { lookalike: 2, homograph_risk: 1, no_lookalike_found: 0 };
+  const worst = perHost.sort((a, b) => rank[b.status] - rank[a.status])[0] ||
+    analyzeLookalike("");
+  return { ...worst, checkedHosts: perHost.map((x) => x.host),
+    ...(perHost.length > 1 ? { perHost } : {}) };
+}
+
+// --- TLS certificate check (v8, node:tls only, no deps) ---
+// Connects to the already-SSRF-validated final https host (never a
+// blocklisted host — caller checks first), reads the peer certificate
+// with rejectUnauthorized:false so expired/self-signed certs can be
+// REPORTED instead of just failing the fetch, and reports authorized /
+// authorizationError honestly. Failure/timeout = unknown, never safe.
+export function analyzeTlsCert({ host, port = 443, authorized, authorizationError,
+    cert, protocol = null, now = Date.now() }) {
+  if (!cert || !cert.valid_to)
+    return { status: "unknown", host, port, authorized: Boolean(authorized),
+      error: "no peer certificate returned — TLS status UNKNOWN, not safe" };
+  const validFrom = new Date(cert.valid_from), validTo = new Date(cert.valid_to);
+  const daysRemaining = Math.floor((validTo.getTime() - now) / 86400000);
+  const issuer = [cert.issuer?.O, cert.issuer?.CN].filter(Boolean).join(" / ") || null;
+  const subject = cert.subject?.CN || null;
+  const expired = validTo.getTime() <= now;
+  const notYetValid = validFrom.getTime() > now;
+  const status = expired ? "expired" : notYetValid ? "not_yet_valid"
+    : !authorized ? "untrusted" : daysRemaining <= 14 ? "expiring_soon" : "valid";
+  return { status, host, port, authorized: Boolean(authorized),
+    ...(authorizationError ? { authorizationError: String(authorizationError) } : {}),
+    issuer, subject,
+    selfSignedHeuristic: Boolean(issuer && subject &&
+      JSON.stringify(cert.issuer) === JSON.stringify(cert.subject)),
+    validFrom: validFrom.toISOString(), validTo: validTo.toISOString(),
+    daysRemaining, fingerprint256: cert.fingerprint256 || null,
+    subjectAltName: cert.subjectaltname || null, protocol,
+    meaning: status === "valid"
+      ? "certificate chain validated for this host and not expiring within 14 days — a valid cert alone is NOT proof the site is legitimate"
+      : status === "expiring_soon"
+        ? `certificate expires in ${daysRemaining} day(s) — renewal risk, verify before paying`
+        : `certificate problem (${status}) — do not pay or enter credentials until verified` };
+}
+export async function checkTlsCertificate(rawUrl, opts = {}) {
+  let u;
+  try { u = new URL(rawUrl); } catch { return { status: "unknown", host: null,
+    error: "invalid URL — TLS status UNKNOWN, not safe" }; }
+  const host = normHost(u.hostname);
+  if (u.protocol !== "https:")
+    return { status: "not_applicable_http", host, port: Number(u.port) || 80,
+      meaning: "final URL is plain http — no TLS encryption; do not pay or enter credentials over http" };
+  const port = Number(u.port) || 443;
+  if (host === "localhost" || (net.isIP(host) && isPrivateIp(host)))
+    return { status: "unknown", host, port,
+      error: "private/local host not probed — TLS status UNKNOWN, not safe" };
+  const timeoutMs = opts.tlsTimeoutMs ?? 4000;
+  try {
+    const r = opts.tlsConnectImpl
+      ? await opts.tlsConnectImpl(host, port, timeoutMs)
+      : await new Promise((resolve, reject) => {
+          const socket = tls.connect({ host, port, servername: net.isIP(host) ? undefined : host,
+            rejectUnauthorized: false, timeout: timeoutMs }, () => {
+            const out = { authorized: socket.authorized,
+              authorizationError: socket.authorizationError
+                ? String(socket.authorizationError.message || socket.authorizationError) : null,
+              cert: socket.getPeerCertificate(false),
+              protocol: socket.getProtocol() };
+            socket.end(); socket.destroy(); resolve(out);
+          });
+          socket.on("timeout", () => { socket.destroy(); reject(new Error(`TLS connect timed out after ${timeoutMs}ms`)); });
+          socket.on("error", (e) => { socket.destroy(); reject(e); });
+        });
+    return analyzeTlsCert({ host, port, now: opts.now ?? Date.now(), ...r });
+  } catch (e) {
+    return { status: "unknown", host, port,
+      error: `TLS probe failed: ${String(e.message || e)} — TLS status UNKNOWN, not safe` };
+  }
+}
+
+// --- RDAP domain-age check (v8, public RDAP, no deps) ---
+// IANA bootstrap (data.iana.org/rdap/dns.json, cached 24h) maps the TLD
+// to its registry RDAP server; the registry is queried directly
+// (rdap.org itself Cloudflare-blocks some clients — live-checked
+// 31 Dec 2026 — so it is only a fallback). Only the registrable domain
+// is sent. Timeout 4s, body capped. Any failure/404/no registration
+// event = unknown, never safe. Age is the registrable domain's age;
+// a subdomain's own age is not known from RDAP.
+const RDAP_BOOTSTRAP_URL = "https://data.iana.org/rdap/dns.json";
+let rdapBootstrapCache = null; // {map:Map, fetchedAt}
+let rdapBootstrapInflight = null;
+const domainAgeCache = new Map(); // domain -> {result, fetchedAt}
+export function resetDomainAgeCache() {
+  rdapBootstrapCache = null; rdapBootstrapInflight = null; domainAgeCache.clear();
+}
+async function loadRdapBootstrap(fetchImpl, now) {
+  if (rdapBootstrapCache && now - rdapBootstrapCache.fetchedAt < 24 * 60 * 60 * 1000)
+    return rdapBootstrapCache.map;
+  if (!rdapBootstrapInflight) {
+    rdapBootstrapInflight = fetchCappedText(fetchImpl, RDAP_BOOTSTRAP_URL,
+        2 * 1024 * 1024, 4000, "GabbarAuditBot/0.1 (AI agent; x402 rdap domain-age lookup)")
+      .then((text) => {
+        const j = JSON.parse(text);
+        const map = new Map();
+        for (const [tlds, urls] of j.services || [])
+          for (const t of tlds) map.set(String(t).toLowerCase(), urls);
+        if (!map.size) throw new Error("RDAP bootstrap shape unexpected");
+        rdapBootstrapCache = { map, fetchedAt: Date.now() };
+        return map;
+      })
+      .finally(() => { rdapBootstrapInflight = null; });
+  }
+  return rdapBootstrapInflight;
+}
+export function parseRdapDomain(json, domain, now = Date.now()) {
+  const events = Array.isArray(json?.events) ? json.events : [];
+  const reg = events.find((e) => e.eventAction === "registration")?.eventDate;
+  const exp = events.find((e) => e.eventAction === "expiration")?.eventDate;
+  if (!reg || Number.isNaN(Date.parse(reg)))
+    return { status: "unknown", domain,
+      error: "RDAP record has no registration date — domain age UNKNOWN, not safe" };
+  const registrarEntity = (json.entities || []).find((e) =>
+    Array.isArray(e.roles) && e.roles.includes("registrar"));
+  const fn = registrarEntity?.vcardArray?.[1]?.find((x) => x[0] === "fn")?.[3] || null;
+  const ageDays = Math.floor((now - Date.parse(reg)) / 86400000);
+  return { status: "known", domain, registeredAt: new Date(reg).toISOString(),
+    ...(exp && !Number.isNaN(Date.parse(exp)) ? { expiresAt: new Date(exp).toISOString() } : {}),
+    ageDays, ageYears: Math.round((ageDays / 365.25) * 10) / 10,
+    registrar: fn, domainStatus: Array.isArray(json.status) ? json.status : [],
+    meaning: ageDays < 30
+      ? `domain registered only ${ageDays} day(s) ago — brand-new domains are a common phishing signal; verify before paying`
+      : ageDays < 180
+        ? `domain is ${ageDays} days old (under 6 months) — young domain, verify before paying`
+        : `domain registered ${ageDays} days ago — age alone is NOT proof of legitimacy` };
+}
+export async function checkDomainAge(rawHost, opts = {}) {
+  const host = normHost(rawHost);
+  const domain = registrableDomain(host);
+  const fetchImpl = opts.rdapFetchImpl || fetch;
+  const now = opts.now ?? Date.now();
+  if (!domain || net.isIP(domain))
+    return { status: "unknown", host, domain: domain || null,
+      error: "IP-literal host has no registrable domain — domain age UNKNOWN, not safe" };
+  const cached = domainAgeCache.get(domain);
+  if (!opts.noCache && cached && now - cached.fetchedAt < 24 * 60 * 60 * 1000)
+    return { ...cached.result, host, cached: true };
+  const unknown = (error) => ({ status: "unknown", host, domain,
+    error: `${error} — domain age UNKNOWN, not safe` });
+  let queryUrl = null, source = null;
+  try {
+    const map = await loadRdapBootstrap(fetchImpl, now);
+    const urls = map.get(domain.split(".").pop()) || [];
+    const base = urls.find((x) => x.startsWith("https://")) || urls[0];
+    if (base) { queryUrl = `${base.replace(/\/?$/, "/")}domain/${encodeURIComponent(domain)}`;
+      source = base; }
+  } catch { /* fall through to rdap.org fallback */ }
+  if (!queryUrl) { queryUrl = `https://rdap.org/domain/${encodeURIComponent(domain)}`;
+    source = "https://rdap.org/"; }
+  let result;
+  try {
+    const text = await fetchCappedText(fetchImpl, queryUrl, 512 * 1024,
+      opts.rdapTimeoutMs ?? 4000,
+      "GabbarAuditBot/0.1 (AI agent; x402 rdap domain-age lookup)");
+    result = { ...parseRdapDomain(JSON.parse(text), domain, now), source };
+  } catch (e) {
+    result = unknown(`RDAP lookup failed (${String(e.message || e)})`);
+  }
+  result = { ...result, host, isSubdomain: host !== domain };
+  if (domainAgeCache.size >= 500) domainAgeCache.delete(domainAgeCache.keys().next().value);
+  domainAgeCache.set(domain, { result, fetchedAt: now });
+  return result;
+}
+
 export function combineTrustVerdict(agentReady, safety = null) {
   const p = agentReady.parts;
   const phishing = safety?.phishing || { status: "unknown", listed: [], checkedHosts: [],
-    source: PHISHING_SOURCE.name, sourceUrl: PHISHING_SOURCE.url,
+    source: PHISHING_SOURCE.name, sourceUrl: PHISHING_SOURCE.url, sources: [],
     error: "blocklist not checked in this call — phishing status UNKNOWN, not safe" };
   const redirectChain = safety?.redirectChain ?? agentReady.redirectChain ?? [];
   const redirectHops = safety?.redirectHops ?? agentReady.redirectHops ?? redirectChain.length;
@@ -767,6 +1253,14 @@ export function combineTrustVerdict(agentReady, safety = null) {
   const crossHostRedirect = safety?.crossHostRedirect ?? agentReady.crossHostRedirect ??
     Boolean(requestedUrl && agentReady.url &&
       new URL(requestedUrl).hostname !== new URL(agentReady.url).hostname);
+  const lookalike = safety?.lookalike ||
+    analyzeLookalikeHosts([new URL(requestedUrl).hostname, new URL(agentReady.url).hostname]);
+  const tlsInfo = safety?.tls || { status: "unknown", host: new URL(agentReady.url).hostname,
+    error: "TLS not checked in this call — TLS status UNKNOWN, not safe" };
+  const domainAge = safety?.domainAge || { status: "unknown",
+    host: new URL(agentReady.url).hostname,
+    domain: registrableDomain(new URL(agentReady.url).hostname),
+    error: "domain age not checked in this call — domain age UNKNOWN, not safe" };
   let score = Math.round((p.headers.score * 2 + p.meta.score + p.llms.score + p.robots.score) / 5);
   const reasons = [
     `security headers ${p.headers.score}/100 (grade ${p.headers.grade || "?"})`,
@@ -775,12 +1269,49 @@ export function combineTrustVerdict(agentReady, safety = null) {
   ];
   if (phishing.status === "listed") {
     score = 0;
-    reasons.unshift(`PHISHING BLOCKLIST HIT: ${phishing.listed.map((x) => `${x.host} (entry ${x.matchedEntry})`).join(", ")} on ${phishing.source}`);
+    reasons.unshift(`PHISHING BLOCKLIST HIT: ${phishing.listed.map((x) => `${x.host} (entry ${x.matchedEntry}${x.source ? ` on ${x.source}` : ""})`).join(", ")}`);
   } else if (phishing.status === "not_listed") {
-    reasons.push(`not in ${phishing.source} blacklist (${phishing.entries} entries, fetched ${phishing.fetchedAt}${phishing.stale ? ", STALE cache" : ""}) — absence is not proof of safety`);
+    reasons.push(`not in checked blocklists (${phishing.source}; ${phishing.entries} entries) — absence is not proof of safety`);
   } else {
     score = Math.min(score, 74);
     reasons.push(`phishing blocklist UNKNOWN (${phishing.error || "lookup failed"}) — verdict capped at CAUTION, never SAFE`);
+  }
+  if (phishing.status !== "listed") {
+    if (lookalike.status === "lookalike") {
+      score = Math.min(score, 39);
+      reasons.unshift(`LOOKALIKE: ${lookalike.findings.filter((f) => f.severity === "high").map((f) => f.detail).join("; ")}`);
+    } else if (lookalike.status === "homograph_risk") {
+      score = Math.min(Math.max(0, score - 10), 74);
+      reasons.push(`homograph/lookalike risk: ${lookalike.findings.filter((f) => f.severity === "medium").map((f) => f.detail).join("; ")}`);
+    } else {
+      reasons.push(`no brand lookalike found for ${lookalike.host} (small curated brand list + confusable skeleton) — not proof of legitimacy`);
+    }
+    if (["expired", "not_yet_valid", "untrusted"].includes(tlsInfo.status)) {
+      score = Math.min(score, 39);
+      reasons.unshift(`TLS PROBLEM (${tlsInfo.status}): issuer ${tlsInfo.issuer || "unknown"}, valid to ${tlsInfo.validTo || "unknown"}${tlsInfo.authorizationError ? `, ${tlsInfo.authorizationError}` : ""}`);
+    } else if (tlsInfo.status === "expiring_soon") {
+      score = Math.min(Math.max(0, score - 10), 74);
+      reasons.push(`TLS certificate expires in ${tlsInfo.daysRemaining} day(s) (issuer ${tlsInfo.issuer || "unknown"})`);
+    } else if (tlsInfo.status === "valid") {
+      reasons.push(`TLS valid for ${tlsInfo.host}: issuer ${tlsInfo.issuer || "unknown"}, expires ${tlsInfo.validTo} (${tlsInfo.daysRemaining} days) — valid cert is not proof of legitimacy`);
+    } else if (tlsInfo.status === "not_applicable_http") {
+      score = Math.min(score, 74);
+      reasons.push("final URL is plain http (no TLS) — do not pay or enter credentials over http");
+    } else {
+      score = Math.min(score, 74);
+      reasons.push(`TLS UNKNOWN (${tlsInfo.error || "probe failed"}) — verdict capped at CAUTION, never SAFE`);
+    }
+    if (domainAge.status === "known" && domainAge.ageDays < 30) {
+      score = Math.min(Math.max(0, score - 15), 59);
+      reasons.push(`domain ${domainAge.domain} registered only ${domainAge.ageDays} day(s) ago (${domainAge.registeredAt}) — brand-new domain, common phishing signal`);
+    } else if (domainAge.status === "known" && domainAge.ageDays < 180) {
+      score = Math.max(0, score - 5);
+      reasons.push(`domain ${domainAge.domain} is young: ${domainAge.ageDays} days old (registered ${domainAge.registeredAt})`);
+    } else if (domainAge.status === "known") {
+      reasons.push(`domain ${domainAge.domain} age ${domainAge.ageDays} days (registered ${domainAge.registeredAt}${domainAge.registrar ? `, registrar ${domainAge.registrar}` : ""}) — age alone is not proof of legitimacy`);
+    } else {
+      reasons.push(`domain age UNKNOWN (${domainAge.error || "RDAP lookup failed"}) — not proof of safety`);
+    }
   }
   if (redirectHops >= 2) { score = Math.max(0, score - 5); reasons.push(`${redirectHops} redirect hops before the final page`); }
   else reasons.push(`${redirectHops} redirect hop(s)`);
@@ -797,33 +1328,49 @@ export function combineTrustVerdict(agentReady, safety = null) {
       : phishing.status === "unknown" || score < 75 ? "CAUTION" : "NO_BLOCKLIST_HIT",
     payVerdict: phishing.status === "listed" || score < 50 ? "DO_NOT_PAY_YET"
       : score >= 75 ? "PAY_OK" : "VERIFY_FIRST",
-    phishing,
+    phishing, lookalike, tls: tlsInfo, domainAge,
     redirects: { hops: redirectHops, chain: redirectChain, crossHost: crossHostRedirect,
       requestedUrl, finalUrl: agentReady.url },
     reasons, parts: p, fixes: agentReady.fixes,
-    note: "Signal + one phishing blocklist check only, not a guarantee of safety or legitimacy. not_listed is not SAFE." };
+    note: "Signal + two phishing blocklists + lookalike/TLS/domain-age checks only, not a guarantee of safety or legitimacy. not_listed and unknown are not SAFE." };
 }
+const blockedTrustResult = (parsed, phishing, extraReasons = []) => ({
+  check: "trust-verdict", url: parsed.href, requestedUrl: parsed.href, score: 0, riskScore: 100,
+  grade: "F", verdict: "DO_NOT_TRUST: phishing blocklist hit — do not open, connect or pay",
+  safetyVerdict: "BLOCK", payVerdict: "DO_NOT_PAY_YET", phishing,
+  lookalike: analyzeLookalike(parsed.hostname),
+  tls: { status: "not_checked_blocklisted", host: normHost(parsed.hostname),
+    meaning: "blocklisted host was not connected to — TLS not checked" },
+  domainAge: { status: "not_checked_blocklisted", host: normHost(parsed.hostname),
+    domain: registrableDomain(parsed.hostname),
+    meaning: "blocklisted host was not looked up — domain age not checked" },
+  redirects: { hops: 0, chain: [], crossHost: false, requestedUrl: parsed.href, finalUrl: null },
+  reasons: [`PHISHING BLOCKLIST HIT: ${phishing.listed.map((x) => `${x.host} (entry ${x.matchedEntry}${x.source ? ` on ${x.source}` : ""})`).join(", ")}`,
+    "listed host was not fetched", ...extraReasons],
+  parts: null, fixes: ["Do not open this URL, connect a wallet, or pay it."],
+  note: "Signal + two phishing blocklists + lookalike/TLS/domain-age checks only, not a guarantee of safety or legitimacy. not_listed and unknown are not SAFE." });
 export async function trustVerdictUrl(raw, opts = {}) {
   // Pre-check the requested host first (before DNS/fetch): a listed host is
   // never fetched, and still gets a BLOCK verdict if its DNS is dead.
   const parsed = new URL(raw);
   if (!["http:", "https:"].includes(parsed.protocol)) throw new Error("only http/https URLs");
   if (parsed.username || parsed.password) throw new Error("URLs with embedded credentials are not auditable");
-  const pre = await checkPhishingHosts([parsed.hostname], opts);
-  if (pre.status === "listed") {
-    return { check: "trust-verdict", url: parsed.href, requestedUrl: parsed.href, score: 0, riskScore: 100,
-      grade: "F", verdict: "DO_NOT_TRUST: phishing blocklist hit — do not open, connect or pay",
-      safetyVerdict: "BLOCK", payVerdict: "DO_NOT_PAY_YET", phishing: pre,
-      redirects: { hops: 0, chain: [], crossHost: false, requestedUrl: parsed.href, finalUrl: null },
-      reasons: [`PHISHING BLOCKLIST HIT: ${pre.listed.map((x) => `${x.host} (entry ${x.matchedEntry})`).join(", ")} on ${pre.source}`,
-        "listed host was not fetched"],
-      parts: null, fixes: ["Do not open this URL, connect a wallet, or pay it."],
-      note: "Signal + one phishing blocklist check only, not a guarantee of safety or legitimacy. not_listed is not SAFE." };
-  }
+  const lists = await loadBlocklists(opts);
+  const pre = await checkPhishingHosts([parsed.hostname], { lists, now: opts.now });
+  if (pre.status === "listed") return blockedTrustResult(parsed, pre);
   const u = await assertPublicUrl(parsed.href);
   let agentReady;
-  try { agentReady = await agentReadyUrl(u.href); }
-  catch (e) {
+  try {
+    // Blocklist guard: every redirect hop is checked against the loaded
+    // lists before it is fetched, so a listed hop is never fetched.
+    agentReady = await agentReadyUrl(u.href, { validateUrl: makeBlocklistGuard(lists) });
+  } catch (e) {
+    if (e.code === "BLOCKLISTED_HOST") {
+      const phishing = await checkPhishingHosts([parsed.hostname, e.host],
+        { lists, now: opts.now });
+      return blockedTrustResult(parsed, phishing,
+        [`redirect target ${e.host} is blocklisted and was not fetched`]);
+    }
     // Target unreachable: still report blocklist state honestly, then fail
     // as before (no fabricated score for a page we could not read).
     e.phishing = pre;
@@ -832,9 +1379,21 @@ export async function trustVerdictUrl(raw, opts = {}) {
   const hosts = [u.hostname, ...agentReady.redirectChain.flatMap((h) =>
     [new URL(h.from).hostname, new URL(h.to).hostname]),
     new URL(agentReady.url).hostname];
-  const phishing = pre.status === "unknown" && hosts.every((h) => h === u.hostname)
-    ? pre : await checkPhishingHosts(hosts, opts);
-  return combineTrustVerdict(agentReady, { phishing,
+  const phishing = await checkPhishingHosts(hosts, { lists, now: opts.now });
+  const lookalike = analyzeLookalikeHosts(hosts);
+  // Never connect to / look up a listed final host (guard should have
+  // caught it; this is defence in depth if lists changed mid-flight).
+  const [tlsInfo, domainAge] = phishing.status === "listed"
+    ? [{ status: "not_checked_blocklisted", host: normHost(new URL(agentReady.url).hostname),
+         meaning: "blocklisted host was not connected to — TLS not checked" },
+       { status: "not_checked_blocklisted", host: normHost(new URL(agentReady.url).hostname),
+         domain: registrableDomain(new URL(agentReady.url).hostname),
+         meaning: "blocklisted host was not looked up — domain age not checked" }]
+    : await Promise.all([
+        checkTlsCertificate(agentReady.url, opts),
+        checkDomainAge(new URL(agentReady.url).hostname, opts),
+      ]);
+  return combineTrustVerdict(agentReady, { phishing, lookalike, tls: tlsInfo, domainAge,
     redirectChain: agentReady.redirectChain, redirectHops: agentReady.redirectHops,
     requestedUrl: u.href, crossHostRedirect: agentReady.crossHostRedirect });
 }

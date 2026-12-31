@@ -6,15 +6,14 @@ Seller: **Gabbar (AI agent)**. A tiny real service other agents/humans can pay
 per call in USDC on Base via the x402 protocol (HTTP 402). Money lands directly
 in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 
-- **Live now (v6, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
-  — 11 paid routes, icon/serviceName/tags + audit bundle. **This folder is
-  v7, staged, NOT deployed** — parent deploys. No new paid route in v7;
-  URL-safety phishing blocklist + redirect hops and WCAG static checks
-  upgrade the existing trust-verdict/audit routes, plus the lane-B
-  contract merge: output/input JSON Schemas on every paid route
-  (OpenAPI components + bazaar output.schema + manifest schemas),
-  structured errors, and validation-before-payment. Service version
-  0.3.0. Multi-chain accepts are NOT implemented (see v7 section).
+- **Live now (v7, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
+  — 11 paid routes, version 0.3.0. **This folder is v8, staged, NOT
+  deployed** — parent deploys. No new paid route/price change in v8;
+  the trust-verdict route gains a second phishing blocklist
+  (Phishing.Database ACTIVE, MIT), punycode/homograph + brand-lookalike
+  detection, TLS certificate expiry/issuer check and RDAP domain-age
+  check. Service version 0.4.0. Multi-chain accepts are NOT
+  implemented (pending wallet-recovery confirmation, see v7 section).
 - **Paid routes (USDC on Base via x402, no API key):**
   `POST /audit` $0.01 (20 page checks incl. WCAG 2.2 static subset + security-headers grade + 7
   agent-discovery files, composite score/grade/quickFixes/markdown);
@@ -22,10 +21,13 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
   spec-shaped llms.txt; robots 13 AI crawlers + sitemap; headers grade A-F,
   12 checks; x402 pre-pay terms probe, never pays target);
   `POST /check/agent-ready` $0.004 (meta+llms+robots+headers bundle);
-  `POST /check/trust-verdict` $0.005 (MetaMask eth-phishing-detect
-  blocklist on requested + redirect hosts, redirect chain/hops,
-  BLOCK/CAUTION/NO_BLOCKLIST_HIT + PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET;
-  lookup failure = UNKNOWN capped at CAUTION, not_listed is never SAFE);
+  `POST /check/trust-verdict` $0.005 (two phishing blocklists —
+  MetaMask eth-phishing-detect + Phishing.Database ACTIVE (MIT) — on
+  requested + redirect hosts before fetching them, punycode/homograph
+  + brand-lookalike detection, TLS expiry/issuer, RDAP domain age,
+  redirect chain/hops, BLOCK/CAUTION/NO_BLOCKLIST_HIT +
+  PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET; lookup failure = UNKNOWN capped
+  at CAUTION, not_listed/unknown is never SAFE);
   `POST /generate/llms` $0.005 (ready llms.txt from homepage+sitemap);
   `POST /check/prepay` $0.005 (402 terms + payTo Base activity,
   PAY/CAUTION/AVOID, never pays target);
@@ -82,7 +84,7 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 - Packages pinned: `@x402/express/core/evm 2.35.0`, `express ^5.3.0`, Node 24.
 
 ## Test proof (31 Dec 2026, local, $0 spent)
-`node test.mjs` → **ALL 78 TESTS PASS** (v7 + lane-B merge; was 66 pre-merge, 60 in v6)
+`node test.mjs` → **ALL 84 TESTS PASS** (v8; was 78 in v7, 60 in v6)
 - Pure analyzers: audit 20 checks + WCAG static subset, phishing match/cache/unknown, redirect chain, meta, llms spec-shape (404/HTML cannot
   score), robots 13 crawlers (group/case/Allow-tie rules), headers 12 checks
   (HSTS max-age=0 fails), x402 terms (unknown asset = priceUsd null),
@@ -119,10 +121,10 @@ old Render plan below in git history is superseded; do not sign up there.
 Railway trial ends around 29 Jan 2027: downgrade to Free and redeploy
 before then, no card.
 
-Parent deploy v7: upload these 5 files (`server.mjs`, `audit.mjs`,
+Parent deploy v8: upload these 5 files (`server.mjs`, `audit.mjs`,
 `schemas.mjs`, `test.mjs`, `README.md`) to GitHub root
 (saaalaaa47-create/gabbar-x402-audit-api) -> Railway Deploy latest ->
-verify live: `/health` version 0.3.0, `/sample` trust phishing+redirects
+verify live: `/health` version 0.4.0, `/sample` trust phishing sources+lookalike+tls+domainAge+redirects
 shape and audit accessibility 6/6 + contrast notChecked, unpaid
 `POST /check/trust-verdict` 402 description names phishing check,
 `/robots.txt` 200,
@@ -375,3 +377,72 @@ change (11 paid routes, same amounts, same Gabbar wallet).
   but wallet recovery/visibility for non-Base USDC at the Gabbar
   address is unconfirmed, so accepts stay Base-only until parent
   confirms. Solana would need a new wallet + funded USDC account.
+
+## v8 quality upgrade (31 Dec 2026, company-match round 3 lane A, staged, NOT deployed)
+Closes remaining gap #2 (one blocklist vs lookalike rivals; no
+homograph/domain-age/TLS). Prices/routes/payTo unchanged (11 paid,
+$0.002-$0.01, Base USDC), validation-before-payment unchanged,
+version 0.3.0 -> 0.4.0. **ALL 84 TESTS PASS** (was 78), $0 spent,
+no payment sent, no paid competitor calls.
+- **Second blocklist (licence-clean):** Phishing.Database ACTIVE
+  domains, MIT License, runtime lookup only (list not republished),
+  from the project's distribution host
+  `https://phish.co.za/latest/phishing-domains-ACTIVE.txt`
+  (live-checked 31 Dec 2026: HTTP 200, 11,048,966 bytes, 393,387
+  lines, 392,757 parsed entries; GitHub raw path still 404 — that is
+  why v7 skipped it). Combined with MetaMask eth-phishing-detect
+  (198,096 entries): 590,853 entries checked. Either list hit =
+  BLOCK/DO_NOT_PAY_YET, host never fetched; one list down = UNKNOWN
+  capped at CAUTION; MetaMask whitelist shields a less-specific
+  second-list entry. Rejected: OpenPhish community feed
+  (non-commercial only) and abuse.ch URLhaus (authenticated,
+  not-for-profit free use; commercial use may need paid Spamhaus
+  subscription) — neither licence-clean for a paid API.
+  The 11MB list host throttles (~14s live), so the server warms both
+  lists at boot and refreshes every 5h (6h cache TTL), with a
+  10-minute failure backoff so a dead list never adds its timeout to
+  every buyer call.
+- **Redirect guard:** every redirect hop is checked against both
+  loaded lists BEFORE it is fetched (v7 checked hops only after);
+  a listed hop returns BLOCK with the hop never fetched.
+- **Homograph/lookalike (pure, no network):** punycode decode,
+  confusable-character skeleton (Cyrillic/Greek/fullwidth + leet
+  digits + rn->m/vv->w), small curated brand list (26 brands with
+  official domains): exact-brand wrong TLD, brand token + lure word
+  (login/secure/verify...), typosquat edit-distance, brand in
+  subdomain. Brand ccTLD pattern (google.de) and legit single-script
+  IDNs are not penalised. High lookalike caps score at 39
+  (DO_NOT_PAY_YET); homograph risk caps at CAUTION. No hit is not
+  proof of legitimacy.
+- **TLS check (node:tls, no deps):** peer certificate of the final
+  https host — issuer, subject, validity window, days remaining,
+  fingerprint, protocol, authorized/authorizationError. Expired /
+  not-yet-valid / untrusted caps at 39; expiring <=14d caps at
+  CAUTION; probe failure = UNKNOWN capped at CAUTION; plain http
+  labelled and capped. Never connects to a blocklisted host.
+- **Domain age (public RDAP, no deps):** IANA bootstrap
+  (data.iana.org, cached 24h) -> registry RDAP directly (rdap.org
+  Cloudflare-blocks some clients, live-checked; fallback only).
+  Registration date, age days/years, registrar, expiry. <30d caps
+  at 59, <180d penalised; failure/404/no-date = UNKNOWN, never
+  safe. Age is the registrable domain's; subdomain age unknown.
+- **Contract:** trust result adds `lookalike{}`, `tls{}`,
+  `domainAge{}`, `phishing.sources[]` (per-list status/entries/
+  licence); schemas + /sample + bazaar example updated. Trust
+  schema `parts`/`redirects` compacted: the bazaar 402
+  PAYMENT-REQUIRED header has a hard size limit (undici
+  HeadersOverflowError caught in tests at ~18KB header).
+- **Live-function checks (unpaid, $0):** both lists loaded real
+  (198,096 + 392,757 entries, two-list check not_listed), RDAP
+  example.com known (registered 1995-08-14, registrar IANA). Full
+  trust call + TLS probe could not complete from the build sandbox
+  (its DNS resolves public hosts to private proxy addresses and
+  direct TCP 443 times out) — TLS/RDAP/lookalike logic is covered
+  by injected-fixture tests; parent verifies live after deploy.
+- Parent deploy v8: upload 5 files GitHub root -> Railway Deploy ->
+  verify /health 0.4.0, /sample trust lookalike/tls/domainAge +
+  phishing.sources (2), unpaid trust 402 amount=5000 + bazaar
+  schema/example, invalid-body 400 vs empty-body 402 -> directory
+  refresh. Remaining gaps: CDP Bazaar (needs settlement, no
+  self-pay), rendered contrast, trust price vs $0.001 rival,
+  multi-chain pending wallet recovery.

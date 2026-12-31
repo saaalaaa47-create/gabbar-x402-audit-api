@@ -1,7 +1,8 @@
 // schemas.mjs — input/output JSON Schemas for the 11 paid routes.
 // Used by: OpenAPI components, bazaar discovery output.schema, x402
 // manifest inputSchema/outputSchema. Shapes verified against the real
-// analyzers in audit.mjs (v7: phishing/redirects + WCAG accessibility)
+// analyzers in audit.mjs (v8: two blocklists + lookalike/TLS/domain-age,
+// WCAG accessibility)
 // and the /sample fixture examples (test.mjs validates both).
 // Result objects keep additionalProperties open (forward-compatible:
 // new fields may be added without breaking buyers). Input schemas
@@ -91,32 +92,73 @@ export const AgentReadyResult = { type: "object",
     score, grade, verdict: { type: "string" }, parts, fixes: strArr,
     quickFixes: { type: "array", items: QuickFix }, markdown: { type: "string" } } };
 
+// Compact on purpose: these schemas ride inside the bazaar 402
+// PAYMENT-REQUIRED header, which has a hard size limit. Optional
+// fields beyond those listed are still returned (see /sample).
+const phishingSource = { type: "object", required: ["name", "url", "status", "listed"],
+  properties: { name: { type: "string" }, url: { type: "string" },
+    status: { type: "string", enum: ["listed", "not_listed", "unknown"] },
+    listed: { type: "array" }, entries: { type: ["integer", "null"] },
+    fetchedAt: { type: ["string", "null"] }, stale: { type: "boolean" },
+    error: { type: "string" } } };
 export const PhishingResult = { type: "object", required: ["status", "listed", "checkedHosts", "source"],
   properties: { status: { type: "string", enum: ["listed", "not_listed", "unknown"] },
     listed: { type: "array", items: { type: "object", required: ["host", "matchedEntry"],
-      properties: { host: { type: "string" }, matchedEntry: { type: "string" } } } },
+      properties: { host: { type: "string" }, matchedEntry: { type: "string" },
+        source: { type: "string" } } } },
     checkedHosts: strArr, source: { type: "string" }, sourceUrl: { type: "string" },
-    entries: { type: ["integer", "null"] }, listVersion: { type: ["integer", "string", "null"] },
-    fetchedAt: { type: ["string", "null"] }, cacheAgeSeconds: { type: "integer" },
-    stale: { type: "boolean" }, refreshError: { type: "string" },
+    sources: { type: "array", items: phishingSource },
+    entries: { type: ["integer", "null"] },
+    fetchedAt: { type: ["string", "null"] },
+    stale: { type: "boolean" }, error: { type: "string" }, meaning: { type: "string" } } };
+
+export const LookalikeResult = { type: "object",
+  required: ["host", "unicodeHost", "isPunycode", "status", "brandMatch", "official",
+    "confusables", "findings", "meaning"],
+  properties: { host: { type: "string" }, unicodeHost: { type: "string" },
+    isPunycode: { type: "boolean" },
+    status: { type: "string", enum: ["lookalike", "homograph_risk", "no_lookalike_found"] },
+    brandMatch: { type: ["string", "null"] }, official: { type: "boolean" },
+    confusables: strArr,
+    findings: { type: "array", items: { type: "object",
+      required: ["severity", "kind", "detail"],
+      properties: { severity: { type: "string" }, kind: { type: "string" },
+        detail: { type: "string" } } } },
+    meaning: { type: "string" } } };
+
+export const TlsResult = { type: "object", required: ["status", "host"],
+  properties: { status: { type: "string", enum: ["valid", "expiring_soon", "expired",
+      "not_yet_valid", "untrusted", "unknown", "not_applicable_http",
+      "not_checked_blocklisted"] },
+    host: { type: ["string", "null"] }, authorized: { type: "boolean" },
+    issuer: { type: ["string", "null"] }, validTo: { type: "string" },
+    daysRemaining: { type: "integer" }, error: { type: "string" },
+    meaning: { type: "string" } } };
+
+export const DomainAgeResult = { type: "object", required: ["status"],
+  properties: { status: { type: "string", enum: ["known", "unknown",
+      "not_checked_blocklisted"] },
+    domain: { type: ["string", "null"] }, registeredAt: { type: "string" },
+    ageDays: { type: "integer" }, registrar: { type: ["string", "null"] },
     error: { type: "string" }, meaning: { type: "string" } } };
 
 export const TrustResult = { type: "object",
   required: ["check", "url", "requestedUrl", "score", "riskScore", "grade", "verdict", "safetyVerdict",
-    "payVerdict", "phishing", "redirects", "reasons", "parts", "fixes", "note"],
+    "payVerdict", "phishing", "lookalike", "tls", "domainAge", "redirects", "reasons", "parts",
+    "fixes", "note"],
   properties: { check: { const: "trust-verdict" }, url: { type: "string" },
     requestedUrl: { type: "string" }, score, riskScore: score, grade,
     // verdicts are prefixed strings, not enums (v7 adds DO_NOT_TRUST: for blocklist hits)
     verdict: { type: "string", pattern: "^(TRUST|CAUTION|DO_NOT_TRUST)" },
     safetyVerdict: { type: "string", enum: ["BLOCK", "CAUTION", "NO_BLOCKLIST_HIT"] },
     payVerdict: { type: "string", enum: ["PAY_OK", "VERIFY_FIRST", "DO_NOT_PAY_YET"] },
-    phishing: PhishingResult,
-    redirects: { type: "object", required: ["hops", "chain", "crossHost", "requestedUrl", "finalUrl"],
-      properties: { hops: { type: "integer" }, chain: { type: "array", items: redirectHop },
-        crossHost: { type: "boolean" }, requestedUrl: { type: "string" },
-        finalUrl: { type: ["string", "null"] } } },
+    phishing: PhishingResult, lookalike: LookalikeResult, tls: TlsResult,
+    domainAge: DomainAgeResult,
+    // compact (402 header limit): full shapes in /sample + AgentReady schema
+    redirects: { type: "object", required: ["hops", "chain", "crossHost", "requestedUrl", "finalUrl"] },
     reasons: strArr,
-    parts: { anyOf: [parts, { type: "null" }] }, // null when a listed host is never fetched
+    parts: { anyOf: [{ type: "object", required: ["meta", "llms", "robots", "headers"] },
+      { type: "null" }] }, // null when a listed host is never fetched
     fixes: strArr, note: { type: "string" } } };
 
 export const PrepayResult = { type: "object",

@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
   PackageResult, GenerateResult, ErrorBody, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
 import assert from "node:assert";
-import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety } from "./audit.mjs";
+import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety } from "./audit.mjs";
 
 const PAY_TO = "0x18422236484b899438833c60aE719E6C0E14Dd50";
 let n = 0;
@@ -189,6 +189,150 @@ assert.equal(trustRedir.redirects.hops, 2); assert.equal(trustRedir.redirects.cr
 assert.ok(trustRedir.reasons.some((r) => r.includes("2 redirect hops")) && trustRedir.reasons.some((r) => r.includes("cross-host")));
 assert.ok(trustRedir.safetyVerdict !== "SAFE" && !JSON.stringify(trustRedir).includes('"SAFE"'), "never SAFE verdict");
 ok("v7 trust combiner: listed=0/BLOCK, unknown capped CAUTION, redirect hops+cross-host reported, never SAFE");
+
+// v8: homograph/brand-lookalike (pure, no network)
+assert.equal(analyzeLookalike("www.paypal.com").official, true);
+assert.equal(analyzeLookalike("www.paypal.com").status, "no_lookalike_found");
+assert.equal(analyzeLookalike("google.de").official, true, "brand ccTLD pattern not flagged");
+for (const h of ["paypal-secure-login.xyz", "xn--pypal-4ve.com", "paypa1.com",
+    "metarnask.io", "paypal.xyz", "login.paypal.com.evil.example", "goggle.com",
+    "secure-paypal.example.com"])
+  assert.equal(analyzeLookalike(h).status, "lookalike", h);
+const homo = analyzeLookalike("xn--pypal-4ve.com");
+assert.equal(homo.isPunycode, true); assert.ok(homo.confusables.length >= 1);
+assert.ok(homo.findings.some((f) => f.kind === "mixed_script"));
+const idn = analyzeLookalike("xn--mnchen-3ya.de");
+assert.equal(idn.status, "no_lookalike_found", "legit single-script IDN not penalised");
+assert.equal(analyzeLookalike("example.com").status, "no_lookalike_found");
+assert.ok(analyzeLookalike("example.com").meaning.includes("NOT proof"));
+ok("v8 lookalike: official/ccTLD ok, punycode homograph+leet+rn-skeleton+typosquat+subdomain impersonation flagged, legit IDN ok");
+// v8: second blocklist (Phishing.Database MIT) parse + two-list semantics
+const dbText = ["# comment", "", ...Array.from({ length: 1200 }, (_, i) => `bad${i}.example`),
+  "only-in-second.example", "not a host!!", "UPPER.example"].join("\n");
+const dbList = parsePhishingDatabaseList(dbText);
+assert.ok(dbList.blacklist.has("only-in-second.example") && dbList.blacklist.has("upper.example"));
+assert.throws(() => parsePhishingDatabaseList("a.example\nb.example"), /too few/);
+const twoLists = { primary: fakeList, secondary: dbList };
+const phSecond = await checkPhishingHosts(["only-in-second.example"], { lists: twoLists });
+assert.equal(phSecond.status, "listed"); assert.equal(phSecond.sources.length, 2);
+assert.equal(phSecond.listed[0].source, "Phishing.Database ACTIVE domains");
+const phBothClean = await checkPhishingHosts(["example.com"], { lists: twoLists });
+assert.equal(phBothClean.status, "not_listed");
+assert.ok(phBothClean.entries > fakeList.entries, "entries sum both lists");
+const phOneDown = await checkPhishingHosts(["example.com"],
+  { lists: { primary: fakeList, secondary: { loadError: "down" } } });
+assert.equal(phOneDown.status, "unknown", "one list down = UNKNOWN, never SAFE");
+assert.ok(phOneDown.error.includes("UNKNOWN, not safe"));
+const phWhiteShield = await checkPhishingHosts(["other.bad.example"],
+  { lists: { primary: fakeList,
+    secondary: { blacklist: new Set(["bad.example"]), whitelist: new Set(),
+      entries: 1, version: null, fetchedAt: Date.now() } } });
+assert.equal(phWhiteShield.status, "not_listed",
+  "MetaMask whitelist shields less-specific second-list entry");
+resetPhishingBlocklistCache();
+let dbFetches = 0;
+const dbFetch = async () => { dbFetches++; return { ok: true, status: 200, text: async () => dbText }; };
+await loadPhishingDatabaseBlocklist({ fetchImpl: dbFetch });
+await loadPhishingDatabaseBlocklist({ fetchImpl: dbFetch });
+assert.equal(dbFetches, 1, "second list cached within TTL");
+resetPhishingBlocklistCache();
+let dbFailFetches = 0;
+const dbFailFetch = async () => { dbFailFetches++; throw new Error("down"); };
+await assert.rejects(() => loadPhishingDatabaseBlocklist({ fetchImpl: dbFailFetch }), /down/);
+await assert.rejects(() => loadPhishingDatabaseBlocklist({ fetchImpl: dbFailFetch }), /down/);
+assert.equal(dbFailFetches, 1, "failure backoff: second cold call fails fast, no refetch");
+resetPhishingBlocklistCache();
+ok("v8 second blocklist: MIT list parse, secondary-only hit listed, one-down=unknown, whitelist shield, cache+backoff");
+// v8: blocklist guard refuses listed redirect hop before fetch; secondary-only listed host BLOCK
+const guard = makeBlocklistGuard(twoLists);
+await assert.rejects(() => guard("https://only-in-second.example/login"),
+  (e) => e.code === "BLOCKLISTED_HOST" && e.host === "only-in-second.example");
+const blockedSecond = await trustVerdictUrl("https://only-in-second.example/", { lists: twoLists });
+assert.equal(blockedSecond.safetyVerdict, "BLOCK"); assert.equal(blockedSecond.parts, null);
+assert.equal(blockedSecond.tls.status, "not_checked_blocklisted");
+assert.equal(blockedSecond.domainAge.status, "not_checked_blocklisted");
+assert.ok(blockedSecond.reasons.some((r) => r.includes("not fetched")));
+ok("v8 guard: listed redirect hop refused pre-fetch, secondary-only hit BLOCK + tls/rdap not checked");
+// v8: TLS cert analysis + injected probe (no network)
+const tlsNow = Date.parse("2026-12-31T00:00:00.000Z");
+const certFixture = (validTo, extra = {}) => ({ valid_from: "Jan  1 00:00:00 2026 GMT",
+  valid_to: validTo, issuer: { O: "Fixture CA", CN: "Fixture CA" },
+  subject: { CN: "example.com" }, fingerprint256: "AA:BB",
+  subjectaltname: "DNS:example.com", ...extra });
+const tlsValid = analyzeTlsCert({ host: "example.com", authorized: true,
+  cert: certFixture("Jan  1 00:00:00 2028 GMT"), protocol: "TLSv1.3", now: tlsNow });
+assert.equal(tlsValid.status, "valid"); assert.equal(tlsValid.issuer, "Fixture CA / Fixture CA");
+assert.ok(tlsValid.daysRemaining > 300);
+assert.equal(analyzeTlsCert({ host: "example.com", authorized: true,
+  cert: certFixture("Jan 10 00:00:00 2027 GMT"), now: tlsNow }).status, "expiring_soon");
+assert.equal(analyzeTlsCert({ host: "example.com", authorized: false,
+  authorizationError: "certificate has expired",
+  cert: certFixture("Jan  1 00:00:00 2026 GMT"), now: tlsNow }).status, "expired");
+assert.equal(analyzeTlsCert({ host: "example.com", authorized: false,
+  authorizationError: "self signed certificate",
+  cert: certFixture("Jan  1 00:00:00 2028 GMT",
+    { issuer: { CN: "example.com" } }), now: tlsNow }).status, "untrusted");
+const tlsProbe = await checkTlsCertificate("https://example.com/", { now: tlsNow,
+  tlsConnectImpl: async () => ({ authorized: true, authorizationError: null,
+    cert: certFixture("Jan  1 00:00:00 2028 GMT"), protocol: "TLSv1.3" }) });
+assert.equal(tlsProbe.status, "valid");
+const tlsDown = await checkTlsCertificate("https://example.com/",
+  { tlsConnectImpl: async () => { throw new Error("connect ECONNREFUSED"); } });
+assert.equal(tlsDown.status, "unknown"); assert.ok(tlsDown.error.includes("UNKNOWN, not safe"));
+assert.equal((await checkTlsCertificate("http://example.com/")).status, "not_applicable_http");
+ok("v8 TLS: valid/expiring/expired/untrusted + issuer/expiry, probe-fail=unknown, http labelled");
+// v8: RDAP domain age (parse + injected bootstrap/registry fetch, no network)
+const rdapOld = parseRdapDomain({ status: ["client transfer prohibited"],
+  entities: [{ roles: ["registrar"],
+    vcardArray: ["vcard", [["fn", {}, "text", "Fixture Registrar"]]] }],
+  events: [{ eventAction: "registration", eventDate: "1995-08-14T04:00:00Z" },
+    { eventAction: "expiration", eventDate: "2027-08-13T04:00:00Z" }] },
+  "example.com", tlsNow);
+assert.equal(rdapOld.status, "known"); assert.ok(rdapOld.ageDays > 11000);
+assert.equal(rdapOld.registrar, "Fixture Registrar");
+assert.equal(parseRdapDomain({ events: [] }, "example.com", tlsNow).status, "unknown");
+resetDomainAgeCache();
+const rdapFetch = async (url) => ({ ok: true, status: 200, text: async () =>
+  String(url).includes("data.iana.org")
+    ? JSON.stringify({ services: [[["com"], ["https://rdap.fixture.example/com/v1/"]]] })
+    : JSON.stringify({ events: [{ eventAction: "registration",
+        eventDate: "2026-12-20T00:00:00Z" }] }) });
+const ageYoung = await checkDomainAge("www.new-site.example.com",
+  { rdapFetchImpl: rdapFetch, now: tlsNow });
+assert.equal(ageYoung.status, "known"); assert.equal(ageYoung.domain, "example.com");
+assert.equal(ageYoung.isSubdomain, true); assert.equal(ageYoung.ageDays, 11);
+resetDomainAgeCache();
+const ageDown = await checkDomainAge("example.com", { now: tlsNow,
+  rdapFetchImpl: async () => { throw new Error("down"); } });
+assert.equal(ageDown.status, "unknown"); assert.ok(ageDown.error.includes("UNKNOWN, not safe"));
+resetDomainAgeCache();
+ok("v8 RDAP: bootstrap->registry parse, registrar/age, young domain, failure=unknown");
+// v8: combiner caps from lookalike/TLS/domain-age; all-good can still PAY_OK
+const safetyGood = { phishing: phBothClean, lookalike: analyzeLookalike("example.com"),
+  tls: tlsValid, domainAge: { ...rdapOld, host: "example.com", domain: "example.com" },
+  redirectChain: [], redirectHops: 0, requestedUrl: "https://example.com/" };
+const trustV8Good = combineTrustVerdict(bundle, safetyGood);
+assert.ok(trustV8Good.lookalike && trustV8Good.tls && trustV8Good.domainAge);
+assert.ok(trustV8Good.reasons.some((r) => r.includes("TLS valid")));
+assert.ok(trustV8Good.reasons.some((r) => r.includes("domain example.com age")));
+const trustLookalike = combineTrustVerdict(bundle,
+  { ...safetyGood, lookalike: analyzeLookalike("paypal-secure-login.xyz") });
+assert.ok(trustLookalike.score <= 39 && trustLookalike.payVerdict === "DO_NOT_PAY_YET",
+  `lookalike caps: ${trustLookalike.score}`);
+assert.ok(trustLookalike.reasons[0].startsWith("LOOKALIKE"));
+const trustTlsBad = combineTrustVerdict(bundle, { ...safetyGood,
+  tls: analyzeTlsCert({ host: "example.com", authorized: false,
+    authorizationError: "certificate has expired",
+    cert: certFixture("Jan  1 00:00:00 2026 GMT"), now: tlsNow }) });
+assert.ok(trustTlsBad.score <= 39 && trustTlsBad.payVerdict === "DO_NOT_PAY_YET");
+const trustYoung = combineTrustVerdict(bundle,
+  { ...safetyGood, domainAge: { ...ageYoung, host: "example.com" } });
+assert.ok(trustYoung.score <= 59 && trustYoung.payVerdict !== "PAY_OK",
+  `young domain caps: ${trustYoung.score}`);
+const trustTlsUnknown = combineTrustVerdict(bundle, { ...safetyGood, tls: tlsDown });
+assert.ok(trustTlsUnknown.score <= 74 && trustTlsUnknown.safetyVerdict === "CAUTION");
+assert.ok(!JSON.stringify(trustV8Good).includes('"SAFE"'), "never SAFE verdict");
+ok("v8 combiner: lookalike/TLS-expired cap 39 DO_NOT_PAY, young-domain cap 59, TLS-unknown cap CAUTION");
 // WCAG static: good/bad fixtures, placeholder is not a label, empty alt ok
 assert.equal(good.accessibility.passed, "6/6"); assert.equal(good.accessibility.score, 100);
 assert.ok(good.accessibility.notChecked.some((x) => x.includes("1.4.3 Contrast")), "contrast notChecked");
@@ -275,6 +419,9 @@ assertSchema(AgentReadyResult, bundle, "agent-ready vs AgentReadyResult");
 assertSchema(TrustResult, trust, "trust unknown vs TrustResult");
 assertSchema(TrustResult, blocked, "trust listed (parts null) vs TrustResult");
 assertSchema(TrustResult, trustListed, "trust listed combiner vs TrustResult");
+assertSchema(TrustResult, trustV8Good, "trust v8 good vs TrustResult");
+assertSchema(TrustResult, blockedSecond, "trust v8 secondary-blocked vs TrustResult");
+assertSchema(TrustResult, trustLookalike, "trust v8 lookalike vs TrustResult");
 assertSchema(AuditResult, { ...good, grade: "A", pageScore: good.score, agentFileScore: 57,
   headers: hdrs, agentFiles: { llmsTxt: { present: true, status: 200, bytes: 420 } },
   truncated: false, note: "static only" }, "audit composite vs AuditResult");
@@ -518,7 +665,7 @@ async function challenge(mode, port) {
     assert.equal(t.x402, "1.0", "true402 x402 version string");
     assert.equal(t.name, "gabbar-website-audit-api", "true402 name slug");
     assert.ok(t.description.length < 500 && t.description.includes("/generate/llms"), "true402 description <500, names generator");
-    assert.ok(t.capabilities.includes("package-safety-check") && t.capabilities.includes("llms-txt-generator") && t.capabilities.includes("security-headers") && t.capabilities.includes("x402-check") && t.capabilities.includes("agent-ready-bundle"), "true402 capabilities incl headers+x402+bundle");
+    assert.ok(t.capabilities.includes("package-safety-check") && t.capabilities.includes("llms-txt-generator") && t.capabilities.includes("security-headers") && t.capabilities.includes("x402-check") && t.capabilities.includes("homograph-check") && t.capabilities.length<=20, "true402 capabilities incl headers+x402+homograph <=20 true402 max");
     assert.ok(t.description.includes("/check/meta|llms|robots|headers|x402"), "true402 description names all checks");
     assert.deepEqual(t.pricing, { currency: "USDC", base: "0.01", unit: "request" });
     assert.equal(t.payment.address.toLowerCase(), PAY_TO.toLowerCase(), "true402 payment address");
@@ -599,7 +746,7 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.3.0", "openapi version");
+    assert.equal(openapi.info.version, "0.4.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);

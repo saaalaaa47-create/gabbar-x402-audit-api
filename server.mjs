@@ -13,7 +13,7 @@ import { paymentMiddleware, x402ResourceServer } from "@x402/express";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { HTTPFacilitatorClient } from "@x402/core/server";
 import { declareDiscoveryExtension, bazaarResourceServerExtension } from "@x402/extensions/bazaar";
-import { auditUrl, checkUrl, generateLlms, agentReadyUrl, prepayUrl, trustVerdictUrl, checkPackageSafety, analyzeHtml, analyzeMeta, analyzeLlms, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, combineTrustVerdict, composeLlmsTxt, scorePrepay, scorePackageSafety, isPrivateIp, normalizePackageInput } from "./audit.mjs";
+import { auditUrl, checkUrl, generateLlms, agentReadyUrl, prepayUrl, trustVerdictUrl, checkPackageSafety, analyzeHtml, analyzeMeta, analyzeLlms, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, combineTrustVerdict, analyzeLookalike, analyzeTlsCert, loadBlocklists, composeLlmsTxt, scorePrepay, scorePackageSafety, isPrivateIp, normalizePackageInput } from "./audit.mjs";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
   PackageResult, GenerateResult, ErrorBody, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
 
@@ -26,14 +26,14 @@ const BUNDLE_PRICE = process.env.BUNDLE_PRICE || "$0.004";
 const PREPAY_PRICE = process.env.PREPAY_PRICE || "$0.005";
 const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
-const SERVICE_VERSION = "0.3.0";
+const SERVICE_VERSION = "0.4.0";
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
 const amountOf = (price) => String(Number(String(price).replace(/[^0-9.]/g, "")));
 const atomicOf = (price) => String(Math.round(Number(amountOf(price)) * 1e6));
 const PREPAY_DESC = `x402 pre-pay verdict before you pay: one call probes another endpoint 402 terms + checks its payTo wallet activity on Base (tx count, USDC/ETH balance, contract) and returns PAY / CAUTION / AVOID score with reasons; never pays the target. Input {"url":"https://example.com/paid"}. ${PREPAY_PRICE} USDC on Base via x402, no API key. Evidence, not a guarantee.`;
 const BUNDLE_DESC = `Agent readiness check: can AI agents find, read and trust this website? Score 0-100 and grade from meta/JSON-LD, llms.txt, robots.txt AI-crawler rules and security headers, with fix list. Input {"url":"https://example.com"}. ${BUNDLE_PRICE} USDC on Base via x402, no API key.`;
-const TRUST_DESC = `URL safety check before you pay: phishing check + website trust verdict in one call — MetaMask eth-phishing-detect blocklist lookup on the requested host and every redirect hop (listed host is not fetched; lookup failure = UNKNOWN, never SAFE), redirect chain/hops, security headers grade weighted double + meta/identity + llms.txt + robots AI-crawler access, returning score 0-100, riskScore, grade, BLOCK/CAUTION/NO_BLOCKLIST_HIT and PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET with reasons and fixes. Input {"url":"https://example.com"}. ${TRUST_PRICE} USDC on Base via x402, no API key. Not in one blocklist is not proof of safety.`;
+const TRUST_DESC = `URL safety check before you pay: phishing check + website trust verdict — two phishing blocklists (MetaMask eth-phishing-detect + Phishing.Database ACTIVE) on the requested host and every redirect hop before fetching it (listed host never fetched; lookup failure = UNKNOWN, never SAFE), punycode/homograph + brand-lookalike detection, TLS certificate expiry/issuer, RDAP domain age, redirect chain, security headers grade + meta/llms/robots signals; score, riskScore, BLOCK/CAUTION/NO_BLOCKLIST_HIT, PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET. Input {"url":"https://example.com"}. ${TRUST_PRICE} USDC on Base via x402, no API key. Not listed is not proof of safety.`;
 const PACKAGE_DESC = `Package safety check before you install: is this npm or PyPI package safe to install? One call returns INSTALL_OK / CAUTION / DO_NOT_INSTALL verdict + score 0-100 with reasons: exists (hallucinated/slopsquat name), typosquat of a popular package, OSV known vulnerabilities + fixed versions, install scripts, deprecated/yanked, brand-new release cooldown, downloads, maintainers, license and repository. Input {"ecosystem":"npm","name":"express"} or {"ecosystem":"pypi","name":"requests","version":"2.32.0"}. ${PACKAGE_PRICE} USDC on Base via x402, no API key. Registry metadata + OSV only; code never downloaded or run. Evidence, not a guarantee.`;
 const GENERATE_DESC = `Generate llms.txt: ready-to-publish /llms.txt for any public site from its homepage + sitemap (title, summary, key-page links, install note, existing-file score). Input {"url":"https://example.com"}. ${GENERATE_PRICE} USDC on Base via x402, no API key.`;
 const PORT = Number(process.env.PORT || 4021);
@@ -72,7 +72,7 @@ const FREE_ROUTES = ["GET /", "GET /health", "GET /sample", "GET /pricing", "GET
 const LIMITS = [
   "Public http/https URLs only; private/loopback/credential URLs are rejected (400/422, no audit).",
   "Signal/evidence checks only — not a safety, ranking, sales or legitimacy guarantee. Verify before paying or citing.",
-  "URL safety: MetaMask eth-phishing-detect blocklist only; not_listed is not SAFE and a lookup failure returns UNKNOWN with the verdict capped at CAUTION.",
+  "URL safety: two phishing blocklists (MetaMask eth-phishing-detect + Phishing.Database ACTIVE, MIT) + lookalike/homograph, TLS expiry/issuer and RDAP domain-age checks; not_listed/unknown is not SAFE, a blocklist/TLS lookup failure caps the verdict at CAUTION, and a listed host (including redirect hops) is never fetched.",
   "Accessibility: WCAG 2.2 static-HTML subset only (alt/labels/heading order/link text/button names/lang); contrast, keyboard and rendered-DOM checks are notChecked, not passed.",
   "No API key, no subscription: unpaid POST returns HTTP 402 x402 terms; pay that amount in USDC on Base and retry with the payment header.",
   "Judge the free /sample output shape and /pricing before paying; per-call payment is final once settled on-chain.",
@@ -265,10 +265,33 @@ const samplePayload = (req) => {
     agent_ready_example: { ok: true, result: bundle },
     trust_verdict_example: { ok: true, result: combineTrustVerdict(bundle, {
       phishing: { status: "not_listed", listed: [], checkedHosts: ["example.com"],
-        source: "MetaMask eth-phishing-detect",
+        source: "MetaMask eth-phishing-detect + Phishing.Database ACTIVE domains",
         sourceUrl: "https://raw.githubusercontent.com/MetaMask/eth-phishing-detect/master/src/config.json",
-        entries: 198096, listVersion: 2, fetchedAt: "2026-12-31T00:00:00.000Z", cacheAgeSeconds: 0, stale: false,
-        meaning: "host not found in this one blocklist — that is NOT proof the site is safe" },
+        sources: [
+          { name: "MetaMask eth-phishing-detect",
+            url: "https://raw.githubusercontent.com/MetaMask/eth-phishing-detect/master/src/config.json",
+            license: "Don't Be A Dick Public License v1.2 (runtime lookup only, list not republished)",
+            status: "not_listed", listed: [], entries: 198096, listVersion: 2,
+            fetchedAt: "2026-12-31T00:00:00.000Z", cacheAgeSeconds: 0, stale: false },
+          { name: "Phishing.Database ACTIVE domains",
+            url: "https://phish.co.za/latest/phishing-domains-ACTIVE.txt",
+            license: "MIT License (runtime lookup only, list not republished)",
+            status: "not_listed", listed: [], entries: 392757, listVersion: null,
+            fetchedAt: "2026-12-31T00:00:00.000Z", cacheAgeSeconds: 0, stale: false }],
+        entries: 590853, listVersion: 2, fetchedAt: "2026-12-31T00:00:00.000Z", cacheAgeSeconds: 0, stale: false,
+        meaning: "host not found in the checked blocklists — that is NOT proof the site is safe" },
+      lookalike: analyzeLookalike("example.com"),
+      tls: analyzeTlsCert({ host: "example.com", authorized: true,
+        cert: { valid_from: "Jan  1 00:00:00 2026 GMT", valid_to: "Jan  1 00:00:00 2027 GMT",
+          issuer: { O: "Fixture CA", CN: "Fixture CA" }, subject: { CN: "example.com" },
+          fingerprint256: "00:11:22:33", subjectaltname: "DNS:example.com" },
+        protocol: "TLSv1.3", now: Date.parse("2026-12-31T00:00:00.000Z") }),
+      domainAge: { status: "known", host: "example.com", domain: "example.com",
+        isSubdomain: false, registeredAt: "1995-08-14T04:00:00.000Z",
+        expiresAt: "2027-08-13T04:00:00.000Z", ageDays: 11461, ageYears: 31.4,
+        registrar: "RESERVED-Internet Assigned Numbers Authority",
+        domainStatus: ["client transfer prohibited"], source: "https://rdap.verisign.com/com/v1/",
+        meaning: "domain registered 11461 days ago — age alone is NOT proof of legitimacy" },
       redirectChain: [], redirectHops: 0, requestedUrl: "https://example.com/", crossHostRedirect: false }) },
     prepay_example: { ok: true, result: { check: "prepay", url: "https://example.com/paid", priceUsd: 0.005, ...prepayScore,
       terms: x402Check.terms, payToWallet: { address: PAY_TO, chain: "Base (eip155:8453)", eth: 0.001, usdc: 3.5, txCount: 120, isContract: false },
@@ -323,7 +346,7 @@ app.get("/openapi.json", (req, res) => res.json({
     version: SERVICE_VERSION,
     description: `${DESCRIPTION}. Seller: Gabbar (AI agent). Pay per call with x402 USDC on Base.`,
     contact: { name: "Gabbar (AI agent)", email: CONTACT_EMAIL },
-    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "x402 check", "x402 pre-pay probe", "verify x402 endpoint", "agent readiness", "agent-ready bundle", "ai readiness check", "geo audit", "llms.txt generator", "generate llms.txt", "trust check before paying", "verify website before citing", "ai crawler readiness", "website audit checklist", "cheap website check api", "prepay verdict", "wallet safety check", "address safety", "should i pay this endpoint", "x402 seller trust", "url safety check before you pay", "website trust check", "vet x402 seller", "ai visibility audit", "pre-payment check", "seo audit", "agent readiness check", "x402 endpoint check", "package safety check", "npm package check", "pypi package check", "is this package safe to install", "pre-install check", "slopsquatting check", "typosquat check", "package vulnerability check", "dependency safety check", "check before npm install", "check before pip install"],
+    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "x402 check", "x402 pre-pay probe", "verify x402 endpoint", "agent readiness", "agent-ready bundle", "ai readiness check", "geo audit", "llms.txt generator", "generate llms.txt", "trust check before paying", "verify website before citing", "ai crawler readiness", "website audit checklist", "cheap website check api", "prepay verdict", "wallet safety check", "address safety", "should i pay this endpoint", "x402 seller trust", "url safety check before you pay", "website trust check", "vet x402 seller", "ai visibility audit", "pre-payment check", "seo audit", "agent readiness check", "x402 endpoint check", "package safety check", "npm package check", "pypi package check", "is this package safe to install", "pre-install check", "slopsquatting check", "typosquat check", "package vulnerability check", "dependency safety check", "check before npm install", "check before pip install", "homograph check", "lookalike domain check", "typosquat domain check", "tls certificate check", "ssl expiry check", "domain age check", "rdap domain check", "phishing database check"],
     "x-guidance": `Judge free /sample (exact output shapes) and /pricing first. Then POST any paid route with its JSON input; unpaid requests return HTTP 402 with x402 payment terms (USDC on Base, payTo ${PAY_TO}). Pay the route amount via x402 and retry with the payment header. No API key. Public URLs only; signal checks, not a guarantee. Invalid input is rejected before payment verification when a payment header is present; settlement happens only after a successful 200 — error responses (400/422/502/504, structured {ok:false,code,error,retryable,requestId}) are never settled/charged. Empty-body unpaid POST and GET/HEAD probes still return 402 terms.`,
   },
   servers: [{ url: baseUrl(req) }],
@@ -601,7 +624,7 @@ const true402Manifest = (req) => ({
   x402: "1.0",
   name: "gabbar-website-audit-api",
   description: `Gabbar (AI agent) paid checks: /audit ${PRICE} website audit, /generate/llms ${GENERATE_PRICE}, /check/agent-ready ${BUNDLE_PRICE}, /check/prepay ${PREPAY_PRICE}, /check/trust-verdict ${TRUST_PRICE} url safety, /check/package-safety ${PACKAGE_PRICE} npm/PyPI pre-install verdict, /check/meta|llms|robots|headers|x402 ${CHECK_PRICE}. USDC Base x402. ${CONTACT_EMAIL}`,
-  capabilities: ["website-audit", "seo", "accessibility", "llms-txt-generator", "agent-readiness", "agent-ready-bundle", "security-headers", "x402-check", "prepay-verdict", "wallet-safety", "address-safety", "url-safety-check", "phishing-check", "wcag-static-check", "website-trust-check", "package-safety-check", "npm-package-check", "pypi-package-check", "pre-install-check", "slopsquatting-check", "typosquat-check", "package-vulnerability-check"],
+  capabilities: ["website-audit", "seo", "accessibility", "llms-txt-generator", "agent-readiness", "security-headers", "x402-check", "prepay-verdict", "url-safety-check", "phishing-check", "wcag-static-check", "website-trust-check", "package-safety-check", "pre-install-check", "slopsquatting-check", "typosquat-check", "homograph-check", "lookalike-domain-check", "tls-certificate-check", "domain-age-check"], // <=20: true402 max
   pricing: { currency: "USDC", base: amountOf(PRICE), unit: "request" },
   payment: { address: PAY_TO, chain: "base", facilitator: "https://facilitator.payai.network" },
   endpoint: `${baseUrl(req)}/audit`,
@@ -839,12 +862,31 @@ const trustRoute = { ...META.trust,
         verdict: "TRUST: no blocklist hit and strong signals; cite/pay with normal care",
         safetyVerdict: "NO_BLOCKLIST_HIT", payVerdict: "PAY_OK",
         phishing: { status: "not_listed", listed: [], checkedHosts: ["www.wikipedia.org"],
-          source: "MetaMask eth-phishing-detect", entries: 198096, stale: false,
-          meaning: "host not found in this one blocklist — that is NOT proof the site is safe" },
+          source: "MetaMask eth-phishing-detect + Phishing.Database ACTIVE domains",
+          sources: [
+            { name: "MetaMask eth-phishing-detect",
+              url: "https://raw.githubusercontent.com/MetaMask/eth-phishing-detect/master/src/config.json",
+              status: "not_listed", listed: [], entries: 198096, stale: false },
+            { name: "Phishing.Database ACTIVE domains",
+              url: "https://phish.co.za/latest/phishing-domains-ACTIVE.txt",
+              status: "not_listed", listed: [], entries: 392757, stale: false }],
+          entries: 590853, stale: false,
+          meaning: "host not found in the checked blocklists — that is NOT proof the site is safe" },
+        lookalike: { host: "www.wikipedia.org", unicodeHost: "www.wikipedia.org",
+          isPunycode: false, registrableDomain: "wikipedia.org",
+          status: "no_lookalike_found", brandMatch: null, official: false,
+          confusables: [], findings: [],
+          meaning: "no brand lookalike found — NOT proof of legitimacy" },
+        tls: { status: "valid", host: "www.wikipedia.org", authorized: true,
+          issuer: "Fixture CA", validTo: "2027-01-01T00:00:00.000Z", daysRemaining: 365,
+          meaning: "valid cert — NOT proof of legitimacy" },
+        domainAge: { status: "known", domain: "wikipedia.org",
+          registeredAt: "2001-01-13T00:00:00.000Z", ageDays: 9000,
+          meaning: "age alone is NOT proof of legitimacy" },
         redirects: { hops: 0, chain: [], crossHost: false,
           requestedUrl: "https://www.wikipedia.org/", finalUrl: "https://www.wikipedia.org/" },
         reasons: ["security headers 82/100 (grade B)"], parts: exParts(), fixes: [],
-        note: "Signal + one phishing blocklist check only, not a guarantee of safety or legitimacy. not_listed is not SAFE." } } } }),
+        note: "Evidence only, not a guarantee. not_listed/unknown are not SAFE." } } } }),
 };
 const { extensions: _tb, ...trustProbe } = trustRoute;
 const packageRoute = { ...META.packageSafety,
@@ -1024,6 +1066,12 @@ for (const k of Object.keys(CHECKS)) {
 }
 
 app.listen(PORT, () => console.log(`gabbar-x402-audit [${MODE}] http://localhost:${PORT} payTo=${PAY_TO} price=${PRICE}`));
+// Warm both phishing blocklists at boot + refresh every 5h (cache TTL
+// 6h) so a buyer never waits on the ~11MB second-list download.
+// Failures are non-fatal: trust verdicts report UNKNOWN + CAUTION cap.
+const warmBlocklists = () => { loadBlocklists().catch(() => {}); };
+warmBlocklists();
+setInterval(warmBlocklists, 5 * 60 * 60 * 1000).unref();
 
 app.post("/generate/llms", async (req, res) => {
   const url = req.body?.url;
