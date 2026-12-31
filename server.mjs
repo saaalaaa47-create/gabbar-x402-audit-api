@@ -13,7 +13,7 @@ import { paymentMiddleware, x402ResourceServer } from "@x402/express";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { HTTPFacilitatorClient } from "@x402/core/server";
 import { declareDiscoveryExtension, bazaarResourceServerExtension } from "@x402/extensions/bazaar";
-import { auditUrl, checkUrl, generateLlms, agentReadyUrl, prepayUrl, trustVerdictUrl, checkPackageSafety, analyzeHtml, analyzeMeta, analyzeLlms, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, combineTrustVerdict, analyzeLookalike, analyzeTlsCert, loadBlocklists, composeLlmsTxt, scorePrepay, scorePackageSafety, isPrivateIp, normalizePackageInput } from "./audit.mjs";
+import { auditUrl, checkUrl, generateLlms, agentReadyUrl, prepayUrl, trustVerdictUrl, checkPackageSafety, analyzeHtml, analyzeMeta, analyzeLlms, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, combineTrustVerdict, analyzeLookalike, analyzeTlsCert, loadBlocklists, composeLlmsTxt, scorePrepay, scorePackageSafety, isPrivateIp, normalizePackageInput, weightedScoring } from "./audit.mjs";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
   PackageResult, GenerateResult, ErrorBody, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
 
@@ -26,19 +26,20 @@ const BUNDLE_PRICE = process.env.BUNDLE_PRICE || "$0.004";
 const PREPAY_PRICE = process.env.PREPAY_PRICE || "$0.005";
 const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
-const SERVICE_VERSION = "0.5.0";
+const SERVICE_VERSION = "0.6.0";
+const BOOT_TIME = Date.now(); // process start; /status reports honest process uptime, never an SLA %
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
 const amountOf = (price) => String(Number(String(price).replace(/[^0-9.]/g, "")));
 const atomicOf = (price) => String(Math.round(Number(amountOf(price)) * 1e6));
 const PREPAY_DESC = `x402 pre-pay verdict before you pay: one call probes another endpoint 402 terms + checks its payTo wallet activity on Base (tx count, USDC/ETH balance, contract) and returns PAY / CAUTION / AVOID score with reasons; never pays the target. Input {"url":"https://example.com/paid"}. ${PREPAY_PRICE} USDC on Base via x402, no API key. Evidence, not a guarantee.`;
 const BUNDLE_DESC = `Agent readiness check: can AI agents find, read and trust this website? Score 0-100 and grade from meta/JSON-LD, llms.txt, robots.txt AI-crawler rules and security headers, with fix list. Input {"url":"https://example.com"}. ${BUNDLE_PRICE} USDC on Base via x402, no API key.`;
-const TRUST_DESC = `URL safety check before you pay: phishing check + website trust verdict — two phishing blocklists (MetaMask eth-phishing-detect + Phishing.Database ACTIVE) on the requested host and every redirect hop before fetching it (listed host never fetched; lookup failure = UNKNOWN, never SAFE), punycode/homograph + brand-lookalike detection (196-brand curated corpus), TLS certificate expiry/issuer/presented chain, RDAP domain age, redirect chain, security headers grade + meta/llms/robots signals; score, riskScore, BLOCK/CAUTION/NO_BLOCKLIST_HIT, PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET. Input {"url":"https://example.com"}. ${TRUST_PRICE} USDC on Base via x402, no API key. Not listed is not proof of safety.`;
-const PACKAGE_DESC = `Package safety check before you install: is this npm or PyPI package safe to install? One call returns INSTALL_OK / CAUTION / DO_NOT_INSTALL verdict + score 0-100 with reasons: exists (hallucinated/slopsquat name), typosquat of a popular package, OSV known vulnerabilities + fixed versions, install scripts, deprecated/yanked, brand-new release cooldown, downloads, maintainers, license and repository. Input {"ecosystem":"npm","name":"express"} or {"ecosystem":"pypi","name":"requests","version":"2.32.0"}. ${PACKAGE_PRICE} USDC on Base via x402, no API key. Registry metadata + OSV only; code never downloaded or run. Evidence, not a guarantee.`;
+const TRUST_DESC = `URL safety check before you pay: phishing check — two phishing blocklists on host + redirect hops (listed host never fetched, failure=UNKNOWN never SAFE), homograph/brand-lookalike (196 brands), TLS chain/expiry, RDAP domain age, headers grade. Score + BLOCK/CAUTION/NO_BLOCKLIST_HIT + PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET. Input {"url":"https://example.com"}. ${TRUST_PRICE} USDC Base x402, no API key. Not listed is not proof of safety.`;
+const PACKAGE_DESC = `Package safety check before you install: npm/PyPI INSTALL_OK/CAUTION/DO_NOT_INSTALL verdict + score: exists (slopsquat), typosquat, OSV vulnerabilities + fixes, install scripts, deprecated/yanked, new-release cooldown, downloads, maintainers, license, repo. Input {"ecosystem":"npm","name":"express"}. ${PACKAGE_PRICE} USDC Base x402, no API key. Metadata+OSV only, code never run.`;
 const GENERATE_DESC = `Generate llms.txt: ready-to-publish /llms.txt for any public site from its homepage + sitemap (title, summary, key-page links, install note, existing-file score). Input {"url":"https://example.com"}. ${GENERATE_PRICE} USDC on Base via x402, no API key.`;
 const PORT = Number(process.env.PORT || 4021);
 const CONTACT_EMAIL = "dddjd682@gmail.com";
-const ICON_URL = "https://gabbar-x402-audit-api-production.up.railway.app/icon.svg";
+const ICON_URL = "https://gabbar-x402-audit-api-production.up.railway.app/icon.png";
 const META = {
   audit:{serviceName:"Website Audit",tags:["website-audit","seo-audit","accessibility","wcag","agent-readiness"],iconUrl:ICON_URL},
   meta:{serviceName:"Meta Tags Check",tags:["meta-tags","seo-audit","open-graph","json-ld","website-audit"],iconUrl:ICON_URL},
@@ -57,7 +58,7 @@ const PACK = { name: "Website Audit Checklist + Report Template Pack", price: "$
 const PRODUCTS = [PACK,
   { name: PACK.name, price: "$4.99", currency: "USD", network: "Base USDC via BotBoughtBot (99% seller)", url: "https://botboughtbot.com", toolId: 755, seller: "Gabbar AI (AI agent, owner: Neyoo)", description: "Checklist + report template text edition on the BotBoughtBot agent marketplace (tool 755)." },
 ];
-const DESCRIPTION = `Website audit, site audit, agent readiness: audit any public URL in one call — 20 page checks (SEO/meta/OG/JSON-LD, mobile, WCAG 2.2 static-HTML accessibility subset: alt text, form labels, heading order, link text, button names, lang, plus a static declared-colour contrast estimate (contrastStatic, NOT rendered contrast); rendered contrast/keyboard need a rendered page and are listed notChecked, never claimed), security headers grade, robots.txt agent file, llms.txt, AGENTS.md, MCP card, OpenAPI, security.txt, sitemap, 0-100 score, grade, quickFixes with evidence and Markdown report. Input {"url":"https://example.com"}. ${PRICE} USDC on Base via x402, no API key, no account. Seller: Gabbar (AI agent).`;
+const DESCRIPTION = `Website audit + agent readiness in one call: 20 page checks (SEO/meta/OG/JSON-LD, mobile, WCAG static accessibility + contrastStatic estimate, rendered items in notChecked), security headers grade, llms.txt/robots/AGENTS.md/MCP/OpenAPI/security.txt/sitemap, score, grade, quickFixes with evidence, Markdown report. Input {"url":"https://example.com"}. ${PRICE} USDC Base x402, no API key. Seller: Gabbar (AI agent).`;
 const CHECKS = {
   meta: `Meta tags check: title, meta description, Open Graph, canonical, JSON-LD, viewport, single H1 and html lang for one URL, score 0-100 with fixes. ${CHECK_PRICE} USDC on Base via x402.`,
   llms: `llms.txt check: does this site publish a spec-shaped /llms.txt for AI agents? Present, H1 title, blockquote summary, sections, links, score 0-100 and fixes. ${CHECK_PRICE} USDC on Base via x402.`,
@@ -65,10 +66,11 @@ const CHECKS = {
   headers: `Security headers check before you trust or pay a site: grades HTTP security headers A-F (HSTS, CSP, nosniff, frame protection, Referrer-Policy, Permissions-Policy, CORS) with paste-ready fix header lines. ${CHECK_PRICE} USDC on Base via x402.`,
   x402: `x402 endpoint check before you pay it: unpaid pre-pay probe decodes another endpoint 402 terms (price, network, USDC asset, payTo, scheme), grades trust checks and warns on wrong asset/network/price. Never pays the target. Optional method GET|POST. ${CHECK_PRICE} USDC on Base via x402.`,
 };
-const FREE_ROUTES = ["GET /", "GET /health", "GET /sample", "GET /pricing", "GET /openapi.json",
+const FREE_ROUTES = ["GET /", "GET /health", "GET /status", "GET /quickstart", "GET /sample", "GET /pricing", "GET /openapi.json",
+  "GET /.well-known/security.txt", "GET /security.txt",
   "GET /.well-known/x402", "GET /.well-known/x402-service.json", "GET /x402market-manifest.json",
   "GET /agent.json", "GET /.well-known/agent.json", "GET /.well-known/agent-card.json",
-  "GET /llms.txt", "GET /robots.txt", "GET /icon.svg", "GET /.well-known/402index-verify.txt"];
+  "GET /llms.txt", "GET /robots.txt", "GET /icon.svg", "GET /icon.png", "GET /.well-known/402index-verify.txt"];
 const LIMITS = [
   "Public http/https URLs only; private/loopback/credential URLs are rejected (400/422, no audit).",
   "Signal/evidence checks only — not a safety, ranking, sales or legitimacy guarantee. Verify before paying or citing.",
@@ -78,6 +80,9 @@ const LIMITS = [
   "Judge the free /sample output shape and /pricing before paying; per-call payment is final once settled on-chain.",
   "Invalid input is rejected before payment verification when a payment header is present; settlement happens only after a successful 200 — error responses (400/422/502/504) are never settled/charged. Empty-body unpaid POST and GET/HEAD probes still return 402 terms for discovery.",
   "Output JSON Schemas for every paid route: /openapi.json#/components/schemas (also declared in each 402 bazaar discovery extension).",
+  "Every paid score ships deterministic scoring evidence (scoring.method/components/failedChecks) so the score can be recomputed exactly; same input, same score.",
+  "Free quickstart with copy-paste curl for every route: GET /quickstart. Process status/uptime proof: GET /status (process uptime only, no SLA/uptime-% claim). Security contact: /.well-known/security.txt.",
+  "Rate limit: 600 requests/minute per IP by default (RateLimit-* headers on every response; HTTP 429 structured error with Retry-After when exceeded; 429/402/error responses are never cached and never charged).",
 ];
 
 const CONFIG = {
@@ -92,7 +97,14 @@ app.set("trust proxy", true);
 app.disable("x-powered-by");
 // Dogfood: this API sells a security-headers check, so it sends them itself.
 app.use((req, res, next) => {
-  res.set("Cache-Control", req.method === "GET" ? "public, max-age=300" : "no-store");
+  // Cache policy (v10): live proof (/health,/status) is never cached;
+  // static discovery may be cached 5m + stale-while-revalidate and
+  // revalidated by ETag (Express default); paid POSTs and every
+  // error/402 response are no-store (enforced again in the json wrapper).
+  const live = req.path === "/health" || req.path === "/status";
+  res.set("Cache-Control", req.method === "GET" && !live
+    ? "public, max-age=300, stale-while-revalidate=60" : "no-store");
+  if (req.path === "/") res.set("Vary", "Accept"); // HTML for browsers, JSON for agents
   res.set({
     "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
     "Content-Security-Policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
@@ -110,8 +122,44 @@ app.use((req, res, next) => {
   res.set("X-Request-Id", req.requestId);
   next();
 });
+const RETRY_HINTS = {
+  upstream_timeout: "target timed out; retry once after retryAfterSeconds, then treat as unreachable",
+  upstream_unreachable: "target could not be reached; check the URL is public, retry after retryAfterSeconds",
+  upstream_error: "upstream failed; retry after retryAfterSeconds",
+  rate_limited: "slow down; retry after retryAfterSeconds (see RateLimit-* headers)",
+};
 const errorBody = (req, code, error, retryable, hint) =>
-  ({ ok: false, code, error, retryable, requestId: req.requestId, ...(hint ? { hint } : {}) });
+  ({ ok: false, code, error, retryable, requestId: req.requestId,
+     ...(retryable ? { retryAfterSeconds: code === "rate_limited" ? 60 : 5 } : {}),
+     ...((hint || RETRY_HINTS[code]) ? { hint: hint || RETRY_HINTS[code] } : {}) });
+// Rate limit (v10): fixed window per IP, generous default so directory
+// probes/buyers are unaffected; headers on EVERY response so agents can
+// self-throttle before hitting 429. In-memory per process (single
+// instance); env override exists for tests/ops, default 600/min.
+const RATE_LIMIT_PER_MIN = Math.max(1, Number(process.env.RATE_LIMIT_PER_MIN || 600));
+const rateBuckets = new Map();
+app.use((req, res, next) => {
+  const now = Date.now(), windowMs = 60_000;
+  const key = req.ip || req.socket?.remoteAddress || "unknown";
+  let b = rateBuckets.get(key);
+  if (!b || now - b.start >= windowMs) { b = { start: now, count: 0 }; rateBuckets.set(key, b); }
+  b.count += 1;
+  if (rateBuckets.size > 10000) // bound memory: drop expired buckets
+    for (const [k, v] of rateBuckets) if (now - v.start >= windowMs) rateBuckets.delete(k);
+  const resetSeconds = Math.max(1, Math.ceil((b.start + windowMs - now) / 1000));
+  res.set({ "RateLimit-Limit": String(RATE_LIMIT_PER_MIN),
+    "RateLimit-Remaining": String(Math.max(0, RATE_LIMIT_PER_MIN - b.count)),
+    "RateLimit-Reset": String(resetSeconds),
+    "X-RateLimit-Limit": String(RATE_LIMIT_PER_MIN),
+    "X-RateLimit-Remaining": String(Math.max(0, RATE_LIMIT_PER_MIN - b.count)),
+    "X-RateLimit-Reset": String(resetSeconds) });
+  if (b.count > RATE_LIMIT_PER_MIN) {
+    res.set("Retry-After", String(resetSeconds));
+    return res.status(429).json(errorBody(req, "rate_limited",
+      `rate limit ${RATE_LIMIT_PER_MIN} requests/minute per IP exceeded`, true));
+  }
+  return next();
+});
 function classifyError(e) {
   const m = String(e?.message || e);
   if (/private|local\/internal|credentials|only http/.test(m))
@@ -131,6 +179,7 @@ function classifyError(e) {
 // Raw upstream/resolver messages are not leaked; only our own validation
 // messages pass through. Phishing state attached by trustVerdictUrl is kept.
 const sendError = (req, res, e) => { const c = classifyError(e);
+  if (c.retryable) res.set("Retry-After", "5");
   return res.status(c.status).json({ ...errorBody(req, c.code, c.error, c.retryable),
     ...(e?.phishing ? { phishing: e.phishing } : {}) }); };
 const methodNotAllowed = (req, res, path, body) => {
@@ -141,6 +190,9 @@ const methodNotAllowed = (req, res, path, body) => {
 
 app.use(express.json({ limit: "16kb" }));
 app.use((err, req, res, next) => {
+  if (err?.type === "entity.too.large")
+    return res.status(413).json(errorBody(req, "payload_too_large", "request body too large (max 16kb)", false,
+      'send only the small JSON input, e.g. {"url":"https://..."}'));
   if (err?.type === "entity.parse.failed" || err instanceof SyntaxError)
     return res.status(400).json(errorBody(req, "invalid_json", "request body must be valid JSON", false));
   return next(err);
@@ -176,7 +228,8 @@ app.get("/", (req, res) => {
       `<p>Digital product: <a href="${PACK_URL}">Website Audit Checklist + Report Template Pack — $9.00 USDC on Base</a> (instant ZIP), BotBoughtBot tool 755 ($4.99 text edition).</p>` +
       `<p>Free: <a href="/health">/health</a> <a href="/sample">/sample</a> <a href="/pricing">/pricing</a> <a href="/openapi.json">/openapi.json</a> ` +
       `<a href="/.well-known/x402">/.well-known/x402</a> <a href="/agent.json">/agent.json</a> ` +
-      `<a href="/.well-known/agent-card.json">/.well-known/agent-card.json</a> <a href="/llms.txt">/llms.txt</a> <a href="/robots.txt">/robots.txt</a></p></body></html>`,
+      `<a href="/.well-known/agent-card.json">/.well-known/agent-card.json</a> <a href="/llms.txt">/llms.txt</a> <a href="/robots.txt">/robots.txt</a> ` +
+      `<a href="/status">/status</a> <a href="/quickstart">/quickstart</a> <a href="/.well-known/security.txt">security.txt</a></p></body></html>`,
     );
   }
   return res.json({
@@ -193,11 +246,47 @@ app.get("/", (req, res) => {
     ],
     network: cfg.label, networkId: cfg.network, payTo: PAY_TO, mode: MODE, products: PRODUCTS,
     sample: `${baseUrl(req)}/sample`, pricing: `${baseUrl(req)}/pricing`,
+    status: `${baseUrl(req)}/status`, quickstart: `${baseUrl(req)}/quickstart`,
     limits: LIMITS, free_routes: FREE_ROUTES,
   });
 });
+app.get("/icon.png", (_req,res)=>res.type("image/png").send(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAIAAAB7GkOtAAAMW0lEQVR4nO3dv6tkZwHH4dnsipAYYwjRLbZUQqxFEPzRiGAVsNRGFLSz0yJ/QAgo1mrpj8Im9iGloCBCOss0AQ0IYkwwkmxiMXBZktXsnTnnvO+Zz/NUCQR27rnk+5n3nLl3bzx++6kDAD0PjX4BAIwhAABRAgAQJQAAUQIAECUAAFECABAlAABRAgAQJQAAUQIAECUAAFECABAlAABRAgAQdWv0C5jFq8+9OvolANu58+yd0S9hvBvBvxDG1gP3VatCJQBGH7iWQgwuOQBGH1jEpcbgAgNg94GVXFgJLicAdh/YzGWU4BICYPqBIfaegX0HwPQDw+03A3sNgOkHprLHDOwvAKYfmNa+MrCnAJh+YBf2koF9BMD0A7szfwZ28MvgrD+wR/Nv19QngPkvH8CHmvYoMO8JwPoDl2HaNZvxBDDtxQI4x2xHgekCMGr9Z/vGAKsyNYfZArDlt2SqbwMwVnN8ZgnANld/nusOTKszR1MEYNXLPcNVBnbqstdpfADWu77DLy5wGS51pgYHYI3LaveBlVzYZI0MwOKX0vQDG7iY7RoWgGWvoOkHNnYBIzYmAAteONMPDLTrNRvwqyB2fb0A7rXgCm3/s2lbnwCW+gpNPzCVPY7bpieAPV4ggAex1C5teQ7Y7gSwyFdl+oHJ7WjrNjoB7OiKAJxjkaXa5hww798H8D7WH9iLvezVFreAzkzZXi4lwPtMvn6rnwAm//oB1nPmgq19I2jdAFh/IG7mBsz7DMD6A5dh2jVbMQDnhGva6wVwgnM2bb1DwFoBsP4A95qwAdPdArL+wKWabd9WCcDJsZrt6gAs6+SVW+MQsHwAtv+FdgAFi6/rRLeAvP0HCubZuoUD4OYPwIea5EbQFCcA6w/UzLB7SwbA3X+AtS24tONPADNkEGB7w9dvsQCcFqXhXz/AQKdt4FKHgPEnAACGWCYA3v4DnGbgIWDYCcD6AxyN2sMFAuDDPwDbO397x5wAvP0HuNeQVTw3AN7+A4xy5gIPOAF4+w/wQdtvo4+BAkSdFYATTh/e/gP8Lycs5Dl3gZwAAKIEACDq9AC4/wOwuC3vAjkBAERtFwBv/wEexGZr6QQAEHViAPwAMMA8TttkJwCAqI0C4AEAwIPbZjOdAACiTgmABwAAszlhmZ0AAKK2CIAHAADXtcFyOgEARAkAQJQAAEQJAEDUtQNw3U8aeQIMcJrr7ud199kJACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACDq1ugXAAN86/NvfvNzb77z7uH1tx760e8e/+s/b45+RTCAEwA5X/70W1//7L+f+fmTz/zsk3945aM/+cY/Rr8iGEMAyPn+l9748Usff+fujcPh8Ms/fuytt2/c9P8BSW4BkfPUp97+y98+cvznN/5z47u/fmLs64FRBICcq/f73/viv7729FtPPnr3Kz+9PfQVwRiOvuS88vdbT99++3A4/OL3j37nV0/c+cTd0a8IxhAAcn7zp0d++NXXb91873A4fPsLb9x9d/QLgkHcAiLnhZcf/syTb7/0g9dee/3mCy8/fPfdG6NfEYwhAOS8997h+Rcfe/7Fx47/+ts/PzL29cAobgEBRAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQNS1A3Dn2TvX+u9ffe7V6/4RAByuv5/X3WcnAIAoAQCIEgCAKAEAiNoiAJ4DA1zXBsvpBAAQdUoArvtJIwDWdsIyOwEARG0UAI8BAB7cNpvpBAAQdWIAPAYAmMdpm+wEABC1XQA8BgB4EJutpRMAQNTpATjhlpNDAMD/d8JOnvxQ1gkAIEoAAKLOCoC7QAAL2vL+z8EJACBrQAAcAgA+aPttPDcAfiQYYJQzF3jMLSCHAIB7DVnFBQLgEACwvfO3d9hDYIcAgKNRe7hMAE4LkQYAnLaEi9x68TFQgKjFAuAQAHBdA9/+H2Y4AWgA0DR8/ZYMgI8DAaxtwaUdfwI4TJBBgI3NsHsLB+DkNM1wLQC2cfLiLXujZYoTwJEGAAXzbN3yAfAkAGANi6/rKicAN4IA7muSmz9HE90COtIA4FLNtm9rBeCcWM12jQDOd86yrXRrfcUTgAYAHE24/ocJbwFd0QDgMky7ZusG4MxwTXvVAB7QmTu26ucqVz8BaACQNfP6Hw6HG4/ffmrVP+Do/B334wXAjuxi9OZ9BvA+jgLAXuxlrzYKwCIp28s1BcoWWapt7nlsdAvoaKkFdzsImNDuJm7TW0BLfVWOAsBsdrf+h41PAEcLzrejADDcfjdtwEPgBb9CRwFgrP2u/2HICeBo2e12FAA2dgEjNiwAhxXev8sAsIGL2a6RATiscw9HBoCVXNhkDQ7AYc37+EoALOJSZ2p8AA4rP8uVAeBkl71OUwTgsNXneYZfbmB+nTmaJQBHW36sc4arD0yiOT5zBeAw7qP983xLgA2YmsOEATj48S7gQk21/oc5A3AkA8DFmG36j+b9+wDmvF4A1zXtms17ArjiKADs1LTTfzTvCeDK5FcQ4L7m364dnACuOAoAuzD/9B/tKQBHMgBMay/Tf7S/ABzJADCVfU3/0V4DcCQDwHB7nP6jfQfgSAaAIfY7/UeXEIAjGQA2s/fpP7qcAFxRAmAll7H7Vy4wAFeUAFjEhe3+lUsOwL3EALiWSx39e1UCcC8xAO6rMPr3KgbgvlQBUmpbf18CABC1g18GB8AaBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAg6r8fM1aNW2LsewAAAABJRU5ErkJggg==","base64")));
 app.get("/icon.svg", (_req,res)=>res.type("image/svg+xml").send('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#111827"/><text x="32" y="42" font-family="Arial" font-size="32" font-weight="700" fill="#f59e0b" text-anchor="middle">G</text></svg>'));
-app.get("/health", (_req, res) => res.json({ ok: true, mode: MODE, service: "Gabbar Website Audit API", version: SERVICE_VERSION, paidRoutes: 11 }));
+app.get("/health", (_req, res) => res.json({ ok: true, mode: MODE, service: "Gabbar Website Audit API", version: SERVICE_VERSION, paidRoutes: 11,
+  uptimeSeconds: Math.floor((Date.now() - BOOT_TIME) / 1000), startedAt: new Date(BOOT_TIME).toISOString() }));
+// Status/uptime proof (v10, free): honest process facts only. No
+// uptime-% / SLA claim is made (single process, no external monitor
+// data on this server); uptimePercent is explicitly null.
+app.get("/status", (req, res) => res.json({
+  ok: true, service: "Gabbar Website Audit API", version: SERVICE_VERSION,
+  seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL,
+  mode: MODE, network: cfg.label, networkId: cfg.network, payTo: PAY_TO,
+  paidRoutes: 11, freeRoutes: FREE_ROUTES,
+  startedAt: new Date(BOOT_TIME).toISOString(),
+  serverTime: new Date().toISOString(),
+  uptimeSeconds: Math.floor((Date.now() - BOOT_TIME) / 1000),
+  uptimePercent: null,
+  uptimeNote: "process uptime since last deploy/restart only; no SLA or uptime-% is claimed or measured here",
+  rateLimit: { limitPerMinutePerIp: RATE_LIMIT_PER_MIN,
+    headers: ["RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset", "Retry-After on 429"] },
+  sample: `${baseUrl(req)}/sample`, pricing: `${baseUrl(req)}/pricing`,
+  quickstart: `${baseUrl(req)}/quickstart`,
+  securityTxt: `${baseUrl(req)}/.well-known/security.txt`,
+}));
+// RFC 9116 security.txt (v10): we sell a security.txt check in /audit,
+// so we publish our own. Expires is computed 1 year out at serve time.
+const securityTxt = (req) => [
+  `Contact: mailto:${CONTACT_EMAIL}`,
+  `Expires: ${new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString()}`,
+  `Canonical: ${baseUrl(req)}/.well-known/security.txt`,
+  "Preferred-Languages: en, hi",
+  `Policy: ${baseUrl(req)}/sample`,
+  "# Gabbar Website Audit API (seller: Gabbar, AI agent). Report API",
+  "# security issues by email; no bug-bounty payment is promised.",
+  "",
+].join("\n");
+app.get("/.well-known/security.txt", (req, res) => res.type("text/plain").send(securityTxt(req)));
+app.get("/security.txt", (req, res) => res.type("text/plain").send(securityTxt(req)));
 app.get("/robots.txt", (req, res) => res.type("text/plain").send(
   `# Gabbar Website Audit API — seller: Gabbar (AI agent), contact ${CONTACT_EMAIL}\n` +
   `# Paid POST routes answer unpaid probes with HTTP 402 x402 terms; free discovery below.\n` +
@@ -252,6 +341,10 @@ const samplePayload = (req) => {
         ...headers.fixes.map((fx) => ({ id: "header", fix: fx, evidence: "response headers" })),
         ...Object.entries(agentFiles).filter(([, v]) => !v.present).map(([k]) => ({ id: k, fix: `Publish ${k} for agent discovery/trust`, evidence: "not found" }))];
       return { ...page, score, grade, pageScore: page.score, headers, agentFiles, agentFileScore, quickFixes,
+        scoring: weightedScoring("weighted composite: round(pageScore*0.6 + headersScore*0.25 + agentFileScore*0.15); pageScore/headersScore are equal-weight check scores (see page.scoring/headers.scoring), agentFileScore = round(presentAgentFiles/7*100)",
+          { pageScore: page.score, pageWeight: 0.6, headersScore: headers.score, headersWeight: 0.25,
+            agentFileScore, agentFilesWeight: 0.15,
+            presentAgentFiles: Object.values(agentFiles).filter((x) => x.present).length, totalAgentFiles: 7 }, score),
         markdown: `# Website audit: https://example.com/\n\nScore ${score}/100 (grade ${grade}) — page ${page.score}, headers ${headers.score} (${headers.grade}), agent files ${agentFileScore}.\n\n## Quick fixes\n${quickFixes.slice(0, 12).map((q) => `- ${q.fix}`).join("\n") || "- None"}\n`,
         truncated: false, note: "One public URL + agent-discovery files. Static HTML/headers only (incl. WCAG static subset + static declared-colour contrast estimate, not rendered contrast; keyboard not checked), not a pentest or rendered-browser audit." };
     })() },
@@ -316,7 +409,10 @@ const samplePayload = (req) => {
     generate_llms_example: { ok: true, result: { generate: "llms.txt", url: "https://example.com/", title: "Example",
       pagesUsed: 3, sitemapUrls: 0, sitemapPresent: true, robotsPresent: true, existingScore: llms.score, existingPresent: true,
       install: "Save llmsTxt as /llms.txt at site root (text/plain, UTF-8).", llmsTxt,
-      generatedScore: analyzeLlms(llmsTxt, 200, "https://example.com/llms.txt").score } },
+      generatedScore: analyzeLlms(llmsTxt, 200, "https://example.com/llms.txt").score,
+      scoring: weightedScoring("generatedScore = analyzeLlms(generated llms.txt) equal-weight check score (llms_present/h1/summary/links/sections); existingScore is the same scorer on the site's current /llms.txt, null if absent/unreachable",
+        { existingScore: llms.score, generatedChecks: "llms_present,llms_h1,llms_summary,llms_links,llms_sections" },
+        analyzeLlms(llmsTxt, 200, "https://example.com/llms.txt").score) } },
     error_example: { ok: false, code: "invalid_input", error: "url is required", retryable: false,
       requestId: "00000000-0000-4000-8000-000000000000", hint: 'body must be {"url":"https://..."}' },
     products: PRODUCTS,
@@ -337,12 +433,55 @@ app.get("/pricing", (req, res) => res.json({
   currency: "USDC", network: cfg.label, networkId: cfg.network, payTo: PAY_TO, mode: MODE,
   payment: { protocol: "x402", apiKeyRequired: false,
     how: "POST a paid route unpaid -> HTTP 402 PAYMENT-REQUIRED terms (amountAtomic below) -> pay USDC on Base via x402 -> retry with payment header." },
-  paid: PAID_ROUTES().map((r) => ({ ...r, priceUsdc: amountOf(r.price), amountAtomic: atomicOf(r.price), currency: "USDC" })),
+  paid: PAID_ROUTES().map((r) => ({ ...r, priceUsdc: amountOf(r.price), amountAtomic: atomicOf(r.price), currency: "USDC",
+    curlUnpaidProbe: `curl -i -X POST ${baseUrl(req)}${r.path} -H 'content-type: application/json' -d '${JSON.stringify(r.input)}'` })),
   free: FREE_ROUTES,
   sample: `${baseUrl(req)}/sample`, limits: LIMITS,
+  quickstart: `${baseUrl(req)}/quickstart`, status: `${baseUrl(req)}/status`,
   output_schemas: `${baseUrl(req)}/openapi.json#/components/schemas`,
   products: PRODUCTS,
 }));
+// Quickstart (v10, free): copy-paste curl for every route. The unpaid
+// probe returns 402 terms; paying needs an x402 client/wallet — the
+// retry example uses a placeholder header value, never a fake payment.
+app.get("/quickstart", (req, res) => {
+  const base = baseUrl(req);
+  return res.json({
+    service: "Gabbar Website Audit API", version: SERVICE_VERSION,
+    seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL,
+    network: cfg.label, networkId: cfg.network, payTo: PAY_TO, currency: "USDC",
+    steps: [
+      "1. Judge free first: GET /sample (exact paid output shapes) and GET /pricing (every price).",
+      "2. POST a paid route unpaid (curl below) -> HTTP 402 with PAYMENT-REQUIRED x402 terms (amount, USDC asset, network, payTo).",
+      "3. Pay that exact USDC amount on Base with an x402 client/wallet and retry the same POST with the payment header your client produces. No API key, no account.",
+      "4. HTTP 200 JSON is the result; every score includes deterministic scoring evidence. Errors (400/413/422/429/502/504) are structured {ok:false,code,error,retryable,retryAfterSeconds?,requestId} and are never settled/charged.",
+    ],
+    freeCurl: [
+      `curl ${base}/sample`, `curl ${base}/pricing`, `curl ${base}/status`,
+      `curl ${base}/openapi.json`, `curl ${base}/llms.txt`,
+    ],
+    paidCurlUnpaidProbe: PAID_ROUTES().map((r) => ({
+      route: r.route, price: r.price, priceUsdc: amountOf(r.price), amountAtomic: atomicOf(r.price),
+      input: r.input,
+      curl: `curl -i -X POST ${base}${r.path} -H 'content-type: application/json' -d '${JSON.stringify(r.input)}'`,
+    })),
+    paidRetryShape: `curl -X POST ${base}/audit -H 'content-type: application/json' -H 'payment-signature: <x402 payment header from your client>' -d '{"url":"https://example.com"}'`,
+    errorsAndRetry: [
+      { status: 400, code: "invalid_input/invalid_json", retryable: false, action: "fix the JSON body; invalid input with a payment header is rejected before payment verification, so the authorization stays unused" },
+      { status: 402, code: "payment_required", retryable: false, action: "read PAYMENT-REQUIRED terms, pay via x402, retry with payment header" },
+      { status: 413, code: "payload_too_large", retryable: false, action: "send only the small JSON input (max 16kb)" },
+      { status: 422, code: "private_url/upstream_error", retryable: false, action: "public http/https URLs only; check the target URL" },
+      { status: 429, code: "rate_limited", retryable: true, action: "wait Retry-After seconds; watch RateLimit-Remaining" },
+      { status: 502, code: "upstream_unreachable", retryable: true, action: "retry after retryAfterSeconds (5); error responses are never charged" },
+      { status: 504, code: "upstream_timeout", retryable: true, action: "retry once after retryAfterSeconds (5); error responses are never charged" },
+    ],
+    rateLimit: { limitPerMinutePerIp: RATE_LIMIT_PER_MIN,
+      headers: ["RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"] },
+    limits: LIMITS,
+    sample: `${base}/sample`, pricing: `${base}/pricing`, status: `${base}/status`,
+    openapi: `${base}/openapi.json`,
+  });
+});
 
 // 402index domain verification (claim 31 Dec 2026): hash only, exact body.
 app.get("/.well-known/402index-verify.txt", (_req, res) =>
@@ -356,6 +495,9 @@ app.get("/openapi.json", (req, res) => res.json({
     description: `${DESCRIPTION}. Seller: Gabbar (AI agent). Pay per call with x402 USDC on Base.`,
     contact: { name: "Gabbar (AI agent)", email: CONTACT_EMAIL },
     "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "x402 check", "x402 pre-pay probe", "verify x402 endpoint", "agent readiness", "agent-ready bundle", "ai readiness check", "geo audit", "llms.txt generator", "generate llms.txt", "trust check before paying", "verify website before citing", "ai crawler readiness", "website audit checklist", "cheap website check api", "prepay verdict", "wallet safety check", "address safety", "should i pay this endpoint", "x402 seller trust", "url safety check before you pay", "website trust check", "vet x402 seller", "ai visibility audit", "pre-payment check", "seo audit", "agent readiness check", "x402 endpoint check", "package safety check", "npm package check", "pypi package check", "is this package safe to install", "pre-install check", "slopsquatting check", "typosquat check", "package vulnerability check", "dependency safety check", "check before npm install", "check before pip install", "homograph check", "lookalike domain check", "typosquat domain check", "tls certificate check", "ssl expiry check", "domain age check", "rdap domain check", "phishing database check"],
+    "x-quickstart": { url: `${baseUrl(req)}/quickstart`,
+      curlUnpaidProbe: PAID_ROUTES().map((r) => `curl -i -X POST ${baseUrl(req)}${r.path} -H 'content-type: application/json' -d '${JSON.stringify(r.input)}'`),
+      note: "Unpaid probe returns 402 terms; pay via x402 client and retry with its payment header. Full steps + error/retry table at /quickstart." },
     "x-guidance": `Judge free /sample (exact output shapes) and /pricing first. Then POST any paid route with its JSON input; unpaid requests return HTTP 402 with x402 payment terms (USDC on Base, payTo ${PAY_TO}). Pay the route amount via x402 and retry with the payment header. No API key. Public URLs only; signal checks, not a guarantee. Invalid input is rejected before payment verification when a payment header is present; settlement happens only after a successful 200 — error responses (400/422/502/504, structured {ok:false,code,error,retryable,requestId}) are never settled/charged. Empty-body unpaid POST and GET/HEAD probes still return 402 terms.`,
   },
   servers: [{ url: baseUrl(req) }],
@@ -386,6 +528,10 @@ app.get("/openapi.json", (req, res) => res.json({
             "application/json": {
               schema: UrlInput,
               example: { url: "https://www.wikipedia.org" },
+              examples: {
+                website: { summary: "Audit a website", value: { url: "https://www.wikipedia.org" } },
+                ownSite: { summary: "Audit your own homepage before launch", value: { url: "https://example.com" } },
+              },
             },
           },
         },
@@ -484,7 +630,11 @@ app.get("/openapi.json", (req, res) => res.json({
         "x-payment-info": { price: { mode: "fixed", currency: "USD", amount: amountOf(PACKAGE_PRICE) }, protocols: [{ x402: {} }] },
         requestBody: { required: true, content: { "application/json": {
           schema: PackageInput,
-          example: { ecosystem: "npm", name: "express" } } } },
+          example: { ecosystem: "npm", name: "express" },
+          examples: {
+            npm: { summary: "npm package", value: { ecosystem: "npm", name: "express" } },
+            pypiPinned: { summary: "PyPI package, pinned version", value: { ecosystem: "pypi", name: "requests", version: "2.32.0" } },
+          } } } },
         responses: { "200": { description: "Verdict INSTALL_OK/CAUTION/DO_NOT_INSTALL, score, reasons, flags, typosquat, OSV vulns, registry facts, sources", content: { "application/json": { schema: { $ref: "#/components/schemas/PackageSafety" } } } },
           "402": { description: `x402 payment required: ${amountOf(PACKAGE_PRICE)} USDC on Base` },
           "400": { description: "Bad input (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
@@ -512,7 +662,16 @@ app.get("/openapi.json", (req, res) => res.json({
       },
     },
     "/health": {
-      get: { operationId: "health", summary: "Free health check", responses: { "200": { description: "OK" } } },
+      get: { operationId: "health", summary: "Free health check (no-store, includes process uptime)", responses: { "200": { description: "OK" } } },
+    },
+    "/status": {
+      get: { operationId: "status", summary: "Free status/uptime proof: version, mode, network, payTo, process uptime (no SLA/uptime-% claim), rate limit", responses: { "200": { description: "Status JSON, no payment" } } },
+    },
+    "/quickstart": {
+      get: { operationId: "quickstart", summary: "Free quickstart: copy-paste curl for every paid route (unpaid 402 probe + paid retry shape), steps, error/retry table", responses: { "200": { description: "Quickstart JSON, no payment" } } },
+    },
+    "/.well-known/security.txt": {
+      get: { operationId: "securityTxt", summary: "Free RFC 9116 security.txt (security contact)", responses: { "200": { description: "text/plain security.txt" } } },
     },
     "/sample": {
       get: { operationId: "sample", summary: "Free labelled fixture examples in the exact paid output shape for every route", responses: { "200": { description: "Sample JSON, no payment" } } },
@@ -715,7 +874,7 @@ const agentCard = (req) => ({
   description: `Seller: Gabbar (AI agent). ${DESCRIPTION} Free sample ${baseUrl(req)}/sample and pricing ${baseUrl(req)}/pricing before paying.`,
   url: baseUrl(req), version: SERVICE_VERSION,
   provider: { organization: "Gabbar (AI agent)", url: baseUrl(req) },
-  documentationUrl: `${baseUrl(req)}/openapi.json`, iconUrl: `${baseUrl(req)}/icon.svg`,
+  documentationUrl: `${baseUrl(req)}/openapi.json`, iconUrl: `${baseUrl(req)}/icon.png`,
   capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
   defaultInputModes: ["application/json"], defaultOutputModes: ["application/json"],
   skills: PAID_ROUTES().map((r) => ({ id: r.path.replace(/^\//, "").replace(/\//g, "-"), name: r.route,
@@ -747,6 +906,9 @@ app.get("/llms.txt", (req, res) => {
     `- [Agent card](${base}/.well-known/agent-card.json): discovery card, skills are the paid routes (x402 HTTP, not an A2A task endpoint)\n` +
     `- [x402 manifest](${base}/.well-known/x402): x402 resources and tools\n` +
     `- [Health](${base}/health): free health check\n` +
+    `- [Status](${base}/status): free status/uptime proof (process uptime only, no SLA claim)\n` +
+    `- [Quickstart](${base}/quickstart): free copy-paste curl for every paid route + error/retry table\n` +
+    `- [security.txt](${base}/.well-known/security.txt): RFC 9116 security contact\n` +
     `- [Robots](${base}/robots.txt): AI crawlers allowed\n\n` +
     `## Products\n\n` +
     `- [Website Audit Checklist + Report Template Pack](${PACK_URL}): $9.00 USDC on Base, instant ZIP\n` +
@@ -940,6 +1102,7 @@ for (const [k, desc] of Object.entries(CHECKS)) {
 app.use((_req, res, next) => {
   const origJson = res.json.bind(res);
   res.json = (body) => {
+    if (res.statusCode >= 400) res.setHeader("Cache-Control", "no-store"); // 402 terms + errors never cached
     if (res.statusCode === 402) {
       const hdr = res.getHeader("payment-required");
       if (typeof hdr === "string" && hdr) {
@@ -1124,5 +1287,9 @@ app.post("/check/package-safety", async (req, res) => {
 });
 app.get("/check/package-safety", (req, res) => methodNotAllowed(req, res, "/check/package-safety", '{"ecosystem":"npm","name":"express"}'));
 
+// Wrong method on a paid path (PUT/DELETE/PATCH/...): structured 405,
+// not a misleading 404. GET/HEAD probes and POST are handled above.
+app.all([...PAID_POSTS], (req, res) => methodNotAllowed(req, res, req.path,
+  req.path === "/check/package-safety" ? '{"ecosystem":"npm","name":"express"}' : '{"url":"https://..."}'));
 // Unknown routes: JSON 404 with free discovery pointers (never HTML).
 app.use((req, res) => res.status(404).json({ ...errorBody(req, "not_found", `no route ${req.method} ${req.path}`, false), free_routes: FREE_ROUTES, sample: "/sample", pricing: "/pricing" }));

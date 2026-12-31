@@ -2,7 +2,9 @@
 // Used by: OpenAPI components, bazaar discovery output.schema, x402
 // manifest inputSchema/outputSchema. Shapes verified against the real
 // analyzers in audit.mjs (v8: two blocklists + lookalike/TLS/domain-age;
-// v9: 196-brand corpus, TLS presented chain, static contrast estimate)
+// v9: 196-brand corpus, TLS presented chain, static contrast estimate;
+// v10: deterministic scoring evidence on every paid result, retry
+// guidance + rate_limited/payload_too_large error codes)
 // and the /sample fixture examples (test.mjs validates both).
 // Result objects keep additionalProperties open (forward-compatible:
 // new fields may be added without breaking buyers). Input schemas
@@ -14,6 +16,13 @@
 export const CheckItem = { type: "object", required: ["id", "pass", "detail"], additionalProperties: true,
   properties: { id: { type: "string" }, pass: { type: "boolean" }, detail: { type: "string" },
     fix: { type: "string" }, wcag: { type: "string" } } };
+// v10: deterministic scoring evidence (formula + inputs, recomputable).
+export const Scoring = { type: "object", required: ["method", "deterministic", "score"],
+  properties: { method: { type: "string" }, deterministic: { const: true },
+    score: { type: "number", minimum: 0, maximum: 100 },
+    totalChecks: { type: "integer" }, passedChecks: { type: "integer" },
+    failedChecks: { type: "array", items: { type: "string" } },
+    pointsPerCheck: { type: "number" }, components: { type: "object" } } };
 export const FixDetail = { type: "object", required: ["id", "fix"],
   properties: { id: { type: "string" }, fix: { type: "string" } } };
 export const QuickFix = { type: "object", required: ["fix"],
@@ -29,15 +38,17 @@ const passedStr = { type: "string", pattern: "^[0-9]+/[0-9]+$" };
 export const ErrorBody = { type: "object", required: ["ok", "code", "error", "retryable", "requestId"],
   properties: { ok: { const: false },
     code: { type: "string", enum: ["invalid_input", "invalid_url", "private_url", "upstream_unreachable",
-      "upstream_timeout", "upstream_error", "method_not_allowed", "not_found", "invalid_json", "internal_error"] },
+      "upstream_timeout", "upstream_error", "method_not_allowed", "not_found", "invalid_json", "internal_error",
+      "rate_limited", "payload_too_large"] },
     error: { type: "string" }, retryable: { type: "boolean" }, requestId: { type: "string" },
+    retryAfterSeconds: { type: "integer", minimum: 0 },
     hint: { type: "string" }, phishing: { type: "object" } } };
 
 const checkBase = { type: "object",
   required: ["check", "url", "status", "score", "passed", "checks", "fixes", "fixDetails"],
   properties: { check: { type: "string" }, url: { type: "string" }, status: { type: "integer" },
     score, passed: passedStr,
-    checks: { type: "array", items: CheckItem }, fixes: strArr,
+    checks: { type: "array", items: CheckItem }, fixes: strArr, scoring: Scoring,
     fixDetails: { type: "array", items: FixDetail },
     present: { type: "boolean" }, title: { type: ["string", "null"] }, grade,
     // robots check: "no robots.txt" is the real value when the file is absent
@@ -57,12 +68,12 @@ export const X402Result = { type: "object",
   properties: { check: { const: "x402" }, url: { type: "string" },
     probeMethod: { type: "string", enum: ["GET", "POST"] }, status: { type: "integer" },
     is402: { type: "boolean" }, score, passed: passedStr, verdict: { type: "string" },
-    terms: x402Terms, checks: { type: "array", items: CheckItem }, warnings: strArr } };
+    terms: x402Terms, checks: { type: "array", items: CheckItem }, scoring: Scoring, warnings: strArr } };
 
 export const AccessibilityResult = { type: "object",
   required: ["standard", "score", "passed", "checks", "notChecked", "note"],
   properties: { standard: { type: "string" }, score, passed: passedStr,
-    checks: { type: "array", items: CheckItem }, notChecked: strArr, note: { type: "string" },
+    checks: { type: "array", items: CheckItem }, scoring: Scoring, notChecked: strArr, note: { type: "string" },
     // v9 static declared-colour estimate; renderedContrastChecked is
     // always false — this is NOT rendered WCAG 1.4.3 contrast.
     contrastStatic: { type: "object",
@@ -82,7 +93,7 @@ export const AuditResult = { type: "object",
     checks: { type: "array", items: CheckItem }, fixes: strArr,
     fixDetails: { type: "array", items: FixDetail },
     quickFixes: { type: "array", items: QuickFix }, markdown: { type: "string" },
-    headers: checkBase, accessibility: AccessibilityResult,
+    headers: checkBase, accessibility: AccessibilityResult, scoring: Scoring,
     agentFiles: { type: "object", additionalProperties: { type: "object",
       required: ["present", "status", "bytes"],
       properties: { present: { type: "boolean" }, status: { type: "integer" }, bytes: { type: "integer" } } } },
@@ -98,7 +109,7 @@ export const AgentReadyResult = { type: "object",
   properties: { check: { const: "agent-ready" }, url: { type: "string" },
     requestedUrl: { type: "string" }, redirectChain: { type: "array", items: redirectHop },
     redirectHops: { type: "integer" }, crossHostRedirect: { type: "boolean" },
-    score, grade, verdict: { type: "string" }, parts, fixes: strArr,
+    score, grade, verdict: { type: "string" }, parts, fixes: strArr, scoring: Scoring,
     quickFixes: { type: "array", items: QuickFix }, markdown: { type: "string" } } };
 
 // Compact on purpose: these schemas ride inside the bazaar 402
@@ -168,7 +179,7 @@ export const TrustResult = { type: "object",
     domainAge: DomainAgeResult,
     // compact (402 header limit): full shapes in /sample + AgentReady schema
     redirects: { type: "object", required: ["hops", "chain", "crossHost", "requestedUrl", "finalUrl"] },
-    reasons: strArr,
+    reasons: strArr, scoring: Scoring,
     parts: { anyOf: [{ type: "object", required: ["meta", "llms", "robots", "headers"] },
       { type: "null" }] }, // null when a listed host is never fetched
     fixes: strArr, note: { type: "string" } } };
@@ -182,7 +193,7 @@ export const PrepayResult = { type: "object",
       properties: { address: { type: ["string", "null"] }, chain: { type: "string" },
         eth: { type: ["number", "null"] }, usdc: { type: ["number", "null"] },
         txCount: { type: ["integer", "null"] }, isContract: { type: ["boolean", "null"] } } },
-    x402Checks: { type: "array", items: CheckItem }, warnings: strArr, note: { type: "string" } } };
+    x402Checks: { type: "array", items: CheckItem }, warnings: strArr, scoring: Scoring, note: { type: "string" } } };
 
 export const PackageResult = { type: "object",
   required: ["check", "ecosystem", "name", "version", "latestVersion", "exists", "score", "verdict",
@@ -211,7 +222,7 @@ export const PackageResult = { type: "object",
         maintainers: { type: ["number", "null"] }, license: { type: ["string", "null"] },
         repository: { type: ["string", "null"] }, osvOk: { type: ["boolean", "null"] } } },
     sources: { type: "array", items: { type: "string", pattern: "^https?://" } },
-    note: { type: "string" } } };
+    scoring: Scoring, note: { type: "string" } } };
 
 export const GenerateResult = { type: "object",
   required: ["generate", "url", "title", "pagesUsed", "sitemapUrls", "sitemapPresent", "robotsPresent",
@@ -221,7 +232,7 @@ export const GenerateResult = { type: "object",
     sitemapUrls: { type: "integer" }, sitemapPresent: { type: "boolean" },
     robotsPresent: { type: "boolean" },
     existingScore: { type: ["number", "null"], minimum: 0, maximum: 100 },
-    existingPresent: { type: "boolean" }, install: { type: "string" },
+    existingPresent: { type: "boolean" }, install: { type: "string" }, scoring: Scoring,
     llmsTxt: { type: "string" }, generatedScore: score } };
 
 export const UrlInput = { type: "object", required: ["url"], additionalProperties: false,

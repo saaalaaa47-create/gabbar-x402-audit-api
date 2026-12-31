@@ -90,6 +90,23 @@ export const fixDetailsFor = (checks) =>
 // passed. v9 adds contrastStatic: a ratio estimate from colours declared
 // in <style>/inline styles only, explicitly not rendered contrast and
 // not counted in the 6-check score.
+// v10 deterministic scoring evidence: every score ships its formula,
+// inputs and failed check ids so a buyer can recompute it exactly.
+// No randomness, no model judgement: same checks -> same score.
+export const gradeFor = (score) =>
+  score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : score >= 40 ? "D" : "F";
+export function scoringEvidence(checks) {
+  const total = checks.length;
+  const passedChecks = checks.filter((c) => c.pass).length;
+  return { method: "equal-weight checks: score = round(passedChecks/totalChecks*100)",
+    deterministic: true, totalChecks: total, passedChecks,
+    failedChecks: checks.filter((c) => !c.pass).map((c) => c.id),
+    pointsPerCheck: total ? Math.round((100 / total) * 100) / 100 : 0,
+    score: total ? Math.round((passedChecks / total) * 100) : 0 };
+}
+export const weightedScoring = (method, components, score) =>
+  ({ method, deterministic: true, components, score });
+
 const attrOf = (tag, name) => {
   const m = tag.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
   return m ? (m[1] ?? m[2] ?? m[3] ?? "") : null;
@@ -317,6 +334,7 @@ export function analyzeAccessibility(html) {
   const passed = checks.filter((c) => c.pass).length;
   return { standard: "WCAG 2.2 static-HTML subset (not a conformance claim)",
     score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`, checks,
+    scoring: scoringEvidence(checks),
     contrastStatic: analyzeStaticContrast(html),
     notChecked: [
       "1.4.3 Contrast (Minimum) rendered — only a static declared-colour estimate (contrastStatic); rendered computed colours/cascade/images NOT checked",
@@ -373,7 +391,7 @@ export function analyzeHtml(html, finalUrl, status, ms, headers) {
   return {
     url: finalUrl, status, fetchMs: ms, htmlBytes: Buffer.byteLength(html),
     title, accessibility: a11y, score: Math.round((passed / checks.length) * 100),
-    passed: `${passed}/${checks.length}`, checks,
+    passed: `${passed}/${checks.length}`, checks, scoring: scoringEvidence(checks),
     fixes: checks.filter((c) => !c.pass).map((c) => c.id),
     fixDetails: fixDetailsFor(checks),
     quickFixes: fixDetailsFor(checks).map((f) => ({ fix: f.fix, id: f.id })),
@@ -435,12 +453,16 @@ export async function auditUrl(raw) {
   const headers=analyzeHeaders(f.headers,f.finalUrl,f.status);
   const agentFileScore=Math.round(Object.values(agentFiles).filter(x=>x.present).length/7*100);
   const score=Math.round(page.score*0.6+headers.score*0.25+agentFileScore*0.15);
-  const grade=score>=90?"A":score>=75?"B":score>=60?"C":score>=40?"D":"F";
+  const grade=gradeFor(score);
   const quickFixes=[...(page.fixDetails||[]).map(d=>({id:d.id,fix:d.fix,evidence:d.detail||""})),
     ...headers.fixes.map(fx=>({id:"header",fix:fx,evidence:"response headers"})),
     ...Object.entries(agentFiles).filter(([,v])=>!v.present).map(([k])=>({id:k,fix:`Publish ${k} for agent discovery/trust`,evidence:"not found"}))];
   const markdown=`# Website audit: ${f.finalUrl}\n\nScore ${score}/100 (grade ${grade}) — page ${page.score}, headers ${headers.score} (${headers.grade}), agent files ${agentFileScore}.\n\n## Quick fixes\n${quickFixes.slice(0,12).map(q=>`- ${q.fix}`).join("\n")||"- None"}\n`;
   return { ...page, score, grade, pageScore:page.score, headers, agentFiles, agentFileScore,
+    scoring: weightedScoring("weighted composite: round(pageScore*0.6 + headersScore*0.25 + agentFileScore*0.15); pageScore/headersScore are equal-weight check scores (see page.scoring/headers.scoring), agentFileScore = round(presentAgentFiles/7*100)",
+      { pageScore: page.score, pageWeight: 0.6, headersScore: headers.score, headersWeight: 0.25,
+        agentFileScore, agentFilesWeight: 0.15,
+        presentAgentFiles: Object.values(agentFiles).filter(x=>x.present).length, totalAgentFiles: 7 }, score),
     quickFixes, markdown, truncated:f.truncated,
     note:"One public URL + agent-discovery files. Static HTML/headers only (incl. WCAG static subset + static declared-colour contrast estimate, not rendered contrast; keyboard not checked), not a pentest or rendered-browser audit." };
 }
@@ -462,7 +484,8 @@ export function analyzeMeta(html, finalUrl, status) {
   const passed = checks.filter((c) => c.pass).length;
   return { check: "meta", url: finalUrl, status, title: base.title,
     score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
-    checks, fixes: checks.filter((c) => !c.pass).map((c) => c.id), fixDetails: fixDetailsFor(checks) };
+    checks, scoring: scoringEvidence(checks),
+    fixes: checks.filter((c) => !c.pass).map((c) => c.id), fixDetails: fixDetailsFor(checks) };
 }
 
 export function analyzeLlms(text, status, finalUrl) {
@@ -480,7 +503,7 @@ export function analyzeLlms(text, status, finalUrl) {
   const passed = checks.filter((c) => c.pass).length;
   return { check: "llms", url: finalUrl, status, present,
     score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
-    checks, fixes: checks.filter((c) => !c.pass).map((c) => c.id), fixDetails: fixDetailsFor(checks) };
+    checks, scoring: scoringEvidence(checks), fixes: checks.filter((c) => !c.pass).map((c) => c.id), fixDetails: fixDetailsFor(checks) };
 }
 
 const AI_CRAWLERS = ["GPTBot","ChatGPT-User","OAI-SearchBot","ClaudeBot","Claude-User","PerplexityBot","Perplexity-User","Google-Extended","Googlebot","Bingbot","CCBot","Applebot-Extended","Meta-ExternalAgent"];
@@ -531,7 +554,7 @@ export function analyzeRobots(text, status, finalUrl) {
   const passed = checks.filter((c) => c.pass).length;
   return { check: "robots", url: finalUrl, status, present, aiCrawlers: crawlers,
     score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
-    checks, fixes: checks.filter((c) => !c.pass).map((c) => c.id), fixDetails: fixDetailsFor(checks) };
+    checks, scoring: scoringEvidence(checks), fixes: checks.filter((c) => !c.pass).map((c) => c.id), fixDetails: fixDetailsFor(checks) };
 }
 
 export function analyzeHeaders(headers, finalUrl, status) {
@@ -554,8 +577,8 @@ export function analyzeHeaders(headers, finalUrl, status) {
     {id:"cache_control",pass:Boolean(h("cache-control")),detail:h("cache-control")||"missing",fix:"Cache-Control: public, max-age=3600 (tune per page)"},
   );
   const passed=checks.filter(c=>c.pass).length, score=Math.round(passed/checks.length*100);
-  const grade=score>=90?"A":score>=75?"B":score>=60?"C":score>=40?"D":"F";
-  return {check:"headers",url:finalUrl,status,score,grade,passed:`${passed}/${checks.length}`,checks,fixes:checks.filter(c=>!c.pass).map(c=>c.fix),fixDetails:fixDetailsFor(checks)};
+  const grade=gradeFor(score);
+  return {check:"headers",url:finalUrl,status,score,grade,passed:`${passed}/${checks.length}`,checks,scoring:scoringEvidence(checks),fixes:checks.filter(c=>!c.pass).map(c=>c.fix),fixDetails:fixDetailsFor(checks)};
 }
 // --- x402 pre-pay probe ($0.002 route, demand: Delynith x402-check $0.002) ---
 // One UNPAID probe (no payment header ever sent): decode the target's 402
@@ -609,7 +632,8 @@ export function analyzeX402(status, headers, bodyText, finalUrl, probeMethod = "
       maxTimeoutSeconds: a.maxTimeoutSeconds ?? null,
       resource: terms?.resource?.url || null, description: terms?.resource?.description || null,
       acceptsCount: terms?.accepts?.length || 0 } : null,
-    checks, warnings: checks.filter((c) => !c.pass).map((c) => c.id) };
+    checks, scoring: scoringEvidence(checks),
+    warnings: checks.filter((c) => !c.pass).map((c) => c.id) };
 }
 export async function probeX402(raw, method = "POST") {
   const m = String(method || "POST").toUpperCase();
@@ -629,13 +653,15 @@ export async function probeX402(raw, method = "POST") {
 export function combineAgentReady({ meta, llms, robots, headers, url, redirectChain = [], requestedUrl = null }) {
   const parts = { meta, llms, robots, headers };
   const score = Math.round((meta.score + llms.score + robots.score + headers.score) / 4);
-  const grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : score >= 40 ? "D" : "F";
+  const grade = gradeFor(score);
   const fixes = Object.entries(parts).flatMap(([k, p]) =>
     (p.fixes || []).map((f) => `${k}: ${f}`));
   return { check: "agent-ready", url, requestedUrl: requestedUrl || url,
     redirectChain, redirectHops: redirectChain.length,
     crossHostRedirect: Boolean(requestedUrl && new URL(requestedUrl).hostname !== new URL(url).hostname),
     score, grade,
+    scoring: weightedScoring("mean of 4 part scores: round((meta+llms+robots+headers)/4); each part is an equal-weight check score (see parts.*.scoring)",
+      { meta: meta.score, llms: llms.score, robots: robots.score, headers: headers.score, weightEach: 0.25 }, score),
     verdict: score >= 75 ? "agent-ready: AI crawlers/agents can read and trust this site"
       : score >= 50 ? "partly agent-ready: fix list below, llms/robots first"
       : "not agent-ready: agents likely cannot read/trust this site yet",
@@ -750,7 +776,10 @@ export async function generateLlms(raw) {
     sitemapUrls, sitemapPresent, robotsPresent,
     existingScore: existing?.score ?? null, existingPresent: existing?.present ?? false,
     install: "Save llmsTxt as /llms.txt at site root (text/plain, UTF-8).",
-    llmsTxt, generatedScore: analyzeLlms(llmsTxt, 200, `${origin}/llms.txt`).score };
+    llmsTxt, generatedScore: analyzeLlms(llmsTxt, 200, `${origin}/llms.txt`).score,
+    scoring: weightedScoring("generatedScore = analyzeLlms(generated llms.txt) equal-weight check score (llms_present/h1/summary/links/sections); existingScore is the same scorer on the site's current /llms.txt, null if absent/unreachable",
+      { existingScore: existing?.score ?? null, generatedChecks: "llms_present,llms_h1,llms_summary,llms_links,llms_sections" },
+      analyzeLlms(llmsTxt, 200, `${origin}/llms.txt`).score) };
 }
 
 // --- Pre-pay verdict bundle ($0.005): x402 terms + payTo on-chain activity ---
@@ -773,21 +802,25 @@ async function rpc(method, params) {
 export function scorePrepay(x402, wallet) {
   const reasons = [];
   let score = x402.score * 0.6;
+  const walletPoints = { txActivity: 0, usdcHeld: 0, isContract: 0, ethHeld: 0 };
   if (!x402.is402) reasons.push("endpoint did not return 402 terms");
   if (wallet) {
-    if (wallet.txCount > 100) { score += 20; reasons.push(`payTo active: ${wallet.txCount} txs`); }
-    else if (wallet.txCount > 0) { score += 10; reasons.push(`payTo has ${wallet.txCount} txs`); }
+    if (wallet.txCount > 100) { score += 20; walletPoints.txActivity = 20; reasons.push(`payTo active: ${wallet.txCount} txs`); }
+    else if (wallet.txCount > 0) { score += 10; walletPoints.txActivity = 10; reasons.push(`payTo has ${wallet.txCount} txs`); }
     else reasons.push("payTo has 0 outgoing txs (fresh or receive-only)");
-    if (wallet.usdc > 0) { score += 10; reasons.push(`payTo holds ${wallet.usdc} USDC`); }
-    if (wallet.isContract) { score += 5; reasons.push("payTo is a contract"); }
-    if (wallet.eth > 0) score += 5;
+    if (wallet.usdc > 0) { score += 10; walletPoints.usdcHeld = 10; reasons.push(`payTo holds ${wallet.usdc} USDC`); }
+    if (wallet.isContract) { score += 5; walletPoints.isContract = 5; reasons.push("payTo is a contract"); }
+    if (wallet.eth > 0) { score += 5; walletPoints.ethHeld = 5; }
   } else reasons.push("payTo on-chain lookup unavailable");
   score = Math.min(100, Math.round(score));
   const verdict = !x402.is402 ? "AVOID — not a verifiable x402 endpoint"
     : score >= 75 ? "PAY — terms valid, payTo active on Base"
     : score >= 50 ? "CAUTION — terms ok, payTo history thin; pay small first"
     : "AVOID — terms/history too weak";
-  return { score, verdict, reasons };
+  return { score, verdict, reasons,
+    scoring: weightedScoring("round(min(100, x402TermsScore*0.6 + walletPoints)); walletPoints: txActivity 20 (>100 txs) or 10 (>0), usdcHeld 10, isContract 5, ethHeld 5; x402TermsScore is the equal-weight /check/x402 score",
+      { x402TermsScore: x402.score, termsWeight: 0.6, walletPoints,
+        walletLookup: wallet ? "ok" : "unavailable" }, score) };
 }
 export async function prepayUrl(raw, method = "POST") {
   const x402 = await probeX402(raw, method);
@@ -1608,7 +1641,8 @@ export function combineTrustVerdict(agentReady, safety = null) {
     host: new URL(agentReady.url).hostname,
     domain: registrableDomain(new URL(agentReady.url).hostname),
     error: "domain age not checked in this call — domain age UNKNOWN, not safe" };
-  let score = Math.round((p.headers.score * 2 + p.meta.score + p.llms.score + p.robots.score) / 5);
+  const baseScore = Math.round((p.headers.score * 2 + p.meta.score + p.llms.score + p.robots.score) / 5);
+  let score = baseScore;
   const reasons = [
     `security headers ${p.headers.score}/100 (grade ${p.headers.grade || "?"})`,
     `meta/identity ${p.meta.score}/100`, `llms.txt ${p.llms.score}/100`,
@@ -1663,7 +1697,7 @@ export function combineTrustVerdict(agentReady, safety = null) {
   if (redirectHops >= 2) { score = Math.max(0, score - 5); reasons.push(`${redirectHops} redirect hops before the final page`); }
   else reasons.push(`${redirectHops} redirect hop(s)`);
   if (crossHostRedirect) { score = Math.max(0, score - 5); reasons.push(`redirects cross-host: ${requestedUrl} -> ${agentReady.url}`); }
-  const grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : score >= 40 ? "D" : "F";
+  const grade = gradeFor(score);
   const verdict = phishing.status === "listed"
     ? "DO_NOT_TRUST: phishing blocklist hit — do not open, connect or pay"
     : score >= 75 ? "TRUST: no blocklist hit and strong signals; cite/pay with normal care"
@@ -1679,6 +1713,12 @@ export function combineTrustVerdict(agentReady, safety = null) {
     redirects: { hops: redirectHops, chain: redirectChain, crossHost: crossHostRedirect,
       requestedUrl, finalUrl: agentReady.url },
     reasons, parts: p, fixes: agentReady.fixes,
+    scoring: weightedScoring("base = round((headers*2+meta+llms+robots)/5), then deterministic caps/deductions: blocklist hit = 0; phishing/TLS unknown or plain http caps at 74; lookalike or bad TLS caps at 39; homograph/expiring-soon -10 capped 74; domain <30d -15 capped 59, <180d -5; >=2 redirect hops -5; cross-host redirect -5 (see reasons for which fired)",
+      { baseScore, headers: p.headers.score, headersWeight: 2, meta: p.meta.score,
+        llms: p.llms.score, robots: p.robots.score, divisor: 5,
+        phishingStatus: phishing.status, lookalikeStatus: lookalike.status,
+        tlsStatus: tlsInfo.status, domainAgeStatus: domainAge.status,
+        redirectHops, crossHostRedirect }, score),
     note: "Signal + two phishing blocklists + lookalike/TLS/domain-age checks only, not a guarantee of safety or legitimacy. not_listed and unknown are not SAFE." };
 }
 const blockedTrustResult = (parsed, phishing, extraReasons = []) => ({
@@ -1695,6 +1735,8 @@ const blockedTrustResult = (parsed, phishing, extraReasons = []) => ({
   reasons: [`PHISHING BLOCKLIST HIT: ${phishing.listed.map((x) => `${x.host} (entry ${x.matchedEntry}${x.source ? ` on ${x.source}` : ""})`).join(", ")}`,
     "listed host was not fetched", ...extraReasons],
   parts: null, fixes: ["Do not open this URL, connect a wallet, or pay it."],
+  scoring: { method: "phishing blocklist hit forces score 0 / riskScore 100; listed host is never fetched, so no part scores exist",
+    deterministic: true, components: { phishingStatus: "listed" }, score: 0 },
   note: "Signal + two phishing blocklists + lookalike/TLS/domain-age checks only, not a guarantee of safety or legitimacy. not_listed and unknown are not SAFE." });
 export async function trustVerdictUrl(raw, opts = {}) {
   // Pre-check the requested host first (before DNS/fetch): a listed host is
@@ -1808,11 +1850,13 @@ export function scorePackageSafety(f) {
   const reasons = [], flags = [];
   if (!f.exists) {
     return { score: 0, verdict: "DO_NOT_INSTALL",
+      scoring: { method: "package not on registry forces score 0", deterministic: true, components: { exists: false }, score: 0 },
       reasons: [`${f.ecosystem} package "${f.name}" does not exist on the registry — hallucinated/slopsquat name risk; do not install`],
       flags: ["not_found", ...(f.typosquat ? ["typosquat"] : [])] };
   }
   if (f.versionNotFound) {
     return { score: 0, verdict: "DO_NOT_INSTALL",
+      scoring: { method: "requested version not on registry forces score 0", deterministic: true, components: { versionNotFound: true }, score: 0 },
       reasons: [`version ${f.version} does not exist on ${f.ecosystem} (latest ${f.latestVersion || "unknown"}) — do not install this version`],
       flags: ["version_not_found", ...(f.typosquat ? ["typosquat"] : [])] };
   }
@@ -1859,7 +1903,9 @@ export function scorePackageSafety(f) {
   if (f.ecosystem === "pypi") reasons.push("PyPI download counts and maintainer count not checked (no official count used)");
   score = Math.max(0, Math.min(100, Math.round(score)));
   const verdict = malicious || score < 50 ? "DO_NOT_INSTALL" : score >= 80 && f.osvOk !== false ? "INSTALL_OK" : "CAUTION";
-  return { score, verdict, reasons, flags };
+  return { score, verdict, reasons, flags,
+    scoring: weightedScoring("start 100, subtract fixed deductions per fired flag (malicious advisory = 0; OSV unavailable -20; vulns by severity capped -50; deprecated/yanked -40; suspicious install script -35, plain -15; typosquat -35/-20; sdist-only -10; brand-new release -15/-7; new package -15/-5; low downloads -15/-7; single maintainer -5; no license/repository -10 each; not latest -5), clamp 0-100; reasons[] names each deduction that fired",
+      { startScore: 100, flags, osvOk: f.osvOk !== false }, score) };
 }
 async function fetchJsonCapped(url, opts = {}, cap = 8 * 1024 * 1024) {
   const res = await fetch(url, { ...opts, signal: AbortSignal.timeout(10000),

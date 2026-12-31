@@ -5,10 +5,11 @@
 // 3) same 402 check in mainnet config (PayAI facilitator, Base eip155:8453) —
 //    challenge only, no payment sent.
 import { spawn } from "node:child_process";
+import http from "node:http";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
   PackageResult, GenerateResult, ErrorBody, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
 import assert from "node:assert";
-import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, analyzeStaticContrast, contrastRatio, parseCssColor, extractTlsChain, LOOKALIKE_BRANDS, LOOKALIKE_BRAND_COUNT, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety } from "./audit.mjs";
+import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, analyzeStaticContrast, contrastRatio, parseCssColor, extractTlsChain, LOOKALIKE_BRANDS, LOOKALIKE_BRAND_COUNT, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety, scoringEvidence, gradeFor } from "./audit.mjs";
 
 const PAY_TO = "0x18422236484b899438833c60aE719E6C0E14Dd50";
 let n = 0;
@@ -439,6 +440,31 @@ const tlsProbeChain = await checkTlsCertificate("https://example.com/", { now: t
 assert.equal(tlsProbeChain.chainLength, 3); assert.equal(tlsProbeChain.status, "valid");
 ok("v9 TLS chain: presented chain leaf->root loop-guarded, cipher/ALPN, revocation/CT explicitly not checked");
 
+// v10: deterministic scoring evidence on every analyzer/combiner.
+{
+  const ev = scoringEvidence([{ id: "a", pass: true }, { id: "b", pass: false }, { id: "c", pass: true }]);
+  assert.equal(ev.score, 67); assert.equal(ev.passedChecks, 2); assert.equal(ev.totalChecks, 3);
+  assert.deepEqual(ev.failedChecks, ["b"]); assert.equal(ev.deterministic, true);
+  assert.equal(gradeFor(90), "A"); assert.equal(gradeFor(89), "B"); assert.equal(gradeFor(39), "F");
+  // recomputable: scoring.score always equals the headline score
+  for (const r of [good, meta, llms, robots, hdrs, xp])
+    assert.equal(r.scoring.score, r.score, `scoring recomputes ${r.check || "audit"}`);
+  assert.equal(good.accessibility.scoring.score, good.accessibility.score, "a11y scoring");
+  assert.deepEqual(good.scoring.failedChecks, good.fixes, "audit failedChecks = fixes");
+  assert.equal(bundle.scoring.score, bundle.score, "agent-ready scoring");
+  assert.equal(bundle.scoring.components.meta, meta.score, "agent-ready components");
+  assert.equal(trust.scoring.score, trust.score, "trust scoring");
+  assert.ok(trust.scoring.components.baseScore >= trust.score, "trust base >= capped final");
+  assert.equal(pp.scoring.score, pp.score, "prepay scoring");
+  assert.equal(pp.scoring.components.x402TermsScore, xp.score, "prepay terms component");
+  assert.equal(pkgGood.scoring.score, pkgGood.score, "package scoring");
+  assert.equal(pkgGhost.scoring.score, 0, "package not-found scoring forces 0");
+  // determinism: same input twice -> identical scoring object
+  assert.deepEqual(analyzeHeaders({}, "https://example.com/", 200).scoring,
+    analyzeHeaders({}, "https://example.com/", 200).scoring, "scoring deterministic");
+  ok("v10 scoring evidence: formula+components+failedChecks recompute every headline score, deterministic");
+}
+
 
 
 
@@ -544,7 +570,7 @@ ok("schemas: input schemas accept documented bodies, reject ftp/DELETE/gem/missi
 async function challenge(mode, port) {
   const srv = spawn("node", ["server.mjs"], {
     cwd: new URL(".", import.meta.url).pathname,
-    env: { ...process.env, X402_MODE: mode, PORT: String(port) },
+    env: { ...process.env, X402_MODE: mode, PORT: String(port), RATE_LIMIT_PER_MIN: "100000" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   try {
@@ -807,7 +833,7 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
-    assert.equal(sample.version, "0.5.0", "sample version 0.5.0");
+    assert.equal(sample.version, "0.6.0", "sample version 0.6.0");
     assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
       "sample contrastStatic not rendered");
     assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
@@ -837,7 +863,7 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.5.0", "openapi version");
+    assert.equal(openapi.info.version, "0.6.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
@@ -948,6 +974,85 @@ async function challenge(mode, port) {
     const bj = await post("/audit", "{bad");
     assert.equal(bj.status, 400); assert.equal((await bj.json()).code, "invalid_json", "invalid JSON code");
     ok(`${mode}: structured 404/invalid_json with code+requestId (client id echoed)`);
+    // v10 free surfaces: status/quickstart/security.txt + headers/cache
+    const st = await fetch(`http://localhost:${port}/status`);
+    assert.equal(st.status, 200, "status 200");
+    assert.equal(st.headers.get("cache-control"), "no-store", "status never cached");
+    const stJson = await st.json();
+    assert.equal(stJson.version, "0.6.0", "status version");
+    assert.equal(stJson.paidRoutes, 11, "status paidRoutes 11 (no new paid route)");
+    assert.equal(stJson.payTo.toLowerCase(), PAY_TO.toLowerCase(), "status payTo unchanged");
+    assert.ok(Number.isInteger(stJson.uptimeSeconds) && stJson.uptimeSeconds >= 0, "status process uptime");
+    assert.equal(stJson.uptimePercent, null, "status makes no uptime-% claim");
+    assert.ok(stJson.startedAt && stJson.serverTime, "status timestamps");
+    assert.ok(st.headers.get("ratelimit-limit"), "RateLimit-Limit header");
+    assert.ok(st.headers.get("x-ratelimit-remaining") !== null, "X-RateLimit-Remaining header");
+    const qs = await (await fetch(`http://localhost:${port}/quickstart`)).json();
+    assert.equal(qs.paidCurlUnpaidProbe.length, 11, "quickstart curl for all 11 paid routes");
+    assert.ok(qs.paidCurlUnpaidProbe.every((r) => r.curl.includes("curl -i -X POST") && r.amountAtomic), "quickstart curl+atomic per route");
+    assert.ok(qs.paidCurlUnpaidProbe.find((r) => r.route === "POST /audit").curl.includes("/audit"), "quickstart audit curl");
+    assert.ok(qs.errorsAndRetry.some((e) => e.status === 429 && e.retryable), "quickstart retry table has 429");
+    assert.ok(qs.steps.join(" ").includes("never settled/charged"), "quickstart error-charge honesty");
+    for (const p of ["/.well-known/security.txt", "/security.txt"]) {
+      const sec = await fetch(`http://localhost:${port}${p}`);
+      assert.equal(sec.status, 200, `${p} 200`);
+      const secText = await sec.text();
+      assert.ok(secText.includes("Contact: mailto:dddjd682@gmail.com"), `${p} contact`);
+      assert.ok(/Expires: \d{4}-/.test(secText), `${p} RFC9116 Expires`);
+      assert.ok(secText.includes("Canonical:"), `${p} canonical`);
+    }
+    ok(`${mode}: v10 /status (honest process uptime, no SLA claim) + /quickstart (11 curls, retry table) + security.txt RFC9116`);
+    // cache: static discovery cacheable + ETag revalidation; 402/errors no-store; Vary on /
+    const pr1 = await fetch(`http://localhost:${port}/pricing`);
+    assert.ok((pr1.headers.get("cache-control") || "").includes("stale-while-revalidate=60"), "pricing SWR cache");
+    const etag = pr1.headers.get("etag");
+    assert.ok(etag, "pricing ETag present");
+    await pr1.text();
+    // raw http: undici fetch forces revalidation (no-cache), curl/browsers get 304
+    const pr2status = await new Promise((resolve, reject) => {
+      http.get({ host: "localhost", port, path: "/pricing", headers: { "if-none-match": etag } },
+        (r) => { r.resume(); r.on("end", () => resolve(r.statusCode)); }).on("error", reject);
+    });
+    assert.equal(pr2status, 304, "pricing If-None-Match -> 304");
+    const probe402 = await fetch(`http://localhost:${port}/audit`);
+    assert.equal(probe402.status, 402, "probe still 402");
+    assert.equal(probe402.headers.get("cache-control"), "no-store", "402 terms never cached");
+    assert.ok(probe402.headers.get("ratelimit-limit"), "402 carries rate-limit headers");
+    const rootJsonRes = await fetch(`http://localhost:${port}/`);
+    assert.equal(rootJsonRes.headers.get("vary"), "Accept", "root Vary Accept (html vs json)");
+    await rootJsonRes.text();
+    const healthRes = await fetch(`http://localhost:${port}/health`);
+    assert.equal(healthRes.headers.get("cache-control"), "no-store", "health never cached");
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.version, "0.6.0", "health version 0.6.0");
+    assert.ok(Number.isInteger(healthJson.uptimeSeconds), "health uptimeSeconds");
+    ok(`${mode}: v10 cache policy (SWR+ETag 304 discovery, no-store health/status/402, Vary Accept) + rate-limit headers`);
+    // OpenAPI examples + free paths + sample scoring shapes
+    assert.ok(openapi.info["x-quickstart"].curlUnpaidProbe.length === 11, "openapi x-quickstart 11 curls");
+    assert.ok(openapi.paths["/audit"].post.requestBody.content["application/json"].examples.website, "openapi audit examples");
+    assert.ok(openapi.paths["/check/package-safety"].post.requestBody.content["application/json"].examples.pypiPinned, "openapi package examples");
+    for (const p of ["/status", "/quickstart", "/.well-known/security.txt"])
+      assert.ok(openapi.paths[p]?.get, `openapi documents ${p}`);
+    assert.equal(sample.audit_example.audit.scoring.score, sample.audit_example.audit.score, "sample audit scoring recomputes");
+    assert.equal(sample.trust_verdict_example.result.scoring.score, sample.trust_verdict_example.result.score, "sample trust scoring");
+    assert.equal(sample.package_safety_example.result.scoring.score, sample.package_safety_example.result.score, "sample package scoring");
+    assert.equal(sample.generate_llms_example.result.scoring.score, sample.generate_llms_example.result.generatedScore, "sample generate scoring");
+    assert.ok(pricing.paid.every((x) => x.curlUnpaidProbe?.includes("curl -i -X POST")), "pricing curl per route");
+    assert.ok(pricing.free.includes("GET /status") && pricing.free.includes("GET /quickstart") &&
+      pricing.free.includes("GET /.well-known/security.txt"), "pricing free list v10 routes");
+    ok(`${mode}: v10 OpenAPI examples/x-quickstart/free paths + sample scoring shapes + pricing curls`);
+    // 413 + wrong-method 405 structured
+    const big = await post("/audit", JSON.stringify({ url: "https://example.com/" + "x".repeat(20000) }));
+    assert.equal(big.status, 413, "oversized body 413");
+    const bigJson = await big.json();
+    assert.equal(bigJson.code, "payload_too_large", "413 code");
+    assertSchema(ErrorBody, bigJson, "413 structured error");
+    const put = await fetch(`http://localhost:${port}/audit`, { method: "PUT",
+      headers: { "content-type": "application/json" }, body: "{}" });
+    assert.equal(put.status, 405, "PUT /audit 405 not 404");
+    assert.equal(put.headers.get("allow"), "POST", "405 Allow POST");
+    assert.equal((await put.json()).code, "method_not_allowed", "405 code");
+    ok(`${mode}: v10 structured 413 payload_too_large + PUT paid path 405 Allow:POST`);
     return terms;
   } finally {
     srv.kill("SIGTERM");
@@ -956,4 +1061,32 @@ async function challenge(mode, port) {
 
 await challenge("testnet", 4022);
 await challenge("mainnet", 4023);
+// v10 rate limit actually fires: tiny limit server -> structured 429.
+{
+  const srv = spawn("node", ["server.mjs"], {
+    cwd: new URL(".", import.meta.url).pathname,
+    env: { ...process.env, X402_MODE: "testnet", PORT: "4024", RATE_LIMIT_PER_MIN: "3" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("ratelimit server boot timeout")), 20000);
+      srv.stdout.on("data", (d) => { if (String(d).includes("gabbar-x402-audit")) { clearTimeout(t); resolve(); } });
+      srv.on("exit", (c) => reject(new Error(`ratelimit server exited ${c}`)));
+    });
+    let last;
+    for (let i = 0; i < 5; i++) last = await fetch("http://localhost:4024/health");
+    assert.equal(last.status, 429, "rate limit fires 429");
+    assert.ok(last.headers.get("retry-after"), "429 Retry-After header");
+    assert.equal(last.headers.get("ratelimit-limit"), "3", "429 RateLimit-Limit");
+    assert.equal(last.headers.get("ratelimit-remaining"), "0", "429 RateLimit-Remaining 0");
+    assert.equal(last.headers.get("cache-control"), "no-store", "429 never cached");
+    const j = await last.json();
+    assert.equal(j.code, "rate_limited", "429 code");
+    assert.equal(j.retryable, true, "429 retryable");
+    assert.ok(j.retryAfterSeconds >= 1 && j.hint, "429 retry guidance");
+    assertSchema(ErrorBody, j, "429 structured error");
+    ok("v10 rate limit: 429 structured + Retry-After + RateLimit-* + retryAfterSeconds/hint");
+  } finally { srv.kill("SIGTERM"); }
+}
 console.log(`\nALL ${n} TESTS PASS — no payment sent, $0 spent.`);
