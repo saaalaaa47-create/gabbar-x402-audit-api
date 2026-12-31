@@ -90,13 +90,22 @@ const x402Terms = { type: ["object", "null"],
     payTo: { type: ["string", "null"] }, amount: { type: ["string", "null"] },
     priceUsd: { type: ["number", "null"] }, maxTimeoutSeconds: { type: ["number", "null"] },
     resource: { type: ["string", "null"] }, description: { type: ["string", "null"] },
-    acceptsCount: { type: "integer" } } };
+    acceptsCount: { type: "integer" },
+    // v18: every accepts[] option evaluated; top-level fields = selected
+    // option (cheapest pay-safe candidate). options[] items are objects
+    // {index,scheme,network,asset,payTo,amount,priceUsd,knownUsdcAsset,
+    // paySafeCandidate,...} — kept compact for the 402 header limit.
+    selectedOptionIndex: { type: ["integer", "null"] },
+    selectionBasis: { type: "string" },
+    options: { type: "array", items: { type: "object" } },
+    optionsTruncated: { type: "boolean" }, optionWarnings: strArr } };
 export const X402Result = { type: "object",
   required: ["check", "url", "probeMethod", "status", "is402", "score", "passed", "verdict", "terms", "checks", "warnings"],
   properties: { report_id: { type: "string" }, check: { const: "x402" }, url: { type: "string" },
     probeMethod: { type: "string", enum: ["GET", "POST"] }, status: { type: "integer" },
     is402: { type: "boolean" }, score, passed: passedStr, verdict: { type: "string" },
-    terms: x402Terms, checks: { type: "array", items: CheckItem }, scoring: Scoring, warnings: strArr } };
+    terms: x402Terms, checks: { type: "array", items: CheckItem }, scoring: Scoring,
+    notChecked: strArr, warnings: strArr } };
 
 export const AccessibilityResult = { type: "object",
   required: ["standard", "score", "passed", "checks", "notChecked", "note"],

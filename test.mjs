@@ -73,6 +73,56 @@ const pp2 = scorePrepay({ is402: false, score: 0 }, null);
 assert.ok(pp2.verdict.startsWith("AVOID"));
 ok(`prepay scorer: active payTo -> PAY ${pp.score}, non-402 -> AVOID`);
 ok(`check/x402 fixture: good terms score ${xp.score} priceUsd 0.002, 200->not-x402, bad asset/payTo/http warned`);
+// v18: every accepts[] option evaluated, cheapest pay-safe candidate selected
+{
+  const hdrOf = (t) => ({ "payment-required": Buffer.from(JSON.stringify(t)).toString("base64") });
+  const baseOpt = { scheme: "exact", network: "eip155:8453", amount: "2000",
+    asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", payTo: PAY_TO, maxTimeoutSeconds: 300 };
+  const polyOpt = { scheme: "exact", network: "eip155:137", amount: "10000",
+    asset: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",
+    payTo: "0x1111111111111111111111111111111111111111", maxTimeoutSeconds: 300 };
+  const unknownOpt = { scheme: "exact", network: "solana:mainnet", amount: "2000",
+    asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    payTo: "11111111111111111111111111111111", maxTimeoutSeconds: 300 };
+  // unknown first, Base second, pricier Polygon third (different payTo):
+  // previously accepts[0]-only grading called this caution/unknown.
+  const multi = { x402Version: 2, accepts: [unknownOpt, baseOpt, polyOpt], extensions: { bazaar: { info: {} } } };
+  const xm = analyzeX402(402, hdrOf(multi), JSON.stringify(multi), "https://example.com/paid", "POST");
+  assert.equal(xm.terms.selectedOptionIndex, 1, "Base option selected behind unknown first option");
+  assert.equal(xm.terms.network, "eip155:8453"); assert.equal(xm.terms.priceUsd, 0.002);
+  assert.equal(xm.terms.payTo, PAY_TO); assert.equal(xm.terms.acceptsCount, 3);
+  assert.equal(xm.terms.options.length, 3);
+  assert.equal(xm.terms.options[0].priceUsd, null, "unknown-network option unpriced, not assumed USDC");
+  assert.equal(xm.terms.options[0].knownUsdcAsset, false);
+  assert.equal(xm.terms.options[1].paySafeCandidate, true);
+  assert.ok(xm.score >= 90, `multi-option score ${xm.score} ${JSON.stringify(xm.checks)}`);
+  assert.ok(xm.terms.optionWarnings.some((w) => w.includes("different payTo")), JSON.stringify(xm.terms.optionWarnings));
+  assert.ok(xm.terms.optionWarnings.some((w) => w.includes("unknown network/asset")));
+  assert.ok(xm.notChecked.some((w) => w.includes("non-EVM")), "honest notChecked for unknown chains");
+  const pm = scorePrepay(xm, { txCount: 500, usdc: 12.5, eth: 0.01, isContract: false });
+  assert.ok(pm.reasons.some((r) => r.includes("selected accepts[] option #1 of 3")), JSON.stringify(pm.reasons));
+  // cheapest candidate wins even when it is not first (same payTo)
+  const cheap = { x402Version: 2, accepts: [{ ...baseOpt, amount: "10000" },
+    { ...polyOpt, amount: "2000", payTo: PAY_TO }], extensions: { bazaar: { info: {} } } };
+  const xc = analyzeX402(402, hdrOf(cheap), JSON.stringify(cheap), "https://example.com/paid", "POST");
+  assert.equal(xc.terms.selectedOptionIndex, 1); assert.equal(xc.terms.network, "eip155:137");
+  assert.equal(xc.terms.priceUsd, 0.002, "cheapest known-USDC option priced, not first");
+  // header/body mismatch hiding in option 2 previously passed
+  const bodyBad = { x402Version: 2, accepts: [baseOpt, { ...polyOpt, amount: "999999" }] };
+  const headOk = { x402Version: 2, accepts: [baseOpt, polyOpt], extensions: { bazaar: { info: {} } } };
+  const xh = analyzeX402(402, hdrOf(headOk), JSON.stringify(bodyBad), "https://example.com/paid", "POST");
+  assert.ok(xh.warnings.includes("header_body_agree"), "option-2 header/body mismatch warned");
+  // no candidate: first option reported, price unknown, never claimed safe
+  const none = { x402Version: 2, accepts: [unknownOpt, { ...unknownOpt, amount: "5000" }] };
+  const xn = analyzeX402(402, hdrOf(none), JSON.stringify(none), "https://example.com/paid", "POST");
+  assert.equal(xn.terms.selectedOptionIndex, 0); assert.equal(xn.terms.priceUsd, null);
+  assert.ok(xn.warnings.includes("known_network") && xn.warnings.includes("known_usdc_asset"));
+  assert.ok(xn.terms.optionWarnings.some((w) => w.includes("no pay-safe candidate")));
+  // single-option regression
+  assert.equal(xp.terms.selectedOptionIndex, 0); assert.equal(xp.terms.options.length, 1);
+  assert.deepEqual(xp.terms.optionWarnings, []);
+  ok(`v18 x402 multi-option: unknown-first -> Base #1 selected $0.002 score ${xm.score}, cheapest-candidate, option-2 header/body mismatch, no-candidate unknown, single-option unchanged`);
+}
 
 const bundle = combineAgentReady({ url: "https://example.com/", meta, llms, robots,
   headers: hdrs });
@@ -696,7 +746,7 @@ assertSchema(GenerateResult, { generate: "llms.txt", url: "https://example.com/"
 const fixtureReceipt = { report_id: "11111111-1111-4111-8111-111111111111",
   route: "POST /check/meta", method: "POST", price: "$0.002", priceUsdc: "0.002",
   amountAtomic: "2000", currency: "USDC", network: "Base mainnet", networkId: "eip155:8453",
-  payTo: PAY_TO, serviceVersion: "0.13.0", issuedAt: "2026-12-31T00:00:00.000Z",
+  payTo: PAY_TO, serviceVersion: "0.14.0", issuedAt: "2026-12-31T00:00:00.000Z",
   requestId: "fixture", input: { url: "https://example.com" }, sample: true,
   note: "Report reference; settlement proof is the x402 payment-response header." };
 assertSchema(Receipt, fixtureReceipt, "Receipt fixture");
@@ -989,7 +1039,7 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
-    assert.equal(sample.version, "0.13.0", "sample version 0.13.0");
+    assert.equal(sample.version, "0.14.0", "sample version 0.14.0");
     assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
       "sample contrastStatic not rendered");
     assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
@@ -1019,7 +1069,7 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.13.0", "openapi version");
+    assert.equal(openapi.info.version, "0.14.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
@@ -1135,7 +1185,7 @@ async function challenge(mode, port) {
     assert.equal(st.status, 200, "status 200");
     assert.equal(st.headers.get("cache-control"), "no-store", "status never cached");
     const stJson = await st.json();
-    assert.equal(stJson.version, "0.13.0", "status version");
+    assert.equal(stJson.version, "0.14.0", "status version");
     assert.equal(stJson.paidRoutes, 11, "status paidRoutes 11 (no new paid route)");
     assert.equal(stJson.payTo.toLowerCase(), PAY_TO.toLowerCase(), "status payTo unchanged");
     assert.ok(Number.isInteger(stJson.uptimeSeconds) && stJson.uptimeSeconds >= 0, "status process uptime");
@@ -1162,7 +1212,7 @@ async function challenge(mode, port) {
     const sp = await fetch(`http://localhost:${port}/sponsor`);
     assert.equal(sp.status, 200, "sponsor free 200 (never 402)");
     const spJson = await sp.json();
-    assert.equal(spJson.version, "0.13.0", "sponsor version");
+    assert.equal(spJson.version, "0.14.0", "sponsor version");
     assert.equal(spJson.free, true, "sponsor endpoint free");
     assert.equal(spJson.company.name, "Someta Visual", "sponsor company name");
     assert.equal(spJson.company.founder, "Neyoo", "sponsor founder");
@@ -1204,7 +1254,7 @@ async function challenge(mode, port) {
     const healthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(healthRes.headers.get("cache-control"), "no-store", "health never cached");
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.version, "0.13.0", "health version 0.13.0");
+    assert.equal(healthJson.version, "0.14.0", "health version 0.14.0");
     assert.ok(Number.isInteger(healthJson.uptimeSeconds), "health uptimeSeconds");
     ok(`${mode}: v10 cache policy (SWR+ETag 304 discovery, no-store health/status/402, Vary Accept) + rate-limit headers`);
     // OpenAPI examples + free paths + sample scoring shapes
@@ -1316,7 +1366,7 @@ async function challenge(mode, port) {
       assert.equal(ex.receipt.payTo.toLowerCase(), PAY_TO.toLowerCase(), `v11 sample ${route} receipt.payTo`);
       assert.equal(ex.receipt.networkId, mode === "mainnet" ? "eip155:8453" : "eip155:84532",
         `v11 sample ${route} receipt.networkId`);
-      assert.equal(ex.receipt.serviceVersion, "0.13.0", `v11 sample ${route} receipt.serviceVersion`);
+      assert.equal(ex.receipt.serviceVersion, "0.14.0", `v11 sample ${route} receipt.serviceVersion`);
       assert.equal(ex.receipt.sample, true, `v11 sample ${route} receipt labelled sample`);
       assert.ok(!Number.isNaN(Date.parse(ex.receipt.issuedAt)), `v11 sample ${route} receipt.issuedAt`);
       assert.ok(ex.receipt.input && typeof ex.receipt.input === "object", `v11 sample ${route} receipt.input`);

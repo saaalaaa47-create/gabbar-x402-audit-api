@@ -946,6 +946,17 @@ const KNOWN_USDC = {
   "eip155:42161": "0xaf88d065e77c8cc2239327c5edb3a432268e5831", // Arbitrum
   "eip155:10": "0x0b2c639c533813f4aa9d7837caf62653d097ff85", // Optimism
 };
+// v18: evaluate EVERY accepts[] option, not only accepts[0]. Multi-chain
+// endpoints list several options (e.g. an unknown/non-EVM network first and
+// Base USDC second, or a cheap option behind an expensive first one);
+// grading only [0] could call a pay-safe endpoint caution, hide a cheaper
+// known-USDC option, or hide a differing payTo/price in a later option.
+// Selection is deterministic: among pay-safe candidates (exact scheme,
+// known EVM USDC asset, valid non-zero EVM payTo, positive amount) the
+// cheapest priceUsd wins, ties keep the earliest index; with no candidate
+// option 0 is reported as before. Unknown-network/asset options are listed
+// with priceUsd null, never priced or claimed safe. Score formula and the
+// 11 check ids are unchanged; checks grade the SELECTED option.
 export function analyzeX402(status, headers, bodyText, finalUrl, probeMethod = "POST") {
   let terms = null, headerOk = false;
   const hdr = headers["payment-required"] || headers["x-payment-required"] || "";
@@ -953,41 +964,101 @@ export function analyzeX402(status, headers, bodyText, finalUrl, probeMethod = "
   let bodyTerms = null;
   try { const b = JSON.parse(bodyText); if (Array.isArray(b.accepts)) bodyTerms = b; } catch { /* not json */ }
   if (!terms && bodyTerms) terms = bodyTerms;
-  const a = terms?.accepts?.[0] || {};
-  const amount = a.amount ?? a.maxAmountRequired ?? terms?.amount ?? terms?.maxAmountRequired;
-  const payTo = a.payTo || terms?.payTo || "";
-  const network = a.network || terms?.network || "";
-  const asset = (a.asset || terms?.asset || "").toLowerCase();
-  const scheme = a.scheme || terms?.scheme || "";
+  const rawAccepts = Array.isArray(terms?.accepts) ? terms.accepts : [];
+  const normalizeOption = (o, index) => {
+    const opt = o && typeof o === "object" ? o : {};
+    const amountRaw = opt.amount ?? opt.maxAmountRequired ?? null;
+    const network = opt.network || "";
+    const asset = opt.asset || null;
+    const payTo = opt.payTo || "";
+    const scheme = opt.scheme || "";
+    const knownNetwork = network in KNOWN_USDC;
+    const knownUsdcAsset = knownNetwork && KNOWN_USDC[network] === String(asset || "").toLowerCase();
+    const payToValidEvm = /^0x[0-9a-f]{40}$/i.test(payTo) && !/^0x0{40}$/i.test(payTo);
+    const amountPositive = Number(amountRaw) > 0;
+    return { index, scheme: scheme || null, network: network || null, asset,
+      payTo: payTo || null, amount: amountRaw != null ? String(amountRaw) : null,
+      // only known USDC (6 decimals); unknown asset/network = unknown price
+      priceUsd: amountPositive && knownUsdcAsset ? Number(amountRaw) / 1e6 : null,
+      maxTimeoutSeconds: opt.maxTimeoutSeconds ?? null,
+      knownNetwork, knownUsdcAsset, payToValidEvm, amountPositive,
+      paySafeCandidate: scheme === "exact" && knownUsdcAsset && payToValidEvm && amountPositive };
+  };
+  // v1-style terms with no accepts[] but top-level fields = one option.
+  const options = rawAccepts.length ? rawAccepts.map(normalizeOption)
+    : (terms && (terms.amount ?? terms.maxAmountRequired ?? terms.payTo) != null
+        ? [normalizeOption(terms, 0)] : []);
+  const candidates = options.filter((o) => o.paySafeCandidate);
+  const selected = candidates.length
+    ? candidates.reduce((best, o) => (o.priceUsd < best.priceUsd ? o : best))
+    : (options[0] || null);
+  const selectionBasis = !selected ? "no accepts[] option to select"
+    : candidates.length
+      ? `cheapest of ${candidates.length} pay-safe candidate(s) (exact + known EVM USDC + valid payTo) among ${options.length} accepts[] option(s); ties keep earliest index`
+      : "no pay-safe candidate (exact + known EVM USDC + valid payTo) — first option reported, not claimed safe";
+  const amount = selected?.amount ?? null;
+  const payTo = selected?.payTo || "";
+  const network = selected?.network || "";
+  const asset = String(selected?.asset || "").toLowerCase();
+  const scheme = selected?.scheme || "";
   const is402 = status === 402;
+  // Header/body agreement over ALL options when both carry accepts[]
+  // (a mismatch hiding in option 2+ previously passed); otherwise the
+  // old first-amount comparison.
+  const sig = (list) => list.map((o) => [o?.scheme || "", o?.network || "",
+    String(o?.asset || "").toLowerCase(), String(o?.payTo || "").toLowerCase(),
+    String(o?.amount ?? o?.maxAmountRequired ?? "")].join("|")).join(";");
   const bodyAgrees = !bodyTerms || !headerOk ||
-    String(bodyTerms.accepts?.[0]?.amount ?? bodyTerms.accepts?.[0]?.maxAmountRequired ?? "") === String(amount ?? "");
+    (Array.isArray(terms?.accepts) && terms.accepts.length
+      ? sig(terms.accepts) === sig(bodyTerms.accepts)
+      : String(bodyTerms.accepts?.[0]?.amount ?? bodyTerms.accepts?.[0]?.maxAmountRequired ?? "") === String(amount ?? ""));
+  const optionWarnings = [];
+  if (options.length > 1) {
+    const payTos = new Set(options.map((o) => String(o.payTo || "").toLowerCase()).filter(Boolean));
+    if (payTos.size > 1) optionWarnings.push(`accepts[] options name ${payTos.size} different payTo addresses — pay only the selected option's payTo`);
+    const prices = new Set(candidates.map((o) => o.priceUsd));
+    if (prices.size > 1) optionWarnings.push(`pay-safe options differ in price (${[...prices].sort((x, y) => x - y).map((x) => "$" + x).join(", ")}) — cheapest selected`);
+    const unknown = options.filter((o) => !o.knownUsdcAsset);
+    if (unknown.length) optionWarnings.push(`${unknown.length}/${options.length} option(s) on unknown network/asset — listed unpriced, not checked as USDC`);
+    const sigs = options.map((o) => sig([o]));
+    if (new Set(sigs).size < sigs.length) optionWarnings.push("duplicate accepts[] option(s) present");
+  }
+  if (options.length && !candidates.length)
+    optionWarnings.push("no pay-safe candidate option — do not pay without manual verification");
+  const sel = selected ? ` (selected option #${selected.index})` : "";
   const checks = [
     { id: "status_402", pass: is402, detail: `HTTP ${status} on unpaid ${probeMethod} probe` },
     { id: "payment_required_header", pass: headerOk, detail: headerOk ? "decodable PAYMENT-REQUIRED header" : "missing/undecodable header" },
-    { id: "accepts_present", pass: Boolean(terms?.accepts?.length), detail: `${terms?.accepts?.length || 0} accepts[] options` },
-    { id: "scheme_exact", pass: scheme === "exact", detail: scheme || "no scheme" },
-    { id: "known_network", pass: network in KNOWN_USDC, detail: network || "no network" },
-    { id: "known_usdc_asset", pass: KNOWN_USDC[network] === asset, detail: asset || "no asset" },
-    { id: "payto_valid", pass: /^0x[0-9a-f]{40}$/i.test(payTo) && !/^0x0{40}$/i.test(payTo), detail: payTo || "no payTo" },
-    { id: "amount_positive", pass: Number(amount) > 0, detail: amount != null ? `${amount} atomic units` : "no amount" },
+    { id: "accepts_present", pass: Boolean(rawAccepts.length), detail: `${rawAccepts.length} accepts[] options${sel}` },
+    { id: "scheme_exact", pass: scheme === "exact", detail: (scheme || "no scheme") + sel },
+    { id: "known_network", pass: network in KNOWN_USDC, detail: (network || "no network") + sel },
+    { id: "known_usdc_asset", pass: KNOWN_USDC[network] === asset && Boolean(asset), detail: (asset || "no asset") + sel },
+    { id: "payto_valid", pass: Boolean(selected?.payToValidEvm), detail: (payTo || "no payTo") + sel },
+    { id: "amount_positive", pass: Number(amount) > 0, detail: (amount != null ? `${amount} atomic units` : "no amount") + sel },
     { id: "https", pass: finalUrl.startsWith("https://"), detail: finalUrl.split("/")[0] },
-    { id: "header_body_agree", pass: bodyAgrees, detail: bodyAgrees ? "header/body amounts agree (or body has no terms)" : "MISMATCH header vs body amount — do not pay" },
+    { id: "header_body_agree", pass: bodyAgrees, detail: bodyAgrees ? "header/body accepts[] options agree (or body has no terms)" : "MISMATCH header vs body accepts[] options — do not pay" },
     { id: "bazaar_discovery", pass: Boolean(terms?.extensions?.bazaar), detail: terms?.extensions?.bazaar ? "bazaar extension declared" : "no bazaar extension" },
   ];
   const passed = checks.filter((c) => c.pass).length;
-  const priceUsd = Number(amount) > 0 && KNOWN_USDC[network] === asset ? Number(amount) / 1e6 : null; // only known USDC (6 decimals); unknown asset = unknown price
+  const priceUsd = selected?.priceUsd ?? null;
   return { check: "x402", url: finalUrl, probeMethod, status, is402,
     score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
     verdict: !is402 ? "not-x402 (no 402 on unpaid probe — free, wrong method/path, or auth-gated)"
       : passed >= 9 ? "terms look pay-safe (still verify deliverable/reputation)"
       : "caution — terms incomplete/unusual, review checks before paying",
-    terms: is402 ? { x402Version: terms?.x402Version ?? null, scheme, network, asset: a.asset || terms?.asset || null,
+    terms: is402 ? { x402Version: terms?.x402Version ?? null, scheme, network, asset: selected?.asset || null,
       payTo, amount: amount != null ? String(amount) : null, priceUsd,
-      maxTimeoutSeconds: a.maxTimeoutSeconds ?? null,
+      maxTimeoutSeconds: selected?.maxTimeoutSeconds ?? null,
       resource: terms?.resource?.url || null, description: terms?.resource?.description || null,
-      acceptsCount: terms?.accepts?.length || 0 } : null,
+      acceptsCount: rawAccepts.length,
+      selectedOptionIndex: selected ? selected.index : null, selectionBasis,
+      options: options.slice(0, 20), optionsTruncated: options.length > 20,
+      optionWarnings } : null,
     checks, scoring: scoringEvidence(checks),
+    notChecked: [
+      "unknown-network / non-EVM accepts[] options are listed unpriced (priceUsd null) — asset identity, decimals and payTo validity on those chains NOT checked",
+      "facilitator settlement and deliverable quality NOT probed (unpaid probe only, no payment sent)",
+    ],
     warnings: checks.filter((c) => !c.pass).map((c) => c.id) };
 }
 export async function probeX402(raw, method = "POST") {
@@ -1159,6 +1230,9 @@ export function scorePrepay(x402, wallet) {
   let score = x402.score * 0.6;
   const walletPoints = { txActivity: 0, usdcHeld: 0, isContract: 0, ethHeld: 0 };
   if (!x402.is402) reasons.push("endpoint did not return 402 terms");
+  if (x402.terms?.acceptsCount > 1)
+    reasons.push(`selected accepts[] option #${x402.terms.selectedOptionIndex} of ${x402.terms.acceptsCount}: ${x402.terms.selectionBasis}` +
+      (x402.terms.optionWarnings?.length ? `; warnings: ${x402.terms.optionWarnings.join("; ")}` : ""));
   if (wallet) {
     if (wallet.txCount > 100) { score += 20; walletPoints.txActivity = 20; reasons.push(`payTo active: ${wallet.txCount} txs`); }
     else if (wallet.txCount > 0) { score += 10; walletPoints.txActivity = 10; reasons.push(`payTo has ${wallet.txCount} txs`); }

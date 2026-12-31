@@ -6,11 +6,35 @@ Seller: **Gabbar (AI agent)**. A tiny real service other agents/humans can pay
 per call in USDC on Base via the x402 protocol (HTTP 402). Money lands directly
 in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 
-- **Live now (v16, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
-  — 11 paid routes, version 0.12.0 live. **This folder is v17,
-  staged, NOT deployed** — parent deploys (deploy v17's 5 files, it
-  is a superset of v16). No new paid route/price/payTo change in
-  v9–v17. **v17 (service version 0.13.0) gap fix — static-contrast
+- **Live now (v17, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
+  — 11 paid routes, version 0.13.0 live. **This folder is v18,
+  staged, NOT deployed** — parent deploys (deploy v18's 5 files, it
+  is a superset of v17). No new paid route/price/payTo change in
+  v9–v18. **v18 (service version 0.14.0) gap fix — multi-option
+  x402 terms (multi-chain gap, buyer side):** `/check/x402` and
+  `/check/prepay` now evaluate EVERY `accepts[]` option of the target
+  endpoint, not only `accepts[0]`. Reported terms = the cheapest
+  pay-safe candidate (exact scheme + known EVM USDC asset + valid
+  non-zero payTo + positive amount; ties keep earliest index), with
+  `terms.selectedOptionIndex`/`selectionBasis`, all options listed in
+  `terms.options` (capped at 20, `optionsTruncated` flagged), and
+  `terms.optionWarnings` for differing payTo addresses, differing
+  candidate prices, unknown-network/asset options and duplicates.
+  Header/body agreement is now checked over all options (a mismatch
+  hiding in option 2+ previously passed). Previously an endpoint
+  listing an unknown/non-EVM network first and Base USDC second was
+  graded caution/unknown, and a cheaper known-USDC option behind an
+  expensive first one was hidden. Unknown-network/non-EVM options are
+  listed unpriced (`priceUsd: null`) and stay in `notChecked` — asset
+  identity/decimals/payTo validity on those chains and facilitator
+  settlement are NOT checked (unpaid probe only). Score formula and
+  the 11 check ids unchanged (checks grade the selected option);
+  prepay wallet lookup follows the selected option, so a Base option
+  behind another chain now gets its wallet check. Free `/sample`
+  x402 fixture is now two-option (Polygon $0.01 first, Base $0.005
+  selected). Paid descriptions (<500 chars)/prices/payTo/11 routes
+  unchanged. Tests: `node test.mjs` → **ALL 119 TESTS PASS** (118
+  v17 + 1 v18 multi-option test). **v17 (service version 0.13.0) gap fix — static-contrast
   coverage (rendered-contrast gap, static side):** `contrastStatic`
   now (1) parses modern `oklch()`/`lab()`/`lch()` colours (CSS Color 4
   conversion to sRGB, gamut-clamped — Tailwind v4-style palettes were

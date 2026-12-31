@@ -28,7 +28,7 @@ const BUNDLE_PRICE = process.env.BUNDLE_PRICE || "$0.004";
 const PREPAY_PRICE = process.env.PREPAY_PRICE || "$0.005";
 const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
-const SERVICE_VERSION = "0.13.0";
+const SERVICE_VERSION = "0.14.0";
 const BOOT_TIME = Date.now(); // process start; /status reports honest process uptime, never an SLA %
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
@@ -112,6 +112,7 @@ const LIMITS = [
   "Canonical/hreflang (v13): audit+meta report canonicalHreflang consistency (multiple/relative/cross-host/non-self canonical; hreflang codes/duplicates/x-default/self-reference) from static HTML; reciprocal hreflang return tags and canonical target status are notChecked, never claimed.",
   "Sponsor (v15/v16): GET /sponsor is free Someta Visual company/sponsor info (trading name, not yet a registered company; company website https://profound-kashata-dfe154.netlify.app/). A voluntary USDC tip to payTo buys no equity, token, revenue share, audit result or ranking; paid routes still charge per call.",
   "Indexability (v16): audit+meta report indexability (meta robots + X-Robots-Tag incl. bot-prefixed rules; noindex/none/nofollow/conflicts/duplicates) from static HTML + fetched headers; score formula unchanged (noindex often intentional, surfaced as evidence+fix). robots.txt crawl blocking, JS-injected meta and canonical-target indexability are notChecked, never claimed.",
+  "x402/prepay multi-option terms (v18): every accepts[] option of the target endpoint is evaluated, not only the first; the reported terms are the cheapest pay-safe candidate (exact scheme + known EVM USDC asset + valid payTo), all options are listed in terms.options with optionWarnings (differing payTo/prices, unknown options), and header/body agreement is checked over all options. Unknown-network/non-EVM options are listed unpriced (priceUsd null) and are notChecked, never claimed safe; facilitator settlement is not probed (unpaid probe only).",
   "Rate limit: 600 requests/minute per IP by default (RateLimit-* headers on every response; HTTP 429 structured error with Retry-After when exceeded; 429/402/error responses are never cached and never charged).",
 ];
 
@@ -384,7 +385,8 @@ const samplePayload = (req) => {
   const headers = analyzeHeaders({ "strict-transport-security": "max-age=31536000; includeSubDomains", "x-content-type-options": "nosniff" }, "https://example.com/", 200);
   const bundle = combineAgentReady({ meta, llms, robots, headers, url: "https://example.com/" });
   const x402Terms = { x402Version: 2, resource: { url: "https://example.com/paid", description: "fixture" },
-    accepts: [{ scheme: "exact", network: "eip155:8453", amount: "5000", asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", payTo: PAY_TO, maxTimeoutSeconds: 300 }],
+    accepts: [{ scheme: "exact", network: "eip155:137", amount: "10000", asset: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", payTo: PAY_TO, maxTimeoutSeconds: 300 },
+      { scheme: "exact", network: "eip155:8453", amount: "5000", asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", payTo: PAY_TO, maxTimeoutSeconds: 300 }],
     extensions: { bazaar: { info: {} } } };
   const x402Check = analyzeX402(402, { "payment-required": Buffer.from(JSON.stringify(x402Terms)).toString("base64") }, JSON.stringify(x402Terms), "https://example.com/paid", "POST");
   const prepayScore = scorePrepay(x402Check, { txCount: 120, usdc: 3.5, eth: 0.001, isContract: false });
