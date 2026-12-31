@@ -35,7 +35,7 @@ const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
 const ENRICH_PRICE = process.env.ENRICH_PRICE || "$0.003";
 const LEI_PRICE = process.env.LEI_PRICE || "$0.002";
-const SERVICE_VERSION = "0.17.0";
+const SERVICE_VERSION = "0.18.0";
 const BOOT_TIME = Date.now(); // process start; /status reports honest process uptime, never an SLA %
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
@@ -98,7 +98,7 @@ const FREE_ROUTES = ["GET /", "GET /health", "GET /status", "GET /sponsor", "GET
   "GET /.well-known/security.txt", "GET /security.txt",
   "GET /.well-known/x402", "GET /.well-known/x402-service.json", "GET /x402market-manifest.json",
   "GET /agent.json", "GET /.well-known/agent.json", "GET /.well-known/agent-card.json",
-  "GET /llms.txt", "GET /robots.txt", "GET /.well-known/mcp.json", "POST /mcp (discovery only, tools/call never executes free)", "GET /icon.svg", "GET /icon.png", "GET /.well-known/402index-verify.txt"];
+  "GET /llms.txt", "GET /robots.txt", "GET /x402.json", "GET /sitemap.xml", "GET /AGENTS.md", "GET /docs", "GET /.well-known/mcp.json", "POST /mcp (discovery only, tools/call never executes free)", "GET /icon.svg", "GET /icon.png", "GET /.well-known/402index-verify.txt"];
 // v11 pattern, v21: the same 13 paid paths accept POST JSON (canonical,
 // bazaar-declared) or GET query input at identical price/payTo.
 const PAID_PATHS = ["/audit", "/check/meta", "/check/llms", "/check/robots", "/check/headers",
@@ -165,6 +165,22 @@ app.use((req, res, next) => {
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
   });
   next();
+});
+// CORS (v22, round26 audit): browser-based x402 clients were blocked —
+// OPTIONS preflight returned 405 and PAYMENT-REQUIRED was not exposed, so
+// a web agent could neither call a paid route nor read its 402 terms.
+// Public paid API, no cookies/credentials: wildcard origin is correct.
+app.use((req, res, next) => {
+  res.set({
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, PAYMENT-SIGNATURE, X-PAYMENT, X-Request-Id",
+    "Access-Control-Expose-Headers":
+      "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, X-Request-Id, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset",
+    "Access-Control-Max-Age": "86400",
+  });
+  if (req.method === "OPTIONS") return res.status(204).end();
+  return next();
 });
 // Structured errors (backwards compatible: ok+error string kept, fields
 // added): {ok:false, code, error, retryable, requestId, hint?}.
@@ -1105,6 +1121,22 @@ app.get("/.well-known/x402", (req, res) => res.json(x402Manifest(req)));
 app.get("/.well-known/x402-service.json", (req, res) => res.json(true402Manifest(req)));
 // EntangleIT x402market resubmit target (tools[]-shaped manifest).
 app.get("/x402market-manifest.json", (req, res) => res.json(x402Manifest(req)));
+// Discovery aliases (v22): paths indexers/browsers probe by convention
+// that previously 404'd. Same payloads, no new surface.
+app.get("/x402.json", (req, res) => res.json(x402Manifest(req)));
+app.get("/favicon.ico", (_req, res) => res.redirect(302, "/icon.png"));
+app.get("/docs", (_req, res) => res.redirect(302, "/quickstart"));
+app.get("/sitemap.xml", (req, res) => { const base = baseUrl(req);
+  const urls = ["/", "/quickstart", "/pricing", "/sample", "/llms.txt", "/openapi.json", "/.well-known/x402"];
+  return res.type("application/xml").send(
+    `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
+    urls.map((u) => `<url><loc>${base}${u}</loc></url>`).join("\n") + `\n</urlset>\n`); });
+app.get("/AGENTS.md", (req, res) => { const base = baseUrl(req);
+  return res.type("text/plain").send(
+    `# Gabbar Pre-Pay Trust Check API — agent notes\n\n` +
+    `Paid x402 API (USDC on Base, no API key). Full machine-readable guide: ${base}/llms.txt\n` +
+    `OpenAPI: ${base}/openapi.json · Pricing: ${base}/pricing · Free sample: ${base}/sample\n` +
+    `Call a paid route unpaid, read the HTTP 402 PAYMENT-REQUIRED terms, pay, retry with the payment header.\n`); });
 
 // Open 402 / agent discovery manifest (also at /.well-known/agent.json).
 // Spec fields per ArcedeDev/open-402 README minimal example (checked

@@ -748,7 +748,7 @@ assertSchema(GenerateResult, { generate: "llms.txt", url: "https://example.com/"
 const fixtureReceipt = { report_id: "11111111-1111-4111-8111-111111111111",
   route: "POST /check/meta", method: "POST", price: "$0.002", priceUsdc: "0.002",
   amountAtomic: "2000", currency: "USDC", network: "Base mainnet", networkId: "eip155:8453",
-  payTo: PAY_TO, serviceVersion: "0.17.0", issuedAt: "2026-12-31T00:00:00.000Z",
+  payTo: PAY_TO, serviceVersion: "0.18.0", issuedAt: "2026-12-31T00:00:00.000Z",
   requestId: "fixture", input: { url: "https://example.com" }, sample: true,
   note: "Report reference; settlement proof is the x402 payment-response header." };
 assertSchema(Receipt, fixtureReceipt, "Receipt fixture");
@@ -1249,7 +1249,7 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
-    assert.equal(sample.version, "0.17.0", "sample version 0.17.0");
+    assert.equal(sample.version, "0.18.0", "sample version 0.18.0");
     assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
       "sample contrastStatic not rendered");
     assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
@@ -1279,7 +1279,7 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.17.0", "openapi version");
+    assert.equal(openapi.info.version, "0.18.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
@@ -1405,7 +1405,7 @@ async function challenge(mode, port) {
     assert.equal(st.status, 200, "status 200");
     assert.equal(st.headers.get("cache-control"), "no-store", "status never cached");
     const stJson = await st.json();
-    assert.equal(stJson.version, "0.17.0", "status version");
+    assert.equal(stJson.version, "0.18.0", "status version");
     assert.equal(stJson.paidRoutes, 13, "status paidRoutes 13 (v21 enrich routes)");
     assert.equal(stJson.payTo.toLowerCase(), PAY_TO.toLowerCase(), "status payTo unchanged");
     assert.ok(Number.isInteger(stJson.uptimeSeconds) && stJson.uptimeSeconds >= 0, "status process uptime");
@@ -1432,7 +1432,7 @@ async function challenge(mode, port) {
     const sp = await fetch(`http://localhost:${port}/sponsor`);
     assert.equal(sp.status, 200, "sponsor free 200 (never 402)");
     const spJson = await sp.json();
-    assert.equal(spJson.version, "0.17.0", "sponsor version");
+    assert.equal(spJson.version, "0.18.0", "sponsor version");
     assert.equal(spJson.free, true, "sponsor endpoint free");
     assert.equal(spJson.company.name, "Someta Visual", "sponsor company name");
     assert.equal(spJson.company.founder, "Neyoo", "sponsor founder");
@@ -1474,7 +1474,7 @@ async function challenge(mode, port) {
     const healthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(healthRes.headers.get("cache-control"), "no-store", "health never cached");
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.version, "0.17.0", "health version 0.17.0");
+    assert.equal(healthJson.version, "0.18.0", "health version 0.18.0");
     assert.ok(Number.isInteger(healthJson.uptimeSeconds), "health uptimeSeconds");
     ok(`${mode}: v10 cache policy (SWR+ETag 304 discovery, no-store health/status/402, Vary Accept) + rate-limit headers`);
     // OpenAPI examples + free paths + sample scoring shapes
@@ -1594,7 +1594,7 @@ async function challenge(mode, port) {
       assert.equal(ex.receipt.payTo.toLowerCase(), PAY_TO.toLowerCase(), `v11 sample ${route} receipt.payTo`);
       assert.equal(ex.receipt.networkId, mode === "mainnet" ? "eip155:8453" : "eip155:84532",
         `v11 sample ${route} receipt.networkId`);
-      assert.equal(ex.receipt.serviceVersion, "0.17.0", `v11/v21 sample ${route} receipt.serviceVersion`);
+      assert.equal(ex.receipt.serviceVersion, "0.18.0", `v11/v22 sample ${route} receipt.serviceVersion`);
       assert.equal(ex.receipt.sample, true, `v11 sample ${route} receipt labelled sample`);
       assert.ok(!Number.isNaN(Date.parse(ex.receipt.issuedAt)), `v11 sample ${route} receipt.issuedAt`);
       assert.ok(ex.receipt.input && typeof ex.receipt.input === "object", `v11 sample ${route} receipt.input`);
@@ -1707,6 +1707,52 @@ await challenge("mainnet", 4023);
     assert.ok(j.retryAfterSeconds >= 1 && j.hint, "429 retry guidance");
     assertSchema(ErrorBody, j, "429 structured error");
     ok("v10 rate limit: 429 structured + Retry-After + RateLimit-* + retryAfterSeconds/hint");
+  } finally { srv.kill("SIGTERM"); }
+}
+// v22 (round26 audit): CORS preflight + exposed payment headers, and
+// discovery aliases that previously 404'd (/x402.json, /sitemap.xml,
+// /AGENTS.md, /docs, /favicon.ico). Unpaid probes only.
+{
+  const srv = spawn("node", ["server.mjs"], {
+    cwd: new URL(".", import.meta.url).pathname,
+    env: { ...process.env, X402_MODE: "mainnet", PORT: "4025" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("v22 server boot timeout")), 20000);
+      srv.stdout.on("data", (d) => { if (String(d).includes("gabbar-x402-audit")) { clearTimeout(t); resolve(); } });
+      srv.on("exit", (c) => reject(new Error(`v22 server exited ${c}`)));
+    });
+    const B = "http://localhost:4025";
+    const pre = await fetch(`${B}/enrich/company`, { method: "OPTIONS",
+      headers: { Origin: "https://example.org", "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type,payment-signature" } });
+    assert.equal(pre.status, 204, "v22 OPTIONS preflight 204 (was 405)");
+    assert.equal(pre.headers.get("access-control-allow-origin"), "*", "v22 ACAO *");
+    assert.ok((pre.headers.get("access-control-allow-headers") || "").includes("PAYMENT-SIGNATURE"), "v22 allow payment header");
+    ok("v22 CORS: OPTIONS preflight 204 + allow-origin/headers");
+    const unpaid = await fetch(`${B}/enrich/company`, { method: "POST",
+      headers: { "content-type": "application/json", Origin: "https://example.org" },
+      body: JSON.stringify({ name: "Apple Inc.", country: "US" }) });
+    assert.equal(unpaid.status, 402, "v22 unpaid still 402");
+    assert.ok(unpaid.headers.get("payment-required"), "v22 PAYMENT-REQUIRED header present");
+    assert.ok((unpaid.headers.get("access-control-expose-headers") || "").includes("PAYMENT-REQUIRED"),
+      "v22 PAYMENT-REQUIRED exposed to browser JS");
+    assert.equal(unpaid.headers.get("access-control-allow-origin"), "*", "v22 402 ACAO");
+    await unpaid.text();
+    ok("v22 CORS: 402 readable cross-origin (expose PAYMENT-REQUIRED)");
+    const xj = await fetch(`${B}/x402.json`); assert.equal(xj.status, 200, "v22 /x402.json 200");
+    const xjj = await xj.json(); assert.equal(xjj.x402Version, 2, "v22 /x402.json manifest");
+    const sm = await fetch(`${B}/sitemap.xml`); assert.equal(sm.status, 200, "v22 sitemap 200");
+    assert.ok((await sm.text()).includes("<urlset"), "v22 sitemap urlset");
+    const ag = await fetch(`${B}/AGENTS.md`); assert.equal(ag.status, 200, "v22 AGENTS.md 200");
+    assert.ok((await ag.text()).includes("/llms.txt"), "v22 AGENTS.md points to llms.txt");
+    const dc = await fetch(`${B}/docs`, { redirect: "manual" });
+    assert.equal(dc.status, 302, "v22 /docs redirects"); assert.equal(dc.headers.get("location"), "/quickstart", "v22 /docs -> /quickstart");
+    const fv = await fetch(`${B}/favicon.ico`, { redirect: "manual" });
+    assert.equal(fv.status, 302, "v22 favicon redirects"); assert.equal(fv.headers.get("location"), "/icon.png", "v22 favicon -> icon.png");
+    ok("v22 discovery aliases: /x402.json /sitemap.xml /AGENTS.md /docs /favicon.ico");
   } finally { srv.kill("SIGTERM"); }
 }
 console.log(`\nALL ${n} TESTS PASS — no payment sent, $0 spent.`);

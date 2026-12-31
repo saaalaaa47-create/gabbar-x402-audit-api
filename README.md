@@ -11,8 +11,15 @@ pays a URL or installs a package, `/check/prepay`, `/check/trust-verdict`,
 `/check/package-safety` $0.005 each return PAY / CAUTION / AVOID; full
 website audit `/audit` $0.01 is secondary.
 
-- **This folder is v21 (service version 0.17.0), staged, NOT deployed** —
-  parent deploys (exact steps: `~/workspace/money-machine/round19-v21-2027-01-01.md`).
+- **This folder is v22 (service version 0.18.0), staged, NOT deployed** —
+  parent deploys (exact steps: `~/workspace/money-machine/round26-audit-2027-01-01.md`).
+  v22 (round26 audit fix): CORS for browser x402 clients (OPTIONS preflight
+  204, PAYMENT-REQUIRED exposed — was 405/blocked) + discovery aliases
+  /x402.json, /sitemap.xml, /AGENTS.md, /docs, /favicon.ico (were 404).
+  Routes/prices/payTo/logic unchanged; audit/schemas/gleif byte-identical
+  to v21. Tests: `node test.mjs` → **ALL 133 TESTS PASS** (130 v21 + 3 v22).
+- v21 (0.17.0) is LIVE on Railway since 31 Dec 2026 (13 routes verified
+  round26); its staging note below is history.
   v21 adds the two enrichment routes above (13 paid routes total;
   `gleif.mjs` new, zero deps, cache + 50/min upstream guard under GLEIF's
   60/min limit) and repositions service copy enrichment-first. Existing
