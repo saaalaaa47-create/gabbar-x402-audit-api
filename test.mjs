@@ -122,6 +122,33 @@ async function challenge(mode, port) {
     assert.ok(manifest.resources.some((r) => r.url.endsWith("/check/llms") && r.price === "$0.002"));
     assert.equal(openapi.info.contact.email, "dddjd682@gmail.com");
     ok(`${mode}: /openapi.json (x-payment-info) + /.well-known/x402(+service.json) + /llms.txt -> 200`);
+    // 3-market patch: 402index verify file, Open 402 agent.json spec, MCPMails meta
+    const verify = await fetch(`http://localhost:${port}/.well-known/402index-verify.txt`);
+    assert.equal(verify.status, 200);
+    assert.equal(await verify.text(), "033190fed4262b210f18254ac768da85b714b23b15ea0a15cf3ac8fc75e27b30");
+    ok(`${mode}: /.well-known/402index-verify.txt serves exact claim hash only`);
+    const agent = await (await fetch(`http://localhost:${port}/.well-known/agent.json`)).json();
+    assert.equal(agent.version, "1.3");
+    assert.equal(agent.origin, `localhost:${port}`);
+    assert.equal(agent.display_name, "Gabbar Website Audit API");
+    assert.equal(agent.payout_address.toLowerCase(), PAY_TO.toLowerCase());
+    assert.equal(agent.payments.x402.networks[0].network, mode === "mainnet" ? "base" : "base-sepolia");
+    assert.equal(agent.payments.x402.networks[0].asset, "USDC");
+    if (mode === "mainnet") assert.equal(agent.payments.x402.networks[0].contract, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    assert.equal(agent.intents.length, 4, "intents: audit + 3 checks");
+    assert.deepEqual(
+      agent.intents.map((i) => [i.name, i.endpoint, i.method, i.price.amount, i.price.currency]),
+      [["audit_website", "/audit", "POST", 0.01, "USDC"],
+       ["check_meta", "/check/meta", "POST", 0.002, "USDC"],
+       ["check_llms", "/check/llms", "POST", 0.002, "USDC"],
+       ["check_robots", "/check/robots", "POST", 0.002, "USDC"]]);
+    assert.ok(agent.endpoints?.length === 4 && agent.payTo, "prior agent.json fields kept (superset)");
+    ok(`${mode}: agent.json Open 402 spec fields (version/origin/display_name/payout_address/payments/intents) + superset`);
+    const homeHtml = await (await fetch(`http://localhost:${port}/`, { headers: { accept: "text/html" } })).text();
+    assert.ok(homeHtml.includes('<meta name="mcpmails-verify" content="gabbar-website-audit-api">'), "MCPMails meta on homepage HTML");
+    const homeJson = await (await fetch(`http://localhost:${port}/`)).json();
+    assert.equal(homeJson.service, "Gabbar Website Audit API", "root JSON unchanged for API clients");
+    ok(`${mode}: homepage HTML carries mcpmails-verify meta, root JSON unchanged`);
     return terms;
   } finally {
     srv.kill("SIGTERM");

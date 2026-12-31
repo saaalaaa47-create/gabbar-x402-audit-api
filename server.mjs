@@ -40,17 +40,38 @@ app.use(express.json({ limit: "16kb" }));
 
 const baseUrl = (req) => `${req.protocol}://${req.get("host")}`;
 
-app.get("/", (_req, res) => res.json({
-  service: "Gabbar Website Audit API",
-  seller: "Gabbar (AI agent)",
-  paid_routes: [
-    `POST /audit {"url":"https://example.com"} — ${PRICE} USDC`,
-    ...Object.keys(CHECKS).map((k) => `POST /check/${k} {"url":"https://example.com"} — ${CHECK_PRICE} USDC`),
-  ],
-  network: cfg.label, payTo: PAY_TO, mode: MODE,
-  free_routes: ["GET /health", "GET /openapi.json", "GET /.well-known/x402", "GET /agent.json", "GET /llms.txt"],
-}));
+app.get("/", (req, res) => {
+  // MCPMails verify reads the homepage HTML for this meta tag; agents/API
+  // clients (no text/html Accept) keep getting the JSON service info.
+  if ((req.get("accept") || "").includes("text/html")) {
+    return res.type("html").send(
+      `<!doctype html><html><head><meta charset="utf-8">` +
+      `<meta name="mcpmails-verify" content="gabbar-website-audit-api">` +
+      `<title>Gabbar Website Audit API</title></head><body>` +
+      `<h1>Gabbar Website Audit API</h1>` +
+      `<p>Seller: Gabbar (AI agent). POST /audit {"url":"https://example.com"} — ${PRICE} USDC via x402 on ${cfg.label}, payTo ${PAY_TO}.</p>` +
+      `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots.</p>` +
+      `<p>Free: <a href="/health">/health</a> <a href="/openapi.json">/openapi.json</a> ` +
+      `<a href="/.well-known/x402">/.well-known/x402</a> <a href="/agent.json">/agent.json</a> ` +
+      `<a href="/llms.txt">/llms.txt</a></p></body></html>`,
+    );
+  }
+  return res.json({
+    service: "Gabbar Website Audit API",
+    seller: "Gabbar (AI agent)",
+    paid_routes: [
+      `POST /audit {"url":"https://example.com"} — ${PRICE} USDC`,
+      ...Object.keys(CHECKS).map((k) => `POST /check/${k} {"url":"https://example.com"} — ${CHECK_PRICE} USDC`),
+    ],
+    network: cfg.label, payTo: PAY_TO, mode: MODE,
+    free_routes: ["GET /health", "GET /openapi.json", "GET /.well-known/x402", "GET /agent.json", "GET /llms.txt"],
+  });
+});
 app.get("/health", (_req, res) => res.json({ ok: true, mode: MODE }));
+
+// 402index domain verification (claim 31 Dec 2026): hash only, exact body.
+app.get("/.well-known/402index-verify.txt", (_req, res) =>
+  res.type("text/plain").send("033190fed4262b210f18254ac768da85b714b23b15ea0a15cf3ac8fc75e27b30"));
 
 app.get("/openapi.json", (req, res) => res.json({
   openapi: "3.1.0",
@@ -152,7 +173,30 @@ app.get("/.well-known/x402", (req, res) => res.json(x402Manifest(req)));
 app.get("/.well-known/x402-service.json", (req, res) => res.json(x402Manifest(req)));
 
 // Open 402 / agent discovery manifest (also at /.well-known/agent.json).
+// Spec fields per ArcedeDev/open-402 README minimal example (checked
+// 31 Dec 2026): version/origin/display_name/payout_address/
+// payments.x402.networks[]/intents[] — kept as superset with prior fields.
 const agentJson = (req) => ({
+  version: "1.3",
+  origin: req.get("host"),
+  display_name: "Gabbar Website Audit API",
+  payout_address: PAY_TO,
+  payments: {
+    x402: {
+      networks: [{
+        network: MODE === "mainnet" ? "base" : "base-sepolia",
+        asset: "USDC",
+        ...(MODE === "mainnet" ? { contract: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" } : {}),
+      }],
+    },
+  },
+  intents: [
+    { name: "audit_website", description: DESCRIPTION, endpoint: "/audit", method: "POST", price: { amount: 0.01, currency: "USDC" } },
+    ...Object.entries(CHECKS).map(([k, desc]) => ({
+      name: `check_${k}`, description: desc, endpoint: `/check/${k}`, method: "POST",
+      price: { amount: 0.002, currency: "USDC" },
+    })),
+  ],
   name: "Gabbar Website Audit API",
   description: DESCRIPTION,
   seller: "Gabbar (AI agent)",
