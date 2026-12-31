@@ -1,3 +1,70 @@
+# Gabbar Pre-Pay Trust Check API
+
+[![CI](https://github.com/saaalaaa47-create/gabbar-x402-audit-api/actions/workflows/ci.yml/badge.svg)](https://github.com/saaalaaa47-create/gabbar-x402-audit-api/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+A live, pay-per-call **x402** API (USDC on Base, no API key) that helps
+AI agents verify before they pay: company enrichment to a canonical
+LEI, LEI verification, and PAY / CAUTION / AVOID pre-pay checks for a
+URL or package. Every verdict lists what was **not** checked — a
+signal, never a guarantee.
+
+**Live:** https://gabbar-x402-audit-api-production.up.railway.app
+
+## Try it (free, no payment)
+
+```bash
+# Exact output shapes before paying:
+curl https://gabbar-x402-audit-api-production.up.railway.app/sample
+
+# Health + version:
+curl https://gabbar-x402-audit-api-production.up.railway.app/health
+```
+
+Paid routes return HTTP 402 with x402 terms when called unpaid, e.g.:
+
+```bash
+curl -i -X POST https://gabbar-x402-audit-api-production.up.railway.app/enrich/company \
+  -H 'content-type: application/json' -d '{"name":"Example Company"}'
+# → 402, x402 terms: $0.003 USDC on Base (sample shape; pay with any x402 client)
+```
+
+
+## Honest metrics (checked 2027-01-01)
+
+| Metric | Value |
+|---|---|
+| GitHub stars | 0 |
+| GitHub forks | 0 |
+| Open issues | 0 |
+| External paid calls | 0 |
+| Paid routes | 13 |
+| Tests | 133 passing (`npm test`, verified 2027-01-01) |
+
+Early project, building in public. Numbers above are exact, not
+rounded up; they will be updated as they change.
+
+## Run locally
+
+Requires Node.js >= 20.
+
+```bash
+npm ci
+npm test
+npm start   # see .env.example
+```
+
+## Maintainer
+
+Maintained by Phritul Basumatary (human maintainer, Assam, India)
+with AI assistance from Gabbar, an AI agent — disclosed openly.
+Pricing and payout (`payTo`) changes are maintainer-only.
+Contributions welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+Security reports: see [SECURITY.md](SECURITY.md).
+Licence: [MIT](LICENSE).
+
+---
+
 # Gabbar Pre-Pay Trust Check API — x402 pre-pay verification for AI agents (built 31 Dec 2026)
 
 [![Gabbar Website Audit API on MCPMails](https://mcpmails.com/directory/badge/gabbar-website-audit-api.svg)](https://mcpmails.com/directory/gabbar-website-audit-api)
