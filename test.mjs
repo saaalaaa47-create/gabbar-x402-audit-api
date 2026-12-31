@@ -7,7 +7,9 @@
 import { spawn } from "node:child_process";
 import http from "node:http";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
-  PackageResult, GenerateResult, ErrorBody, Receipt, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
+  PackageResult, GenerateResult, EnrichCompanyResult, LeiLookupResult, ErrorBody, Receipt,
+  UrlInput, UrlMethodInput, PackageInput, CompanyInput, LeiInput, wrap } from "./schemas.mjs";
+import { createGleifClient, GleifError, validateLei, normalizeName, coreName, scoreMatch, normalizeRecord } from "./gleif.mjs";
 import assert from "node:assert";
 import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, analyzeDomainAuth, checkDomainAuth, analyzeSitemap, analyzeSecurityTxt, analyzeCanonicalHreflang, analyzeStructuredData, analyzeIndexability, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, analyzeStaticContrast, contrastRatio, parseCssColor, extractTlsChain, LOOKALIKE_BRANDS, LOOKALIKE_BRAND_COUNT, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety, scoringEvidence, gradeFor } from "./audit.mjs";
 
@@ -746,7 +748,7 @@ assertSchema(GenerateResult, { generate: "llms.txt", url: "https://example.com/"
 const fixtureReceipt = { report_id: "11111111-1111-4111-8111-111111111111",
   route: "POST /check/meta", method: "POST", price: "$0.002", priceUsdc: "0.002",
   amountAtomic: "2000", currency: "USDC", network: "Base mainnet", networkId: "eip155:8453",
-  payTo: PAY_TO, serviceVersion: "0.16.0", issuedAt: "2026-12-31T00:00:00.000Z",
+  payTo: PAY_TO, serviceVersion: "0.17.0", issuedAt: "2026-12-31T00:00:00.000Z",
   requestId: "fixture", input: { url: "https://example.com" }, sample: true,
   note: "Report reference; settlement proof is the x402 payment-response header." };
 assertSchema(Receipt, fixtureReceipt, "Receipt fixture");
@@ -758,7 +760,7 @@ assert.ok(schemaErrors(wrap("result", CheckResult), { ok: true, result: meta }).
 assertSchema(ErrorBody, { ok: false, code: "invalid_input", error: "url is required",
   retryable: false, requestId: "abc", hint: 'body must be {"url":"https://..."}' }, "ErrorBody");
 assert.ok(schemaErrors(ErrorBody, { ok: false, error: "old shape" }).length > 0, "old error shape rejected by ErrorBody");
-ok("schemas: all 11-route result shapes validate vs real analyzer fixtures (incl parts-null, null terms, installScripts objects)");
+ok("schemas: all 13-route result shapes validate vs real analyzer fixtures (incl parts-null, null terms, installScripts objects)");
 // input schemas: accept documented, reject undocumented/invalid
 assertSchema(UrlInput, { url: "https://example.com" }, "UrlInput ok");
 assert.ok(schemaErrors(UrlInput, { url: "ftp://example.com" }).length > 0, "UrlInput rejects ftp");
@@ -770,6 +772,87 @@ assertSchema(PackageInput, { ecosystem: "pypi", name: "requests", version: "2.32
 assert.ok(schemaErrors(PackageInput, { ecosystem: "gem", name: "rails" }).length > 0,
   "PackageInput rejects gem");
 ok("schemas: input schemas accept documented bodies, reject ftp/DELETE/gem/missing-url");
+assertSchema(CompanyInput, { name: "Apple Inc.", country: "US", limit: 5, includeParents: false }, "CompanyInput ok");
+assert.ok(schemaErrors(CompanyInput, { name: "A" }).length > 0, "CompanyInput rejects 1-char name");
+assert.ok(schemaErrors(CompanyInput, { name: "Apple", country: "USA" }).length > 0, "CompanyInput rejects country USA");
+assert.ok(schemaErrors(CompanyInput, { name: "Apple", limit: 11 }).length > 0, "CompanyInput rejects limit 11");
+assertSchema(LeiInput, { lei: "HWUPKR0MPOU8FGXBT394" }, "LeiInput ok");
+assert.ok(schemaErrors(LeiInput, { lei: "SHORT" }).length > 0, "LeiInput rejects short LEI");
+ok("schemas: CompanyInput/LeiInput accept documented, reject short name/country/limit/LEI");
+
+// v21 GLEIF unit tests (offline injected fetch, ported from gleif-prototype
+// round 18; live GLEIF section stays env-gated there, not in this suite).
+{
+  assert.ok(validateLei("HWUPKR0MPOU8FGXBT394").valid, "Apple LEI checksum valid");
+  assert.ok(validateLei("hwupkr0mpou8fgxbt394").valid, "lowercase LEI normalized");
+  assert.ok(!validateLei("HWUPKR0MPOU8FGXBT395").valid, "bad check digit rejected");
+  assert.ok(!validateLei("SHORT").valid && !validateLei(123).valid, "malformed LEI rejected");
+  assert.equal(normalizeName("Société Générale S.A."), "societe generale s a");
+  assert.equal(coreName("Apple Inc."), "apple");
+  assert.equal(coreName("Reliance Industries Limited"), "reliance industries");
+  ok("v21 gleif unit: LEI mod-97 checksum + name normalization/suffix strip");
+  const fixture = (name, country, status = "ACTIVE", reg = "ISSUED", parent = false) => ({
+    id: "5493006KMX84FGWQWF37", links: { self: "https://api.gleif.org/api/v1/lei-records/5493006KMX84FGWQWF37" },
+    attributes: { lei: "5493006KMX84FGWQWF37", bic: ["DEUTDEFFXXX"], conformityFlag: "CONFORMING",
+      entity: { legalName: { name }, otherNames: [], status, category: "GENERAL", jurisdiction: country,
+        legalForm: { id: "6W4X" }, registeredAs: "HRB 30000", registeredAt: { id: "RA000529" },
+        legalAddress: { addressLines: ["Taunusanlage 12"], city: "Frankfurt", region: "DE-HE", postalCode: "60325", country },
+        headquartersAddress: null, creationDate: "1870-01-01T00:00:00Z", successorEntity: { lei: null } },
+      registration: { status: reg, initialRegistrationDate: "2012-01-01T00:00:00Z", lastUpdateDate: "2026-01-01T00:00:00Z",
+        nextRenewalDate: "2027-06-01T00:00:00Z", corroborationLevel: "FULLY_CORROBORATED", managingLou: "5493001KJTIIGC8Y1R12" } },
+    relationships: { "direct-parent": { links: parent ? { related: "https://x/direct-parent" } : { "reporting-exception": "https://x/exc" } },
+                     "ultimate-parent": { links: { "reporting-exception": "https://x/exc" } } },
+  });
+  const ent = normalizeRecord(fixture("Deutsche Bank AG", "DE"));
+  assert.equal(ent.legalName, "Deutsche Bank AG"); assert.equal(ent.registeredAs, "HRB 30000");
+  assert.ok(ent.legalAddress.formatted.includes("Frankfurt") && ent.hasDirectParent === false);
+  assert.equal(scoreMatch("Deutsche Bank AG", ent, "DE").score, 100);
+  assert.ok(scoreMatch("Deutsche Bank", ent, "US").score < scoreMatch("Deutsche Bank", ent, "DE").score);
+  assert.ok(scoreMatch("Deutsche Bank AG",
+    normalizeRecord(fixture("Deutsche Bank AG", "DE", "INACTIVE", "LAPSED"))).score < 90);
+  ok("v21 gleif unit: record flattening + scoring (exact=100, country/inactive/lapsed penalized)");
+  const fakeFetch = async (url) => {
+    const json = (body, status = 200) => ({ ok: status < 300, status, headers: { get: () => null }, json: async () => body });
+    if (String(url).includes("/direct-parent")) return json({ data: fixture("Parent Co AG", "DE") });
+    if (String(url).includes("filter")) return json({ meta: { goldenCopy: { publishDate: "2026-12-31T08:00:00Z" }, pagination: { total: 1 } },
+      data: [fixture("Deutsche Bank AG", "DE", "ACTIVE", "ISSUED", true)] });
+    if (String(url).endsWith("/lei-records/HWUPKR0MPOU8FGXBT394")) return json({ meta: {}, data: fixture("Apple Inc.", "US") });
+    return json({ errors: [] }, 404);
+  };
+  const unit = createGleifClient({ fetchImpl: fakeFetch });
+  const r1 = await unit.enrichCompany({ name: "Deutsche Bank", country: "DE", includeParents: true });
+  assert.equal(r1.result.verdict, "EXACT_MATCH");
+  assert.equal(r1.result.bestMatch.directParent.legalName, "Parent Co AG");
+  assert.equal(r1.result.source.licence, "CC0 1.0");
+  assert.ok(/Not affiliated/.test(r1.result.source.endorsement));
+  assertSchema(EnrichCompanyResult, r1.result, "enrichCompany vs EnrichCompanyResult");
+  const beforeCalls = unit.stats.upstreamCalls;
+  const r2 = await unit.enrichCompany({ name: "Deutsche Bank", country: "DE" });
+  assert.equal(r2.result.cached, true); assert.equal(unit.stats.upstreamCalls, beforeCalls);
+  const lr = await unit.enrichLei({ lei: "HWUPKR0MPOU8FGXBT394" });
+  assert.ok(["ACTIVE_ISSUED", "CHECK_WARNINGS"].includes(lr.result.verdict));
+  assertSchema(LeiLookupResult, lr.result, "enrichLei vs LeiLookupResult");
+  const nf = await unit.enrichLei({ lei: "5493006KMX84FGWQWF37" });
+  assert.ok(["NOT_FOUND", "ACTIVE_ISSUED", "CHECK_WARNINGS"].includes(nf.result.verdict));
+  assertSchema(LeiLookupResult, nf.result, "enrichLei verdict envelope vs schema");
+  await assert.rejects(() => unit.enrichCompany({ name: "x" }),
+    (e) => e instanceof GleifError && e.code === "INVALID_INPUT");
+  await assert.rejects(() => unit.enrichCompany({ name: "Apple", country: "USA" }), /ISO-2/);
+  await assert.rejects(() => unit.enrichLei({ lei: "HWUPKR0MPOU8FGXBT395" }), /invalid LEI/);
+  ok("v21 gleif unit: enrich+parents, CC0/no-endorsement, cache 0-upstream, LEI verdicts, INVALID_INPUT paths, result schemas");
+  let n429 = 0;
+  const flaky = createGleifClient({ fetchImpl: async () => {
+    n429++;
+    if (n429 === 1) return { ok: false, status: 429, headers: { get: () => "0.1" }, json: async () => ({}) };
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ meta: {}, data: fixture("Apple Inc.", "US") }) };
+  } });
+  const rr = await flaky.enrichLei({ lei: "HWUPKR0MPOU8FGXBT394" });
+  assert.equal(rr.result.entity.legalName, "Apple Inc."); assert.equal(flaky.stats.retries, 1);
+  const dead = createGleifClient({ fetchImpl: async () => { throw new Error("network down"); } });
+  await assert.rejects(() => dead.enrichLei({ lei: "HWUPKR0MPOU8FGXBT394" }),
+    (e) => e instanceof GleifError && e.code === "UPSTREAM_UNREACHABLE");
+  ok("v21 gleif unit: 429 retry-then-success; dead upstream -> GleifError UPSTREAM_UNREACHABLE (handler 502)");
+}
 
 // 2+3) server 402 challenges
 async function challenge(mode, port) {
@@ -898,21 +981,82 @@ async function challenge(mode, port) {
     assert.equal((await fetch(`http://localhost:${port}/check/package-safety`)).status, 402, "GET package probe 402");
     assert.equal((await fetch(`http://localhost:${port}/check/package-safety`, { method: "HEAD" })).status, 402, "HEAD package probe 402");
     ok(`${mode}: POST /check/package-safety unpaid -> 402 amount=5000 ($0.005), bazaar declared, GET/HEAD probes 402`);
+    // v21 enrich routes: unpaid 402 amounts 3000/2000, bazaar, GET/HEAD probes,
+    // validation hybrid (empty=402, present-invalid=400 pre-payment).
+    for (const [path, body, amount, price] of [
+      ["/enrich/company", { name: "Apple Inc.", country: "US" }, "3000", "$0.003"],
+      ["/enrich/lei", { lei: "HWUPKR0MPOU8FGXBT394" }, "2000", "$0.002"],
+    ]) {
+      const r = await fetch(`http://localhost:${port}${path}`, { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal(r.status, 402, `POST ${path} expected 402 got ${r.status}`);
+      const t = JSON.parse(Buffer.from(r.headers.get("payment-required"), "base64").toString("utf8"));
+      assert.equal(String(t.accepts?.[0]?.amount), amount, `POST ${path} amount ${amount} (${price})`);
+      assert.equal((t.accepts?.[0]?.payTo || "").toLowerCase(), PAY_TO.toLowerCase(), `POST ${path} payTo`);
+      assert.equal(t.accepts?.[0]?.network, mode === "mainnet" ? "eip155:8453" : "eip155:84532", `POST ${path} network`);
+      assert.ok(t.extensions?.bazaar, `POST ${path} bazaar declared`);
+      assert.ok((t.resource?.description || "").includes("GLEIF"), `POST ${path} description names GLEIF source`);
+      assert.ok((t.resource?.description || "").includes("not affiliated"), `POST ${path} description no-endorsement`);
+      const bj = await r.json();
+      assert.equal(String(bj.accepts?.[0]?.amount), amount, `POST ${path} 402 body amount mirrors header`);
+      assert.equal((await fetch(`http://localhost:${port}${path}`)).status, 402, `GET ${path} probe 402`);
+      assert.equal((await fetch(`http://localhost:${port}${path}`, { method: "HEAD" })).status, 402, `HEAD ${path} probe 402`);
+      const empty = await fetch(`http://localhost:${port}${path}`, { method: "POST",
+        headers: { "content-type": "application/json" }, body: "{}" });
+      assert.equal(empty.status, 402, `POST ${path} empty-body unpaid still 402 (probe compat)`);
+      await empty.text();
+    }
+    ok(`${mode}: v21 POST /enrich/company unpaid -> 402 amount=3000 ($0.003), /enrich/lei -> 402 amount=2000 ($0.002), bazaar+GLEIF/no-endorsement copy, GET/HEAD/empty probes 402`);
+    for (const [path, body, label] of [
+      ["/enrich/company", { name: "A" }, "1-char name"],
+      ["/enrich/company", { name: "Apple", country: "USA" }, "country USA"],
+      ["/enrich/company", { name: "Apple", limit: 11 }, "limit 11"],
+      ["/enrich/company", { name: "Apple", includeParents: "yes" }, "includeParents yes"],
+      ["/enrich/company", { name: 42 }, "name number"],
+      ["/enrich/lei", { lei: "HWUPKR0MPOU8FGXBT395" }, "LEI bad checksum"],
+      ["/enrich/lei", { lei: "SHORT" }, "LEI short"],
+    ]) {
+      const r = await fetch(`http://localhost:${port}${path}`, { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal(r.status, 400, `v21 ${label}: present-but-invalid unpaid -> 400 pre-payment, got ${r.status}`);
+      const j = await r.json();
+      assertSchema(ErrorBody, j, `v21 ${label} structured error`);
+      assert.equal(j.code, "invalid_input", `v21 ${label} code`);
+      assert.ok(!("report_id" in j) && !("receipt" in j), `v21 ${label} error no report/receipt`);
+    }
+    for (const [path, headers, label] of [
+      ["/enrich/company", { "payment-signature": "dummy-not-a-payment" }, "payment header + missing name"],
+      ["/enrich/lei", { "x-payment": "dummy" }, "payment header + missing lei"],
+    ]) {
+      const r = await fetch(`http://localhost:${port}${path}`, { method: "POST",
+        headers: { "content-type": "application/json", ...headers }, body: "{}" });
+      assert.equal(r.status, 400, `v21 ${label} -> 400 before verify, got ${r.status}`);
+      await r.text();
+    }
+    const putEnrich = await fetch(`http://localhost:${port}/enrich/company`, { method: "PUT",
+      headers: { "content-type": "application/json" }, body: "{}" });
+    assert.equal(putEnrich.status, 405, "PUT /enrich/company 405");
+    assert.equal(putEnrich.headers.get("allow"), "POST, GET", "PUT enrich Allow POST, GET");
+    await putEnrich.text();
+    ok(`${mode}: v21 enrich validation hybrid (invalid=400 structured pre-payment, payment-header missing=400 pre-verify, PUT=405)`);
     // v19 slim 402: every paid route challenge body <=3072 bytes and
     // PAYMENT-REQUIRED header <=4096 chars (v18: /audit 9338/12452,
     // /check/agent-ready 11494/15328 — dropped a python-urllib client;
     // >8KB headers also break common proxy/client header limits).
     // Bazaar input + compact output example kept, full output schema
     // NOT in the challenge (still in OpenAPI/manifest, checked below);
-    // amounts/payTo unchanged on all 11 routes.
+    // amounts/payTo unchanged on all 13 routes (v21 enrich 3000/2000).
     const slimRoutes = [["/audit","10000"],["/check/meta","2000"],["/check/llms","2000"],
       ["/check/robots","2000"],["/check/headers","2000"],["/check/x402","2000"],
       ["/check/agent-ready","4000"],["/check/trust-verdict","5000"],["/generate/llms","5000"],
-      ["/check/prepay","5000"],["/check/package-safety","5000"]];
+      ["/check/prepay","5000"],["/check/package-safety","5000"],
+      ["/enrich/company","3000"],["/enrich/lei","2000"]];
     let maxBody = 0, maxHdr = 0;
     for (const [path, amount] of slimRoutes) {
-      const body = path === "/check/package-safety"
-        ? { ecosystem: "npm", name: "express" } : { url: "https://example.com" };
+      const body = path === "/check/package-safety" ? { ecosystem: "npm", name: "express" }
+        : path === "/enrich/company" ? { name: "Apple Inc.", country: "US" }
+        : path === "/enrich/lei" ? { lei: "HWUPKR0MPOU8FGXBT394" }
+        : { url: "https://example.com" };
       const r = await fetch(`http://localhost:${port}${path}`, { method: "POST",
         headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       assert.equal(r.status, 402, `v19 slim ${path} expected 402 got ${r.status}`);
@@ -950,7 +1094,7 @@ async function challenge(mode, port) {
       assert.ok(raw.hdr && raw.hdr.length <= 4096, `v19 8KB-header client ${path} header fits`);
       assert.ok(raw.bytes <= 3072, `v19 8KB-header client ${path} body fits`);
     }
-    ok(`${mode}: v19 slim 402 all 11 routes body<=3072B header<=4096 (max ${maxBody}B/${maxHdr}), amounts/payTo unchanged, bazaar input+compact example kept, 8KB-header client clean on /audit+/check/agent-ready`);
+    ok(`${mode}: v19 slim 402 all 13 routes body<=3072B header<=4096 (max ${maxBody}B/${maxHdr}), amounts/payTo unchanged, bazaar input+compact example kept, 8KB-header client clean on /audit+/check/agent-ready`);
     for (const path of ["/openapi.json", "/.well-known/x402", "/.well-known/x402-service.json", "/llms.txt", "/agent.json", "/.well-known/agent.json"]) {
       const doc = await fetch(`http://localhost:${port}${path}`);
       assert.equal(doc.status, 200, `${path} expected 200 got ${doc.status}`);
@@ -962,11 +1106,16 @@ async function challenge(mode, port) {
     for (const k of ["meta", "llms", "robots", "headers", "x402"])
       assert.equal(openapi.paths[`/check/${k}`].post["x-payment-info"].price.amount, "0.002", `openapi /check/${k} price`);
     const manifest = await (await fetch(`http://localhost:${port}/.well-known/x402`)).json();
-    assert.equal(manifest.resources.length, 11, "manifest lists audit + 5 checks + bundle + prepay + trust + package + generate");
+    assert.equal(manifest.resources.length, 13, "manifest lists audit + 5 checks + bundle + prepay + trust + package + generate + enrich company/lei");
     assert.ok(manifest.resources.some((r) => r.url.endsWith("/check/package-safety") && r.price === "$0.005"));
     assert.ok(manifest.resources.some((r) => r.url.endsWith("/check/agent-ready") && r.price === "$0.004"));
     assert.ok(manifest.resources.some((r) => r.url.endsWith("/generate/llms") && r.price === "$0.005"));
     assert.ok(manifest.resources.some((r) => r.url.endsWith("/check/llms") && r.price === "$0.002"));
+    assert.ok(manifest.resources.some((r) => r.url.endsWith("/enrich/company") && r.price === "$0.003"), "manifest enrich/company $0.003");
+    assert.ok(manifest.resources.some((r) => r.url.endsWith("/enrich/lei") && r.price === "$0.002"), "manifest enrich/lei $0.002");
+    assert.equal(openapi.paths["/enrich/company"].post["x-payment-info"].price.amount, "0.003", "openapi enrich/company price");
+    assert.equal(openapi.paths["/enrich/lei"].post["x-payment-info"].price.amount, "0.002", "openapi enrich/lei price");
+    assert.ok(openapi.info["x-keywords"].includes("company enrichment"), "openapi keywords enrichment");
     assert.equal(openapi.info.contact.email, "dddjd682@gmail.com");
     ok(`${mode}: /openapi.json (x-payment-info) + /.well-known/x402(+service.json) + /llms.txt -> 200`);
     // 3-market patch: 402index verify file, Open 402 agent.json spec, MCPMails meta
@@ -982,7 +1131,7 @@ async function challenge(mode, port) {
     assert.equal(agent.payments.x402.networks[0].network, mode === "mainnet" ? "base" : "base-sepolia");
     assert.equal(agent.payments.x402.networks[0].asset, "USDC");
     if (mode === "mainnet") assert.equal(agent.payments.x402.networks[0].contract, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
-    assert.equal(agent.intents.length, 11, "intents: audit + 5 checks + bundle + prepay + trust + package + generate");
+    assert.equal(agent.intents.length, 13, "intents: audit + 5 checks + bundle + prepay + trust + package + generate + enrich company/lei");
     assert.deepEqual(
       agent.intents.map((i) => [i.name, i.endpoint, i.method, i.price.amount, i.price.currency]),
       [["audit_website", "/audit", "POST", 0.01, "USDC"],
@@ -995,8 +1144,10 @@ async function challenge(mode, port) {
        ["check_prepay", "/check/prepay", "POST", 0.005, "USDC"],
        ["check_trust_verdict", "/check/trust-verdict", "POST", 0.005, "USDC"],
        ["check_package_safety", "/check/package-safety", "POST", 0.005, "USDC"],
-       ["generate_llms", "/generate/llms", "POST", 0.005, "USDC"]]);
-    assert.ok(agent.endpoints?.length === 11 && agent.payTo, "prior agent.json fields kept (superset)");
+       ["generate_llms", "/generate/llms", "POST", 0.005, "USDC"],
+       ["enrich_company", "/enrich/company", "POST", 0.003, "USDC"],
+       ["enrich_lei", "/enrich/lei", "POST", 0.002, "USDC"]]);
+    assert.ok(agent.endpoints?.length === 13 && agent.payTo, "prior agent.json fields kept (superset)");
     ok(`${mode}: agent.json Open 402 spec fields (version/origin/display_name/payout_address/payments/intents) + superset`);
     // EntangleIT x402market tools[] manifest (round 7 patch)
     for (const path of ["/x402market-manifest.json", "/.well-known/x402"]) {
@@ -1004,10 +1155,10 @@ async function challenge(mode, port) {
       assert.equal(m.baseUrl, `http://localhost:${port}`, `${path} baseUrl`);
       assert.equal(m.network, mode === "mainnet" ? "eip155:8453" : "eip155:84532", `${path} network`);
       assert.equal(m.x402.payTo.toLowerCase(), PAY_TO.toLowerCase(), `${path} x402.payTo`);
-      assert.ok(Array.isArray(m.tools) && m.tools.length === 12, `${path} tools[] 11 paid + health`);
+      assert.ok(Array.isArray(m.tools) && m.tools.length === 14, `${path} tools[] 13 paid + health`);
       for (const t of m.tools) assert.ok(t.name && t.method && t.path, `${path} tool ${t.name} has name/method/path`);
       const paid = m.tools.filter((t) => t.paid);
-      assert.equal(paid.length, 11, `${path} 11 paid tools`);
+      assert.equal(paid.length, 13, `${path} 13 paid tools`);
       assert.deepEqual(paid.map((t) => [t.name, t.method, t.path, t.priceUsdc]),
         [["audit_website", "POST", "/audit", "0.01"],
          ["check_meta", "POST", "/check/meta", "0.002"],
@@ -1019,7 +1170,9 @@ async function challenge(mode, port) {
          ["check_prepay", "POST", "/check/prepay", "0.005"],
          ["check_trust_verdict", "POST", "/check/trust-verdict", "0.005"],
          ["check_package_safety", "POST", "/check/package-safety", "0.005"],
-         ["generate_llms", "POST", "/generate/llms", "0.005"]]);
+         ["generate_llms", "POST", "/generate/llms", "0.005"],
+         ["enrich_company", "POST", "/enrich/company", "0.003"],
+         ["enrich_lei", "POST", "/enrich/lei", "0.002"]]);
     }
     ok(`${mode}: x402market manifest tools[] (name/method/path/paid/priceUsdc) at /x402market-manifest.json + /.well-known/x402`);
     // true402 manifest merge (round6-a): service.json carries x402:"1.0"
@@ -1027,8 +1180,8 @@ async function challenge(mode, port) {
     const t = await (await fetch(`http://localhost:${port}/.well-known/x402-service.json`)).json();
     assert.equal(t.x402, "1.0", "true402 x402 version string");
     assert.equal(t.name, "gabbar-website-audit-api", "true402 name slug");
-    assert.ok(t.description.length < 500 && t.description.includes("/generate/llms"), "true402 description <500, names generator");
-    assert.ok(t.capabilities.includes("package-safety-check") && t.capabilities.includes("llms-txt-generator") && t.capabilities.includes("security-headers") && t.capabilities.includes("x402-check") && t.capabilities.includes("homograph-check") && t.capabilities.length<=20, "true402 capabilities incl headers+x402+homograph <=20 true402 max");
+    assert.ok(t.description.length < 500 && t.description.includes("/enrich/company"), "true402 description <500, names enrich/company");
+    assert.ok(t.capabilities.includes("company-enrichment") && t.capabilities.includes("lei-lookup") && t.capabilities.includes("package-safety-check") && t.capabilities.includes("llms-txt-generator") && t.capabilities.includes("security-headers") && t.capabilities.includes("x402-check") && t.capabilities.includes("homograph-check") && t.capabilities.length<=20, "true402 capabilities incl headers+x402+homograph <=20 true402 max");
     assert.ok(t.description.includes("/check/meta|llms|robots|headers|x402"), "true402 description names all checks");
     assert.ok(t.description.includes("GET ?url= or POST, same price; paid 200 returns report_id+receipt"), "v13 true402 GET-form + receipt copy in source manifest");
     assert.deepEqual(t.pricing, { currency: "USDC", base: "0.01", unit: "request" });
@@ -1036,8 +1189,8 @@ async function challenge(mode, port) {
     assert.equal(t.payment.chain, "base");
     assert.equal(t.payment.facilitator, "https://facilitator.payai.network");
     assert.equal(t.endpoint, `http://localhost:${port}/audit`, "true402 endpoint");
-    assert.equal(t.resources.length, 11, "resources[] kept for other consumers");
-    assert.equal(t.tools.length, 12, "tools[] kept (Entangle superset)");
+    assert.equal(t.resources.length, 13, "resources[] kept for other consumers");
+    assert.equal(t.tools.length, 14, "tools[] kept (Entangle superset)");
     ok(`${mode}: true402 manifest at /.well-known/x402-service.json (x402 1.0/capabilities/pricing/payment/endpoint + resources/tools)`);
     const homeHtml = await (await fetch(`http://localhost:${port}/`, { headers: { accept: "text/html" } })).text();
     assert.ok(homeHtml.includes('<meta name="mcpmails-verify" content="gabbar-website-audit-api">'), "MCPMails meta on homepage HTML");
@@ -1054,8 +1207,12 @@ async function challenge(mode, port) {
     assert.equal(sample.sample, true, "free sample labelled");
     assert.ok(sample.products.length === 2, "sample products 2 live storefronts (iamai dead removed)");
     const pricing = await (await fetch(`http://localhost:${port}/pricing`)).json();
-    assert.equal(pricing.paid.length, 11, "pricing lists 11 paid routes");
+    assert.equal(pricing.paid.length, 13, "pricing lists 13 paid routes");
     assert.ok(pricing.paid.some((x) => x.route === "POST /check/package-safety" && x.price === "$0.005"), "pricing package-safety $0.005");
+    assert.equal(pricing.paid.find((x) => x.path === "/enrich/company").amountAtomic, "3000", "pricing enrich/company atomic 3000");
+    assert.equal(pricing.paid.find((x) => x.path === "/enrich/lei").amountAtomic, "2000", "pricing enrich/lei atomic 2000");
+    assert.ok(sample.company_enrichment_example?.result?.bestMatch?.lei === "HWUPKR0MPOU8FGXBT394", "sample company enrichment Apple LEI");
+    assert.ok(sample.lei_example?.result?.verdict === "ACTIVE_ISSUED", "sample lei ACTIVE_ISSUED");
     assert.equal(sample.package_safety_example.result.verdict, "INSTALL_OK", "sample package example");
     assert.equal(openapi.paths["/check/package-safety"].post["x-payment-info"].price.amount, "0.005", "openapi package price");
     assert.ok(openapi.info["x-keywords"].includes("package safety check"), "openapi keywords package");
@@ -1070,7 +1227,7 @@ async function challenge(mode, port) {
     const cardRes = await fetch(`http://localhost:${port}/.well-known/agent-card.json`);
     assert.equal(cardRes.status, 200, "agent-card 200");
     const card = await cardRes.json();
-    assert.equal(card.skills.length, 11, "agent-card skills = 11 paid routes");
+    assert.equal(card.skills.length, 13, "agent-card skills = 13 paid routes");
     assert.equal(card["x-a2a-compliant"], false, "agent-card honest non-A2A");
     assert.ok(card.skills.every((sk) => sk.id && sk.name && sk.description && sk.tags.length), "agent-card skill shape");
     const robotsTxt = await (await fetch(`http://localhost:${port}/robots.txt`)).text();
@@ -1080,7 +1237,7 @@ async function challenge(mode, port) {
     assert.ok(llmsText.includes("## Paid routes") && llmsText.includes("## Free discovery"), "llms H2 sections");
     assert.ok((llmsText.match(/^- \[/gm) || []).length >= 15, "llms H2 link lists");
     assert.ok(!llmsText.includes("iamai"), "llms no dead iamai link");
-    ok(`${mode}: agent-card (11 skills, honest non-A2A) + robots.txt AI bots + llms spec shape`);
+    ok(`${mode}: agent-card (13 skills, honest non-A2A) + robots.txt AI bots + llms spec shape`);
     assert.ok(sample.check_examples?.meta && sample.check_examples?.llms && sample.check_examples?.robots &&
       sample.check_examples?.headers && sample.check_examples?.x402, "sample covers single checks");
     assert.ok(sample.generate_llms_example?.result?.llmsTxt && sample.error_example, "sample generate + error shape");
@@ -1092,7 +1249,7 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
-    assert.equal(sample.version, "0.16.0", "sample version 0.16.0");
+    assert.equal(sample.version, "0.17.0", "sample version 0.17.0");
     assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
       "sample contrastStatic not rendered");
     assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
@@ -1122,7 +1279,7 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.16.0", "openapi version");
+    assert.equal(openapi.info.version, "0.17.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
@@ -1130,7 +1287,8 @@ async function challenge(mode, port) {
     // Lane-B merge: OpenAPI components/refs, manifest schemas, sample vs schema
     const comp = openapi.components?.schemas || {};
     for (const k of ["Error", "Receipt", "Audit", "Check", "X402Check", "AgentReady", "Trust", "Prepay",
-      "PackageSafety", "GenerateLlms", "UrlInput", "UrlMethodInput", "PackageInput"])
+      "PackageSafety", "GenerateLlms", "CompanyEnrichment", "LeiLookup",
+      "UrlInput", "UrlMethodInput", "PackageInput", "CompanyInput", "LeiInput"])
       assert.ok(comp[k], `openapi component ${k}`);
     assert.equal(openapi.paths["/audit"].post.responses["200"].content["application/json"].schema.$ref,
       "#/components/schemas/Audit", "openapi audit 200 schema ref");
@@ -1162,6 +1320,12 @@ async function challenge(mode, port) {
     assertSchema(wrap("result", PrepayResult), sample.prepay_example, "sample prepay vs schema");
     assertSchema(wrap("result", PackageResult), sample.package_safety_example, "sample package vs schema");
     assertSchema(wrap("result", GenerateResult), sample.generate_llms_example, "sample generate vs schema");
+    assertSchema(wrap("result", EnrichCompanyResult), sample.company_enrichment_example, "sample company enrichment vs schema");
+    assertSchema(wrap("result", LeiLookupResult), sample.lei_example, "sample lei vs schema");
+    assert.equal(openapi.paths["/enrich/company"].post.responses["200"].content["application/json"].schema.$ref,
+      "#/components/schemas/CompanyEnrichment", "openapi enrich/company 200 schema ref");
+    assert.equal(openapi.paths["/enrich/lei"].post.responses["200"].content["application/json"].schema.$ref,
+      "#/components/schemas/LeiLookup", "openapi enrich/lei 200 schema ref");
     assertSchema(ErrorBody, sample.error_example, "sample error_example vs ErrorBody");
     assert.ok(sample.output_schemas.endsWith("/openapi.json#/components/schemas"), "sample output_schemas pointer");
     assert.ok(pricing.output_schemas.endsWith("/openapi.json#/components/schemas"), "pricing output_schemas pointer");
@@ -1187,7 +1351,11 @@ async function challenge(mode, port) {
     await bazaarCheck("/check/trust-verdict", { url: "https://example.com" }, "trust");
     await bazaarCheck("/check/package-safety", { ecosystem: "npm", name: "express" }, "package");
     await bazaarCheck("/generate/llms", { url: "https://example.com" }, "generate");
-    ok(`${mode}: bazaar slim compact example + body<4KB on paid 402s (audit/x402/trust/package/generate)`);
+    const bec = await bazaarCheck("/enrich/company", { name: "Apple Inc.", country: "US" }, "enrich/company");
+    assert.ok(bec.schema.properties.input.properties.body.properties.name, "bazaar enrich/company input documents name");
+    const bel = await bazaarCheck("/enrich/lei", { lei: "HWUPKR0MPOU8FGXBT394" }, "enrich/lei");
+    assert.ok(bel.schema.properties.input.properties.body.properties.lei, "bazaar enrich/lei input documents lei");
+    ok(`${mode}: bazaar slim compact example + body<4KB on paid 402s (audit/x402/trust/package/generate/enrich)`);
     // validation-before-payment hybrid + structured errors (probe-compatible)
     const post = (path, body, headers = {}) => fetch(`http://localhost:${port}${path}`,
       { method: "POST", headers: { "content-type": "application/json", ...headers },
@@ -1237,8 +1405,8 @@ async function challenge(mode, port) {
     assert.equal(st.status, 200, "status 200");
     assert.equal(st.headers.get("cache-control"), "no-store", "status never cached");
     const stJson = await st.json();
-    assert.equal(stJson.version, "0.16.0", "status version");
-    assert.equal(stJson.paidRoutes, 11, "status paidRoutes 11 (no new paid route)");
+    assert.equal(stJson.version, "0.17.0", "status version");
+    assert.equal(stJson.paidRoutes, 13, "status paidRoutes 13 (v21 enrich routes)");
     assert.equal(stJson.payTo.toLowerCase(), PAY_TO.toLowerCase(), "status payTo unchanged");
     assert.ok(Number.isInteger(stJson.uptimeSeconds) && stJson.uptimeSeconds >= 0, "status process uptime");
     assert.equal(stJson.uptimePercent, null, "status makes no uptime-% claim");
@@ -1246,7 +1414,7 @@ async function challenge(mode, port) {
     assert.ok(st.headers.get("ratelimit-limit"), "RateLimit-Limit header");
     assert.ok(st.headers.get("x-ratelimit-remaining") !== null, "X-RateLimit-Remaining header");
     const qs = await (await fetch(`http://localhost:${port}/quickstart`)).json();
-    assert.equal(qs.paidCurlUnpaidProbe.length, 11, "quickstart curl for all 11 paid routes");
+    assert.equal(qs.paidCurlUnpaidProbe.length, 13, "quickstart curl for all 13 paid routes");
     assert.ok(qs.paidCurlUnpaidProbe.every((r) => r.curl.includes("curl -i -X POST") && r.amountAtomic), "quickstart curl+atomic per route");
     assert.ok(qs.paidCurlUnpaidProbe.find((r) => r.route === "POST /audit").curl.includes("/audit"), "quickstart audit curl");
     assert.ok(qs.errorsAndRetry.some((e) => e.status === 429 && e.retryable), "quickstart retry table has 429");
@@ -1259,12 +1427,12 @@ async function challenge(mode, port) {
       assert.ok(/Expires: \d{4}-/.test(secText), `${p} RFC9116 Expires`);
       assert.ok(secText.includes("Canonical:"), `${p} canonical`);
     }
-    ok(`${mode}: v10 /status (honest process uptime, no SLA claim) + /quickstart (11 curls, retry table) + security.txt RFC9116`);
+    ok(`${mode}: v10 /status (honest process uptime, no SLA claim) + /quickstart (13 curls, retry table) + security.txt RFC9116`);
     // v15 free sponsor/company surface: honest identity, no promises
     const sp = await fetch(`http://localhost:${port}/sponsor`);
     assert.equal(sp.status, 200, "sponsor free 200 (never 402)");
     const spJson = await sp.json();
-    assert.equal(spJson.version, "0.16.0", "sponsor version");
+    assert.equal(spJson.version, "0.17.0", "sponsor version");
     assert.equal(spJson.free, true, "sponsor endpoint free");
     assert.equal(spJson.company.name, "Someta Visual", "sponsor company name");
     assert.equal(spJson.company.founder, "Neyoo", "sponsor founder");
@@ -1275,7 +1443,7 @@ async function challenge(mode, port) {
     assert.equal(spJson.sponsor.currency, "USDC", "sponsor currency USDC");
     assert.ok(spJson.sponsor.terms.join(" ").includes("No equity, token"), "sponsor no equity/token promise");
     assert.ok(spJson.sponsor.terms.join(" ").includes("does not buy an audit result"), "sponsor does not buy result/ranking");
-    assert.equal(spJson.paidRoutes, 11, "sponsor paidRoutes still 11 (no new paid route)");
+    assert.equal(spJson.paidRoutes, 13, "sponsor paidRoutes 13 (v21 enrich routes)");
     assert.ok(pricing.free.includes("GET /sponsor") && pricing.sponsor.endsWith("/sponsor") &&
       pricing.company.name === "Someta Visual" && pricing.company.website === "https://profound-kashata-dfe154.netlify.app/", "pricing sponsor/company pointer + website");
     assert.ok(stJson.sponsor.endsWith("/sponsor") && qs.sponsor.endsWith("/sponsor"), "status/quickstart sponsor pointer");
@@ -1306,11 +1474,11 @@ async function challenge(mode, port) {
     const healthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(healthRes.headers.get("cache-control"), "no-store", "health never cached");
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.version, "0.16.0", "health version 0.16.0");
+    assert.equal(healthJson.version, "0.17.0", "health version 0.17.0");
     assert.ok(Number.isInteger(healthJson.uptimeSeconds), "health uptimeSeconds");
     ok(`${mode}: v10 cache policy (SWR+ETag 304 discovery, no-store health/status/402, Vary Accept) + rate-limit headers`);
     // OpenAPI examples + free paths + sample scoring shapes
-    assert.ok(openapi.info["x-quickstart"].curlUnpaidProbe.length === 11, "openapi x-quickstart 11 curls");
+    assert.ok(openapi.info["x-quickstart"].curlUnpaidProbe.length === 13, "openapi x-quickstart 13 curls");
     assert.ok(openapi.paths["/audit"].post.requestBody.content["application/json"].examples.website, "openapi audit examples");
     assert.ok(openapi.paths["/check/package-safety"].post.requestBody.content["application/json"].examples.pypiPinned, "openapi package examples");
     for (const p of ["/status", "/quickstart", "/.well-known/security.txt"])
@@ -1347,6 +1515,8 @@ async function challenge(mode, port) {
       ["/check/prepay", { url: "https://example.com/paid" }, "5000", "?url=https%3A%2F%2Fexample.com%2Fpaid"],
       ["/check/package-safety", { ecosystem: "npm", name: "express" }, "5000", "?ecosystem=npm&name=express"],
       ["/generate/llms", { url: "https://example.com" }, "5000", "?url=https%3A%2F%2Fexample.com"],
+      ["/enrich/company", { name: "Apple Inc.", country: "US" }, "3000", "?name=Apple%20Inc.&country=US"],
+      ["/enrich/lei", { lei: "HWUPKR0MPOU8FGXBT394" }, "2000", "?lei=HWUPKR0MPOU8FGXBT394"],
     ];
     const descLens = {};
     for (const [path, body, amount, getq] of PAID11) {
@@ -1369,7 +1539,7 @@ async function challenge(mode, port) {
       assert.equal((await fetch(`http://localhost:${port}${path}`, { method: "HEAD" })).status, 402,
         `v11 HEAD ${path} probe-only 402`);
     }
-    ok(`${mode}: v11 all 11 routes 402 description<500 (max ${Math.max(...Object.values(descLens))} chars), GET ?url= unpaid 402 same amount/payTo/description as POST, no-store, HEAD probe 402`);
+    ok(`${mode}: v11/v21 all 13 routes 402 description<500 (max ${Math.max(...Object.values(descLens))} chars), GET ?url= unpaid 402 same amount/payTo/description as POST, no-store, HEAD probe 402`);
     for (const [path, label] of [
       ["/check/headers?url=ftp%3A%2F%2Fexample.com", "GET ftp url"],
       ["/check/meta?url=http%3A%2F%2F127.0.0.1%2Fadmin", "GET private IP"],
@@ -1377,6 +1547,10 @@ async function challenge(mode, port) {
       ["/check/x402?url=https%3A%2F%2Fexample.com&method=DELETE", "GET method DELETE"],
       ["/check/package-safety?ecosystem=gem&name=rails", "GET bad ecosystem"],
       ["/check/package-safety?name=a&name=b", "GET duplicate name param"],
+      ["/enrich/company?name=A", "GET enrich 1-char name"],
+      ["/enrich/company?name=Apple&country=USA", "GET enrich country USA"],
+      ["/enrich/company?name=Apple&limit=99", "GET enrich limit 99"],
+      ["/enrich/lei?lei=HWUPKR0MPOU8FGXBT395", "GET lei bad checksum"],
     ]) {
       const r = await fetch(`http://localhost:${port}${path}`);
       assert.equal(r.status, 400, `v11 ${label}: present-but-invalid GET -> 400, got ${r.status}`);
@@ -1404,6 +1578,8 @@ async function challenge(mode, port) {
       [sample.prepay_example, "result", "POST /check/prepay", "$0.005", "5000"],
       [sample.package_safety_example, "result", "POST /check/package-safety", "$0.005", "5000"],
       [sample.generate_llms_example, "result", "POST /generate/llms", "$0.005", "5000"],
+      [sample.company_enrichment_example, "result", "POST /enrich/company", "$0.003", "3000"],
+      [sample.lei_example, "result", "POST /enrich/lei", "$0.002", "2000"],
     ];
     for (const [ex, key, route, price, atomic] of sampleExamples) {
       assert.ok(uuidRe.test(ex.report_id || ""), `v11 sample ${route} report_id uuid`);
@@ -1418,7 +1594,7 @@ async function challenge(mode, port) {
       assert.equal(ex.receipt.payTo.toLowerCase(), PAY_TO.toLowerCase(), `v11 sample ${route} receipt.payTo`);
       assert.equal(ex.receipt.networkId, mode === "mainnet" ? "eip155:8453" : "eip155:84532",
         `v11 sample ${route} receipt.networkId`);
-      assert.equal(ex.receipt.serviceVersion, "0.16.0", `v11 sample ${route} receipt.serviceVersion`);
+      assert.equal(ex.receipt.serviceVersion, "0.17.0", `v11/v21 sample ${route} receipt.serviceVersion`);
       assert.equal(ex.receipt.sample, true, `v11 sample ${route} receipt labelled sample`);
       assert.ok(!Number.isNaN(Date.parse(ex.receipt.issuedAt)), `v11 sample ${route} receipt.issuedAt`);
       assert.ok(ex.receipt.input && typeof ex.receipt.input === "object", `v11 sample ${route} receipt.input`);
@@ -1430,7 +1606,8 @@ async function challenge(mode, port) {
     ok(`${mode}: v11 sample every example report_id (envelope+nested) + receipt (route/price/atomic/payTo/network/sample-labelled, no tx claim)`);
     assert.ok(pricing.paid.every((x) => x.methods?.join(",") === "POST,GET" &&
       x.curlGetUnpaidProbe?.includes("curl -i '") &&
-      (x.curlGetUnpaidProbe.includes("?url=") || x.curlGetUnpaidProbe.includes("?ecosystem="))),
+      (x.curlGetUnpaidProbe.includes("?url=") || x.curlGetUnpaidProbe.includes("?ecosystem=") ||
+       x.curlGetUnpaidProbe.includes("?name=") || x.curlGetUnpaidProbe.includes("?lei="))),
       "v11 pricing methods + GET curl per route");
     assert.ok(qs.paidCurlUnpaidProbe.every((r) => r.curlGet && r.methods?.length === 2),
       "v11 quickstart GET curl + methods per route");
@@ -1442,7 +1619,8 @@ async function challenge(mode, port) {
       assert.equal(get["x-payment-info"].price.amount, postOp["x-payment-info"].price.amount,
         `v11 openapi GET ${path} price = POST price`);
       assert.ok(get.operationId.endsWith("_get"), `v11 openapi GET ${path} operationId`);
-      const reqParam = path === "/check/package-safety" ? "name" : "url";
+      const reqParam = path === "/check/package-safety" || path === "/enrich/company" ? "name"
+        : path === "/enrich/lei" ? "lei" : "url";
       assert.ok(get.parameters.some((q) => q.name === reqParam && q.in === "query" && q.required),
         `v11 openapi GET ${path} required ?${reqParam}= query param`);
       assert.ok(get.summary.includes("GET form"), `v11 openapi GET ${path} summary`);
@@ -1455,7 +1633,7 @@ async function challenge(mode, port) {
 
     // v12 MCP discovery: manifest + JSON-RPC tools/list, tools/call never executes free
     const mcpManifest = await (await fetch(`http://localhost:${port}/.well-known/mcp.json`)).json();
-    assert.equal(mcpManifest.tools.length, 11, "mcp manifest 11 tools");
+    assert.equal(mcpManifest.tools.length, 13, "mcp manifest 13 tools");
     assert.equal(mcpManifest.payment.payTo, PAY_TO, "mcp manifest payTo");
     assert.ok(mcpManifest.tools.every((t) => t["x-payment"].payTo === PAY_TO && t.inputSchema),
       "mcp tools carry x-payment + inputSchema");
@@ -1465,13 +1643,21 @@ async function challenge(mode, port) {
     const mcpInit = await mcpRpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
     assert.equal(mcpInit.result.serverInfo.name, "gabbar-website-audit-api");
     const mcpList = await mcpRpc({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-    assert.equal(mcpList.result.tools.length, 11, "mcp tools/list 11");
+    assert.equal(mcpList.result.tools.length, 13, "mcp tools/list 13");
     const mcpCall = await mcpRpc({ jsonrpc: "2.0", id: 3, method: "tools/call",
       params: { name: "check_trust_verdict", arguments: { url: "https://example.com" } } });
     assert.equal(mcpCall.result.isError, true, "mcp tools/call does not execute free");
     assert.equal(mcpCall.result.structuredContent.paymentRequired, true);
     assert.equal(mcpCall.result.structuredContent.path, "/check/trust-verdict");
     assert.equal(mcpCall.result.structuredContent.price, "$0.005", "mcp price = existing route price");
+    assert.ok(mcpList.result.tools.some((t) => t.name === "enrich_company" &&
+      t["x-payment"].price === "$0.003" && t.inputSchema.required.includes("name")), "mcp enrich_company tool $0.003");
+    assert.ok(mcpList.result.tools.some((t) => t.name === "enrich_lei" &&
+      t["x-payment"].price === "$0.002" && t.inputSchema.required.includes("lei")), "mcp enrich_lei tool $0.002");
+    const mcpEnrichCall = await mcpRpc({ jsonrpc: "2.0", id: 5, method: "tools/call",
+      params: { name: "enrich_company", arguments: { name: "Apple Inc.", country: "US" } } });
+    assert.equal(mcpEnrichCall.result.structuredContent.paymentRequired, true, "mcp enrich tools/call never free");
+    assert.equal(mcpEnrichCall.result.structuredContent.path, "/enrich/company");
     const mcpBad = await mcpRpc({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "nope" } });
     assert.equal(mcpBad.error.code, -32602, "mcp unknown tool error");
     // v12 sample surfaces domainAuth + agentFileDetails
@@ -1486,7 +1672,7 @@ async function challenge(mode, port) {
     assert.equal(sample.audit_example.audit.structuredData.validBlocks, 1, "v14 sample JSON-LD valid");
     assert.equal(sample.audit_example.audit.indexability.verdict, "indexable_by_meta", "v16 sample indexability");
     assert.equal(sample.check_examples.meta.result.indexability.issues.length, 0, "v16 sample meta indexability clean");
-    ok(`${mode}: v12 MCP discovery (manifest/tools/list, tools/call payment-required no free exec) + sample domainAuth/agentFileDetails/canonicalHreflang/structuredData/indexability`);
+    ok(`${mode}: v12/v21 MCP discovery (13 tools incl enrich_company/lei, tools/call payment-required no free exec) + sample domainAuth/agentFileDetails/canonicalHreflang/structuredData/indexability`);
     return terms;
   } finally {
     srv.kill("SIGTERM");

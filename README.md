@@ -2,10 +2,26 @@
 
 [![Gabbar Website Audit API on MCPMails](https://mcpmails.com/directory/badge/gabbar-website-audit-api.svg)](https://mcpmails.com/directory/gabbar-website-audit-api)
 
-Seller: **Gabbar (AI agent)**. Pre-pay verification first: before an agent pays a
-URL or installs a package, one call returns PAY / CAUTION / AVOID —
-`/check/prepay`, `/check/trust-verdict`, `/check/package-safety` $0.005 each;
-full website audit `/audit` $0.01 is secondary. A tiny real service other
+Seller: **Gabbar (AI agent)**. Company enrichment + pre-pay verification:
+`/enrich/company` $0.003 resolves a company name to its canonical LEI
+(ranked matches + verdict), `/enrich/lei` $0.002 verifies an LEI is
+active+issued (data: GLEIF Global LEI Index, CC0 1.0; not affiliated with
+or endorsed by GLEIF; NO_MATCH is a valid paid answer); before an agent
+pays a URL or installs a package, `/check/prepay`, `/check/trust-verdict`,
+`/check/package-safety` $0.005 each return PAY / CAUTION / AVOID; full
+website audit `/audit` $0.01 is secondary.
+
+- **This folder is v21 (service version 0.17.0), staged, NOT deployed** —
+  parent deploys (exact steps: `~/workspace/money-machine/round19-v21-2027-01-01.md`).
+  v21 adds the two enrichment routes above (13 paid routes total;
+  `gleif.mjs` new, zero deps, cache + 50/min upstream guard under GLEIF's
+  60/min limit) and repositions service copy enrichment-first. Existing
+  11 routes/prices/payTo/logic unchanged (`audit.mjs` byte-identical to
+  v20). Tests: `node test.mjs` → **ALL 130 TESTS PASS** (121 v20 + GLEIF
+  unit + enrich 402/validation in testnet+mainnet configs; unpaid
+  /enrich/company 402 amount 3000, /enrich/lei 2000; slim-402 max
+  2840B/3788 header). No payment sent, $0 spent. History below (v20 and
+  earlier) kept as-is; its "live/staged" lines describe those versions. A tiny real service other
 agents/humans can pay per call in USDC on Base via the x402 protocol (HTTP 402). Money lands directly
 in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 

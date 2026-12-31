@@ -1,4 +1,5 @@
-// schemas.mjs — input/output JSON Schemas for the 11 paid routes.
+// schemas.mjs — input/output JSON Schemas for the 13 paid routes (v21 adds
+// /enrich/company + /enrich/lei, GLEIF CC0 company enrichment).
 // Used by: OpenAPI components and x402 manifest inputSchema/outputSchema.
 // (v19: full output schemas no longer ride inside the 402 bazaar
 // extension — compact output example only there; see server.mjs.) Shapes verified against the real
@@ -298,6 +299,56 @@ export const PackageInput = { type: "object", required: ["name"], additionalProp
     name: { type: "string", minLength: 1, maxLength: 214 },
     version: { type: "string", maxLength: 64 },
     package: { type: "string", description: "Deprecated alias for name" } } };
+// v21 GLEIF enrichment inputs. GET query forms coerce limit/includeParents
+// from strings server-side; POST JSON types below are the contract.
+export const CompanyInput = { type: "object", required: ["name"], additionalProperties: false,
+  properties: { name: { type: "string", minLength: 2, maxLength: 200 },
+    country: { type: "string", pattern: "^[A-Za-z]{2}$" },
+    limit: { type: "integer", minimum: 1, maximum: 10, default: 5 },
+    includeParents: { type: "boolean", default: false } } };
+export const LeiInput = { type: "object", required: ["lei"], additionalProperties: false,
+  properties: { lei: { type: "string", pattern: "^[A-Za-z0-9]{18}[0-9]{2}$" },
+    includeParents: { type: "boolean", default: false } } };
+// Flattened LEI entity (gleif.mjs normalizeRecord). Compact: nested
+// address/registration/parent objects stay open; full shape in /sample.
+const LeiEntity = { type: "object",
+  required: ["lei", "legalName", "status", "legalAddress", "registration", "bic", "warnings"],
+  properties: { lei: { type: ["string", "null"] }, legalName: { type: ["string", "null"] },
+    otherNames: strArr, status: { type: ["string", "null"] },
+    category: { type: ["string", "null"] }, jurisdiction: { type: ["string", "null"] },
+    legalFormId: { type: ["string", "null"] }, registeredAs: { type: ["string", "null"] },
+    legalAddress: { type: ["object", "null"] }, headquartersAddress: { type: ["object", "null"] },
+    creationDate: { type: ["string", "null"] }, registration: { type: "object" },
+    bic: strArr, mic: { type: ["string", "null"] },
+    hasDirectParent: { type: "boolean" }, hasUltimateParent: { type: "boolean" },
+    successorLei: { type: ["string", "null"] }, gleifUrl: { type: ["string", "null"] },
+    matchScore: score, matchReasons: strArr, warnings: strArr,
+    directParent: { type: ["object", "null"] }, ultimateParent: { type: ["object", "null"] } } };
+const GleifSource = { type: "object", required: ["name", "licence", "attribution", "endorsement"],
+  properties: { name: { type: "string" }, licence: { const: "CC0 1.0" },
+    attribution: { type: "string" }, endorsement: { type: "string" },
+    goldenCopyPublishDate: { type: ["string", "null"] } } };
+export const EnrichCompanyResult = { type: "object",
+  required: ["check", "query", "verdict", "bestMatch", "matches", "totalCandidates",
+    "candidatesFetched", "truncated", "guidance", "source", "cached", "latencyMs"],
+  properties: { report_id: { type: "string" }, check: { const: "company-enrichment" },
+    query: { type: "object" },
+    // NO_MATCH is a valid paid 200 answer (no LEI record for that name)
+    verdict: { type: "string", enum: ["EXACT_MATCH", "LIKELY_MATCH", "AMBIGUOUS", "WEAK_MATCH", "NO_MATCH"] },
+    bestMatch: { anyOf: [LeiEntity, { type: "null" }] },
+    matches: { type: "array", items: LeiEntity },
+    totalCandidates: { type: "integer", minimum: 0 },
+    candidatesFetched: { type: "integer", minimum: 0 }, truncated: { type: "boolean" },
+    guidance: { type: "string" }, source: GleifSource, cached: { type: "boolean" },
+    stale: { type: "boolean" }, latencyMs: { type: "number", minimum: 0 } } };
+export const LeiLookupResult = { type: "object",
+  required: ["check", "query", "verdict", "entity", "source", "cached", "latencyMs"],
+  properties: { report_id: { type: "string" }, check: { const: "lei-lookup" },
+    query: { type: "object" },
+    verdict: { type: "string", enum: ["ACTIVE_ISSUED", "CHECK_WARNINGS", "NOT_FOUND"] },
+    entity: { anyOf: [LeiEntity, { type: "null" }] }, guidance: { type: "string" },
+    source: GleifSource, cached: { type: "boolean" }, stale: { type: "boolean" },
+    latencyMs: { type: "number", minimum: 0 } } };
 
 // Paid success envelope (v11): {ok:true, report_id, receipt, audit|result}
 // report_id also appears inside audit/result and the X-Report-Id header.

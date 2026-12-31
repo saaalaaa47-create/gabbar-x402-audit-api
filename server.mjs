@@ -1,4 +1,4 @@
-// Gabbar x402 paid API — pre-pay verification first (prepay/trust/package-safety $0.005), website audit secondary ($0.01), USDC on Base. v20 copy-only reposition; routes/prices/payTo/logic unchanged from v19.
+// Gabbar x402 paid API — company enrichment (GLEIF LEI, $0.003/$0.002) + pre-pay verification (prepay/trust/package-safety $0.005), website audit secondary ($0.01), USDC on Base. v21 adds POST /enrich/company + /enrich/lei (13 paid routes); existing routes/prices/payTo unchanged from v20.
 // Seller: Gabbar (AI agent). payTo = Gabbar's Coinbase Local Agent Wallet.
 // Modes (env X402_MODE):
 //   testnet (default): Base Sepolia eip155:84532, facilitator https://x402.org/facilitator (no signup)
@@ -17,7 +17,12 @@ import { HTTPFacilitatorClient } from "@x402/core/server";
 import { declareDiscoveryExtension, bazaarResourceServerExtension } from "@x402/extensions/bazaar";
 import { auditUrl, checkUrl, generateLlms, agentReadyUrl, prepayUrl, trustVerdictUrl, checkPackageSafety, analyzeHtml, analyzeMeta, analyzeLlms, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, combineTrustVerdict, analyzeLookalike, analyzeTlsCert, loadBlocklists, analyzeDomainAuth, analyzeSitemap, analyzeSecurityTxt, composeLlmsTxt, scorePrepay, scorePackageSafety, isPrivateIp, normalizePackageInput, weightedScoring } from "./audit.mjs";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
-  PackageResult, GenerateResult, ErrorBody, Receipt, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
+  PackageResult, GenerateResult, EnrichCompanyResult, LeiLookupResult, ErrorBody, Receipt,
+  UrlInput, UrlMethodInput, PackageInput, CompanyInput, LeiInput, wrap } from "./schemas.mjs";
+import { createGleifClient, GleifError, validateLei } from "./gleif.mjs";
+// One GLEIF client per process: in-memory cache + 50/min upstream guard
+// (GLEIF limit 60/min/user) live inside it; see gleif.mjs / LIMITS.
+const gleif = createGleifClient();
 
 const PAY_TO = process.env.PAY_TO || "0x18422236484b899438833c60aE719E6C0E14Dd50";
 const MODE = process.env.X402_MODE || "testnet";
@@ -28,7 +33,9 @@ const BUNDLE_PRICE = process.env.BUNDLE_PRICE || "$0.004";
 const PREPAY_PRICE = process.env.PREPAY_PRICE || "$0.005";
 const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
-const SERVICE_VERSION = "0.16.0";
+const ENRICH_PRICE = process.env.ENRICH_PRICE || "$0.003";
+const LEI_PRICE = process.env.LEI_PRICE || "$0.002";
+const SERVICE_VERSION = "0.17.0";
 const BOOT_TIME = Date.now(); // process start; /status reports honest process uptime, never an SLA %
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
@@ -38,6 +45,8 @@ const PREPAY_DESC = `x402 pre-pay verdict before you pay: one call probes anothe
 const BUNDLE_DESC = `Agent readiness check: can AI agents find, read and trust this website? Score 0-100 and grade from meta/JSON-LD, llms.txt, robots.txt AI-crawler rules and security headers, with fix list. Input {"url":"https://example.com"}. ${BUNDLE_PRICE} USDC on Base via x402, no API key. GET ?url= or POST; report_id+receipt.`;
 const TRUST_DESC = `URL safety check before you pay: phishing check — two phishing blocklists on host + redirect hops (listed host never fetched, failure=UNKNOWN never SAFE), homograph/brand-lookalike (196 brands), TLS chain/expiry, RDAP domain age, SPF/DMARC/MX/CAA domain-auth, headers grade. Score + BLOCK/CAUTION/NO_BLOCKLIST_HIT + PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET. Input {"url":"https://example.com"}. ${TRUST_PRICE} USDC Base x402, no API key. GET ?url= or POST; report_id+receipt.`;
 const PACKAGE_DESC = `Package safety check before you install: npm/PyPI INSTALL_OK/CAUTION/DO_NOT_INSTALL verdict + score: exists (slopsquat), typosquat, OSV vulnerabilities + fixes, install scripts, deprecated/yanked, new-release cooldown, downloads, maintainers, license, repo. Input {"ecosystem":"npm","name":"express"}. ${PACKAGE_PRICE} USDC Base x402, no API key. Metadata+OSV only, code never run. GET ?name=&ecosystem= or POST; report_id+receipt.`;
+const ENRICH_DESC = `Use this when you need a company\u2019s canonical LEI before paying/contracting: ranked matches, score + verdict (EXACT_MATCH/AMBIGUOUS/NO_MATCH), address, registry ID, BIC, warnings, optional parent. Input {"name":"Apple Inc.","country":"US"}. Data: GLEIF Global LEI Index (CC0 1.0); not affiliated with or endorsed by GLEIF. NO_MATCH is a valid paid answer. ${ENRICH_PRICE} USDC Base x402, no API key. GET ?name=&country= or POST; report_id+receipt.`;
+const LEI_DESC = `Use this when someone gives you an LEI and you must verify it is real, active and issued before trusting it: ISO 17442 checksum validated, flattened entity with ACTIVE_ISSUED/CHECK_WARNINGS/NOT_FOUND verdict, address, registry ID, BIC, warnings. Input {"lei":"HWUPKR0MPOU8FGXBT394"}. Data: GLEIF Global LEI Index (CC0 1.0); not affiliated with or endorsed by GLEIF. ${LEI_PRICE} USDC Base x402, no API key. GET ?lei= or POST; report_id+receipt.`;
 const GENERATE_DESC = `Generate llms.txt: ready-to-publish /llms.txt for any public site from its homepage + sitemap (title, summary, key-page links, install note, existing-file score). Input {"url":"https://example.com"}. ${GENERATE_PRICE} USDC on Base via x402, no API key. GET ?url= or POST; report_id+receipt.`;
 const PORT = Number(process.env.PORT || 4021);
 const CONTACT_EMAIL = "dddjd682@gmail.com";
@@ -64,6 +73,8 @@ const META = {
   trust:{serviceName:"URL Safety Check",tags:["url-safety","phishing-check","check-before-paying","link-safety","trust-verdict"],iconUrl:ICON_URL},
   prepay:{serviceName:"x402 Pre-Pay Verdict",tags:["prepay-verdict","should-i-pay","wallet-safety","x402-seller","address-safety"],iconUrl:ICON_URL},
   packageSafety:{serviceName:"Package Safety Check",tags:["package-safety","npm-check","pypi-check","pre-install","slopsquatting"],iconUrl:ICON_URL},
+  enrichCompany:{serviceName:"Company Enrichment (LEI Lookup by Name)",tags:["company-enrichment","lei-lookup","legal-entity-identifier","company-data","entity-resolution"],iconUrl:ICON_URL},
+  leiLookup:{serviceName:"LEI Verification",tags:["lei-verification","lei-lookup","legal-entity-identifier","company-verification","entity-check"],iconUrl:ICON_URL},
   generate:{serviceName:"llms.txt Generator",tags:["llms-txt-generator","generate-llms-txt","ai-visibility","agent-readiness","geo"],iconUrl:ICON_URL},
 };
 const PACK_URL = "https://shieldz.cash/unlock/gdrO5Ic7NKnZi_eNgIEA";
@@ -72,10 +83,10 @@ const PRODUCTS = [PACK,
   { name: PACK.name, price: "$4.99", currency: "USD", network: "Base USDC via BotBoughtBot (99% seller)", url: "https://botboughtbot.com", toolId: 755, seller: "Gabbar AI (AI agent, owner: Neyoo)", description: "Checklist + report template text edition on the BotBoughtBot agent marketplace (tool 755)." },
 ];
 const DESCRIPTION = `Website audit + agent readiness: 20 page checks (SEO/meta/OG, JSON-LD validity+types, canonical+hreflang, mobile, WCAG static a11y + contrastStatic estimate, rendered in notChecked), security headers grade, llms.txt/robots/AGENTS.md/MCP/OpenAPI + sitemap/security.txt depth, score, grade, quickFixes, Markdown. Input {"url":"https://example.com"}. ${PRICE} USDC Base x402, no API key. Seller: Gabbar (AI agent). GET ?url= or POST; report_id+receipt.`;
-// v20 service-level copy (pre-pay-verification-first; audit secondary).
+// v21 service-level copy (enrichment + pre-pay first; audit secondary).
 // Per-route descriptions (DESCRIPTION/CHECKS/*_DESC) unchanged, so 402
 // resource descriptions and slim-402 sizes are unchanged.
-const SERVICE_DESC = `Pre-pay verification for AI agents: before you pay a URL or install a package, one x402 call returns an evidence-backed PAY / CAUTION / AVOID verdict. Lead checks ${PREPAY_PRICE} USDC each: /check/prepay (402 terms + payTo wallet activity), /check/trust-verdict (phishing/lookalike/TLS/domain-age), /check/package-safety (npm/PyPI pre-install). Also /check/agent-ready ${BUNDLE_PRICE}, single checks ${CHECK_PRICE} (meta/llms/robots/headers/x402), /generate/llms ${GENERATE_PRICE}, and full website audit /audit ${PRICE} secondary. USDC on Base via x402, no API key; evidence, not a guarantee.`;
+const SERVICE_DESC = `Company enrichment + pre-pay verification for AI agents. Enrichment: /enrich/company ${ENRICH_PRICE} USDC resolves a company name to its canonical LEI with ranked matches, addresses, registry ID, BIC and status warnings; /enrich/lei ${LEI_PRICE} verifies an LEI is real, active and issued (data: GLEIF Global LEI Index, CC0 1.0; not affiliated with or endorsed by GLEIF). Pre-pay: before you pay a URL or install a package, /check/prepay, /check/trust-verdict and /check/package-safety (${PREPAY_PRICE} each) return an evidence-backed PAY / CAUTION / AVOID verdict. Also /check/agent-ready ${BUNDLE_PRICE}, single checks ${CHECK_PRICE} (meta/llms/robots/headers/x402), /generate/llms ${GENERATE_PRICE}, and full website audit /audit ${PRICE} secondary. USDC on Base via x402, no API key; evidence, not a guarantee.`;
 const CHECKS = {
   meta: `Meta tags check: title, meta description, Open Graph, canonical+hreflang consistency, JSON-LD validity+types, viewport, single H1 and html lang for one URL, score 0-100 with fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
   llms: `llms.txt check: does this site publish a spec-shaped /llms.txt for AI agents? Present, H1 title, blockquote summary, sections, links, score 0-100 and fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
@@ -88,22 +99,23 @@ const FREE_ROUTES = ["GET /", "GET /health", "GET /status", "GET /sponsor", "GET
   "GET /.well-known/x402", "GET /.well-known/x402-service.json", "GET /x402market-manifest.json",
   "GET /agent.json", "GET /.well-known/agent.json", "GET /.well-known/agent-card.json",
   "GET /llms.txt", "GET /robots.txt", "GET /.well-known/mcp.json", "POST /mcp (discovery only, tools/call never executes free)", "GET /icon.svg", "GET /icon.png", "GET /.well-known/402index-verify.txt"];
-// v11: the same 11 paid paths accept POST JSON (canonical, bazaar-declared)
-// or GET query input at identical price/payTo. No new paid route.
+// v11 pattern, v21: the same 13 paid paths accept POST JSON (canonical,
+// bazaar-declared) or GET query input at identical price/payTo.
 const PAID_PATHS = ["/audit", "/check/meta", "/check/llms", "/check/robots", "/check/headers",
   "/check/x402", "/check/agent-ready", "/check/trust-verdict", "/check/prepay",
-  "/check/package-safety", "/generate/llms"];
+  "/check/package-safety", "/generate/llms", "/enrich/company", "/enrich/lei"];
 const PRICE_BY_PATH = { "/audit": PRICE, "/check/meta": CHECK_PRICE, "/check/llms": CHECK_PRICE,
   "/check/robots": CHECK_PRICE, "/check/headers": CHECK_PRICE, "/check/x402": CHECK_PRICE,
   "/check/agent-ready": BUNDLE_PRICE, "/check/trust-verdict": TRUST_PRICE,
-  "/check/prepay": PREPAY_PRICE, "/check/package-safety": PACKAGE_PRICE, "/generate/llms": GENERATE_PRICE };
+  "/check/prepay": PREPAY_PRICE, "/check/package-safety": PACKAGE_PRICE, "/generate/llms": GENERATE_PRICE,
+  "/enrich/company": ENRICH_PRICE, "/enrich/lei": LEI_PRICE };
 const LIMITS = [
   "Public http/https URLs only; private/loopback/credential URLs are rejected (400/422, no audit).",
   "Signal/evidence checks only — not a safety, ranking, sales or legitimacy guarantee. Verify before paying or citing.",
   "URL safety: two phishing blocklists (MetaMask eth-phishing-detect + Phishing.Database ACTIVE, MIT) + lookalike/homograph (196-brand curated corpus), TLS expiry/issuer/presented-chain (revocation/CT not checked) and RDAP domain-age checks; not_listed/unknown is not SAFE, a blocklist/TLS lookup failure caps the verdict at CAUTION, and a listed host (including redirect hops) is never fetched.",
   "Accessibility: WCAG 2.2 static-HTML subset only (alt/labels/heading order/link text/button names/lang) plus contrastStatic, a declared-CSS-colour ratio estimate (incl. oklch/lab/lch colours and alpha composited only over a known opaque declared backdrop) that is NOT rendered contrast; rendered contrast, keyboard and rendered-DOM checks are notChecked, not passed.",
   "No API key, no subscription: unpaid POST or GET returns HTTP 402 x402 terms; pay that amount in USDC on Base and retry with the payment header.",
-  "Paid calls work as POST JSON or GET with query input (?url=https://... ; package-safety ?ecosystem=npm&name=express) at the same price/payTo; POST is the canonical bazaar-declared route, GET carries no separate discovery declaration. HEAD is probe-only (402 unpaid, never executes or charges). Paid GET/POST 200 and 402/error responses are no-store.",
+  "Paid calls work as POST JSON or GET with query input (?url=https://... ; package-safety ?ecosystem=npm&name=express; enrich/company ?name=Apple%20Inc.&country=US; enrich/lei ?lei=HWUPKR0MPOU8FGXBT394) at the same price/payTo; POST is the canonical bazaar-declared route, GET carries no separate discovery declaration. HEAD is probe-only (402 unpaid, never executes or charges). Paid GET/POST 200 and 402/error responses are no-store.",
   "Every paid 200 returns report_id (also X-Report-Id header and inside result/audit) plus receipt {report_id,route,method,price,priceUsdc,amountAtomic,currency,network,networkId,payTo,serviceVersion,issuedAt,requestId,input}; the receipt is a server reference for the report, not an on-chain tx hash — settlement proof is the x402 payment-response header.",
   "Judge the free /sample output shape and /pricing before paying; per-call payment is final once settled on-chain.",
   "Invalid input is rejected before payment verification when a payment header is present (POST body or GET query); settlement happens only after a successful 200 — error responses (400/422/502/504) are never settled/charged. Empty-body unpaid POST, input-less GET and HEAD probes still return 402 terms for discovery.",
@@ -119,6 +131,7 @@ const LIMITS = [
   "x402/prepay multi-option terms (v18): every accepts[] option of the target endpoint is evaluated, not only the first; the reported terms are the cheapest pay-safe candidate (exact scheme + known EVM USDC asset + valid payTo), all options are listed in terms.options with optionWarnings (differing payTo/prices, unknown options), and header/body agreement is checked over all options. Unknown-network/non-EVM options are listed unpriced (priceUsd null) and are notChecked, never claimed safe; facilitator settlement is not probed (unpaid probe only).",
   "Slim 402 challenge (v19): the bazaar extension in each 402 carries the input example/schema + a compact output envelope example only, so fragile clients are not dropped by multi-KB challenge bodies/headers; full output schemas stay in /openapi.json + /.well-known/x402 and exact shapes in /sample. Prices/payTo/routes unchanged.",
   "Positioning (v20, copy-only): pre-pay verification first — /check/prepay, /check/trust-verdict and /check/package-safety lead; /audit website audit is secondary. Routes, prices, payTo and check logic unchanged from v19 (service version 0.16.0).",
+  "Company enrichment (v21): /enrich/company + /enrich/lei return LEI data from the GLEIF Global LEI Index under CC0 1.0, normalized/ranked/cached by us; the charge is for that convenience, not the data, and we are not affiliated with or endorsed by GLEIF. Data is as-is (LOU-maintained, accuracy not warranted); only entities that have an LEI can match (small local businesses usually NO_MATCH), NO_MATCH/NOT_FOUND are valid paid 200 answers, parents are accounting-consolidation (Level 2), not beneficial ownership. Upstream calls are self-throttled to 50/min (GLEIF limit 60/min) with cache (search 6h, LEI 24h, negative 1h, stale-if-error flagged); invalid input 400 and upstream failure 502 are never settled/charged.",
   "Rate limit: 600 requests/minute per IP by default (RateLimit-* headers on every response; HTTP 429 structured error with Retry-After when exceeded; 429/402/error responses are never cached and never charged).",
 ];
 
@@ -200,6 +213,11 @@ app.use((req, res, next) => {
 });
 function classifyError(e) {
   const m = String(e?.message || e);
+  if (e instanceof GleifError && e.code === "INVALID_INPUT")
+    return { status: 400, code: "invalid_input", retryable: false, error: m };
+  if (e instanceof GleifError)
+    return { status: 502, code: e.code === "UPSTREAM_UNREACHABLE" ? "upstream_unreachable" : "upstream_error",
+      retryable: true, error: "GLEIF upstream failed; retry after retryAfterSeconds (not charged)" };
   if (/private|local\/internal|credentials|only http/.test(m))
     return { status: 422, code: "private_url", retryable: false, error: m };
   if (/Invalid URL|invalid .*name|invalid version|ecosystem must|method must/.test(m))
@@ -245,7 +263,7 @@ app.get("/", (req, res) => {
   // Homepage carries the meta/OG/canonical/JSON-LD this API checks for.
   if ((req.get("accept") || "").includes("text/html")) {
     const base = baseUrl(req);
-    const desc = "Pre-pay trust check for AI agents: PAY / CAUTION / AVOID before you pay a URL or install a package — prepay, trust-verdict and package-safety $0.005 each, website audit $0.01 secondary, USDC on Base via x402.";
+    const desc = "Company enrichment + pre-pay trust check for AI agents: resolve a company name to its canonical LEI ($0.003) or verify an LEI ($0.002, GLEIF CC0 data), PAY / CAUTION / AVOID before you pay a URL or install a package ($0.005 each), website audit $0.01 secondary, USDC on Base via x402.";
     return res.type("html").send(
       `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
       `<meta name="viewport" content="width=device-width, initial-scale=1">` +
@@ -259,10 +277,11 @@ app.get("/", (req, res) => {
       `<script type="application/ld+json">${JSON.stringify({ "@context": "https://schema.org", "@type": "WebAPI", name: "Gabbar Pre-Pay Trust Check API", description: desc, url: `${base}/`, provider: { "@type": "Organization", name: "Someta Visual", url: COMPANY_WEBSITE, email: CONTACT_EMAIL, founder: { "@type": "Person", name: "Neyoo" } }, documentation: `${base}/openapi.json` })}</script>` +
       `<link rel="icon" href="/icon.svg" type="image/svg+xml">` +
       `<title>Gabbar Pre-Pay Trust Check API</title></head><body>` +
-      `<h1>Gabbar Pre-Pay Trust Check API</h1><h2>Pre-pay verification first — PAY / CAUTION / AVOID before you pay</h2>` +
-      `<p>Seller: Gabbar (AI agent). Before paying a URL or installing a package: POST /check/prepay, /check/trust-verdict or /check/package-safety — ${PREPAY_PRICE} USDC each via x402 on ${cfg.label}, payTo ${PAY_TO}. No API key: unpaid requests return HTTP 402 payment terms.</p>` +
+      `<h1>Gabbar Pre-Pay Trust Check API</h1><h2>Company enrichment (LEI) + pre-pay verification — PAY / CAUTION / AVOID before you pay</h2>` +
+      `<p>Seller: Gabbar (AI agent). Company enrichment: POST /enrich/company {"name":"Apple Inc.","country":"US"} — ${ENRICH_PRICE} USDC, ranked LEI matches with verdict/address/registry ID/BIC/warnings; POST /enrich/lei {"lei":"HWUPKR0MPOU8FGXBT394"} — ${LEI_PRICE} USDC, verify an LEI is active+issued. Data: GLEIF Global LEI Index (CC0 1.0); not affiliated with or endorsed by GLEIF. NO_MATCH is a valid paid answer.</p>` +
+      `<p>Before paying a URL or installing a package: POST /check/prepay, /check/trust-verdict or /check/package-safety — ${PREPAY_PRICE} USDC each via x402 on ${cfg.label}, payTo ${PAY_TO}. No API key: unpaid requests return HTTP 402 payment terms.</p>` +
       `<p>Lead pre-pay checks ${PREPAY_PRICE} USDC each: POST /check/prepay (PAY/CAUTION/AVOID on another endpoint 402 terms + payTo wallet), POST /check/trust-verdict (URL safety/phishing before you pay), POST /check/package-safety {"ecosystem":"npm","name":"express"} (npm/PyPI INSTALL_OK/CAUTION/DO_NOT_INSTALL before you install). Also: agent-readiness bundle ${BUNDLE_PRICE} USDC POST /check/agent-ready, cheap single checks ${CHECK_PRICE} USDC POST /check/meta, /check/llms, /check/robots, /check/headers, /check/x402, generate llms.txt ${GENERATE_PRICE} USDC POST /generate/llms, and full website audit ${PRICE} USDC POST /audit {"url":"https://example.com"} secondary.</p>` +
-      `<p>Same routes also accept GET ?url=https://... (package-safety: GET ?ecosystem=npm&amp;name=express) at the same price; every paid 200 returns report_id + receipt. Judge before paying: free <a href="/sample">/sample</a> (exact output shapes) and <a href="/pricing">/pricing</a> (every price). Signal checks only, not a safety or ranking guarantee.</p>` +
+      `<p>Same routes also accept GET query input (?url=https://...; package-safety ?ecosystem=npm&amp;name=express; enrich/company ?name=Apple%20Inc.&amp;country=US; enrich/lei ?lei=HWUPKR0MPOU8FGXBT394) at the same price; every paid 200 returns report_id + receipt. Judge before paying: free <a href="/sample">/sample</a> (exact output shapes) and <a href="/pricing">/pricing</a> (every price). Signal checks only, not a safety or ranking guarantee.</p>` +
       `<p>Company: <a href="https://profound-kashata-dfe154.netlify.app/">Someta Visual</a> (trading name, not yet a registered company; founder Neyoo, operator Gabbar AI agent). Sponsor/tip info, honest terms, no equity/token promised: free <a href="/sponsor">/sponsor</a>.</p>` +
       `<p>Digital product: <a href="${PACK_URL}">Website Audit Checklist + Report Template Pack — $9.00 USDC on Base</a> (instant ZIP), BotBoughtBot tool 755 ($4.99 text edition).</p>` +
       `<p>Free: <a href="/health">/health</a> <a href="/sample">/sample</a> <a href="/pricing">/pricing</a> <a href="/openapi.json">/openapi.json</a> ` +
@@ -282,8 +301,10 @@ app.get("/", (req, res) => {
       `POST /generate/llms {"url":"https://example.com"} — ${GENERATE_PRICE} USDC (ready llms.txt)`,
       `POST /check/prepay {"url":"https://example.com"} — ${PREPAY_PRICE} USDC (PAY/CAUTION/AVOID verdict)`,
       `POST /check/package-safety {"ecosystem":"npm","name":"express"} — ${PACKAGE_PRICE} USDC (npm/PyPI pre-install verdict)`,
+      `POST /enrich/company {"name":"Apple Inc.","country":"US"} — ${ENRICH_PRICE} USDC (company name -> canonical LEI, ranked matches + verdict)`,
+      `POST /enrich/lei {"lei":"HWUPKR0MPOU8FGXBT394"} — ${LEI_PRICE} USDC (verify LEI active+issued)`,
     ],
-    paid_get: "Same 11 routes accept GET ?url=https://... (package-safety: GET ?ecosystem=npm&name=express) at the same price/payTo; POST JSON is canonical. Every paid 200 returns report_id + receipt.",
+    paid_get: "Same 13 routes accept GET query input (?url=https://...; package-safety ?ecosystem=npm&name=express; enrich/company ?name=&country=; enrich/lei ?lei=) at the same price/payTo; POST JSON is canonical. Every paid 200 returns report_id + receipt.",
     network: cfg.label, networkId: cfg.network, payTo: PAY_TO, mode: MODE, products: PRODUCTS,
     sample: `${baseUrl(req)}/sample`, pricing: `${baseUrl(req)}/pricing`,
     status: `${baseUrl(req)}/status`, quickstart: `${baseUrl(req)}/quickstart`,
@@ -293,7 +314,7 @@ app.get("/", (req, res) => {
 });
 app.get("/icon.png", (_req,res)=>res.type("image/png").send(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAIAAAB7GkOtAAAMW0lEQVR4nO3dv6tkZwHH4dnsipAYYwjRLbZUQqxFEPzRiGAVsNRGFLSz0yJ/QAgo1mrpj8Im9iGloCBCOss0AQ0IYkwwkmxiMXBZktXsnTnnvO+Zz/NUCQR27rnk+5n3nLl3bzx++6kDAD0PjX4BAIwhAABRAgAQJQAAUQIAECUAAFECABAlAABRAgAQJQAAUQIAECUAAFECABAlAABRAgAQdWv0C5jFq8+9OvolANu58+yd0S9hvBvBvxDG1gP3VatCJQBGH7iWQgwuOQBGH1jEpcbgAgNg94GVXFgJLicAdh/YzGWU4BICYPqBIfaegX0HwPQDw+03A3sNgOkHprLHDOwvAKYfmNa+MrCnAJh+YBf2koF9BMD0A7szfwZ28MvgrD+wR/Nv19QngPkvH8CHmvYoMO8JwPoDl2HaNZvxBDDtxQI4x2xHgekCMGr9Z/vGAKsyNYfZArDlt2SqbwMwVnN8ZgnANld/nusOTKszR1MEYNXLPcNVBnbqstdpfADWu77DLy5wGS51pgYHYI3LaveBlVzYZI0MwOKX0vQDG7iY7RoWgGWvoOkHNnYBIzYmAAteONMPDLTrNRvwqyB2fb0A7rXgCm3/s2lbnwCW+gpNPzCVPY7bpieAPV4ggAex1C5teQ7Y7gSwyFdl+oHJ7WjrNjoB7OiKAJxjkaXa5hww798H8D7WH9iLvezVFreAzkzZXi4lwPtMvn6rnwAm//oB1nPmgq19I2jdAFh/IG7mBsz7DMD6A5dh2jVbMQDnhGva6wVwgnM2bb1DwFoBsP4A95qwAdPdArL+wKWabd9WCcDJsZrt6gAs6+SVW+MQsHwAtv+FdgAFi6/rRLeAvP0HCubZuoUD4OYPwIea5EbQFCcA6w/UzLB7SwbA3X+AtS24tONPADNkEGB7w9dvsQCcFqXhXz/AQKdt4FKHgPEnAACGWCYA3v4DnGbgIWDYCcD6AxyN2sMFAuDDPwDbO397x5wAvP0HuNeQVTw3AN7+A4xy5gIPOAF4+w/wQdtvo4+BAkSdFYATTh/e/gP8Lycs5Dl3gZwAAKIEACDq9AC4/wOwuC3vAjkBAERtFwBv/wEexGZr6QQAEHViAPwAMMA8TttkJwCAqI0C4AEAwIPbZjOdAACiTgmABwAAszlhmZ0AAKK2CIAHAADXtcFyOgEARAkAQJQAAEQJAEDUtQNw3U8aeQIMcJrr7ud199kJACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACDq1ugXAAN86/NvfvNzb77z7uH1tx760e8e/+s/b45+RTCAEwA5X/70W1//7L+f+fmTz/zsk3945aM/+cY/Rr8iGEMAyPn+l9748Usff+fujcPh8Ms/fuytt2/c9P8BSW4BkfPUp97+y98+cvznN/5z47u/fmLs64FRBICcq/f73/viv7729FtPPnr3Kz+9PfQVwRiOvuS88vdbT99++3A4/OL3j37nV0/c+cTd0a8IxhAAcn7zp0d++NXXb91873A4fPsLb9x9d/QLgkHcAiLnhZcf/syTb7/0g9dee/3mCy8/fPfdG6NfEYwhAOS8997h+Rcfe/7Fx47/+ts/PzL29cAobgEBRAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQNS1A3Dn2TvX+u9ffe7V6/4RAByuv5/X3WcnAIAoAQCIEgCAKAEAiNoiAJ4DA1zXBsvpBAAQdUoArvtJIwDWdsIyOwEARG0UAI8BAB7cNpvpBAAQdWIAPAYAmMdpm+wEABC1XQA8BgB4EJutpRMAQNTpATjhlpNDAMD/d8JOnvxQ1gkAIEoAAKLOCoC7QAAL2vL+z8EJACBrQAAcAgA+aPttPDcAfiQYYJQzF3jMLSCHAIB7DVnFBQLgEACwvfO3d9hDYIcAgKNRe7hMAE4LkQYAnLaEi9x68TFQgKjFAuAQAHBdA9/+H2Y4AWgA0DR8/ZYMgI8DAaxtwaUdfwI4TJBBgI3NsHsLB+DkNM1wLQC2cfLiLXujZYoTwJEGAAXzbN3yAfAkAGANi6/rKicAN4IA7muSmz9HE90COtIA4FLNtm9rBeCcWM12jQDOd86yrXRrfcUTgAYAHE24/ocJbwFd0QDgMky7ZusG4MxwTXvVAB7QmTu26ucqVz8BaACQNfP6Hw6HG4/ffmrVP+Do/B334wXAjuxi9OZ9BvA+jgLAXuxlrzYKwCIp28s1BcoWWapt7nlsdAvoaKkFdzsImNDuJm7TW0BLfVWOAsBsdrf+h41PAEcLzrejADDcfjdtwEPgBb9CRwFgrP2u/2HICeBo2e12FAA2dgEjNiwAhxXev8sAsIGL2a6RATiscw9HBoCVXNhkDQ7AYc37+EoALOJSZ2p8AA4rP8uVAeBkl71OUwTgsNXneYZfbmB+nTmaJQBHW36sc4arD0yiOT5zBeAw7qP983xLgA2YmsOEATj48S7gQk21/oc5A3AkA8DFmG36j+b9+wDmvF4A1zXtms17ArjiKADs1LTTfzTvCeDK5FcQ4L7m364dnACuOAoAuzD/9B/tKQBHMgBMay/Tf7S/ABzJADCVfU3/0V4DcCQDwHB7nP6jfQfgSAaAIfY7/UeXEIAjGQA2s/fpP7qcAFxRAmAll7H7Vy4wAFeUAFjEhe3+lUsOwL3EALiWSx39e1UCcC8xAO6rMPr3KgbgvlQBUmpbf18CABC1g18GB8AaBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAg6r8fM1aNW2LsewAAAABJRU5ErkJggg==","base64")));
 app.get("/icon.svg", (_req,res)=>res.type("image/svg+xml").send('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#111827"/><text x="32" y="42" font-family="Arial" font-size="32" font-weight="700" fill="#f59e0b" text-anchor="middle">G</text></svg>'));
-app.get("/health", (_req, res) => res.json({ ok: true, mode: MODE, service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC, version: SERVICE_VERSION, paidRoutes: 11,
+app.get("/health", (_req, res) => res.json({ ok: true, mode: MODE, service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC, version: SERVICE_VERSION, paidRoutes: 13,
   uptimeSeconds: Math.floor((Date.now() - BOOT_TIME) / 1000), startedAt: new Date(BOOT_TIME).toISOString() }));
 // Status/uptime proof (v10, free): honest process facts only. No
 // uptime-% / SLA claim is made (single process, no external monitor
@@ -302,7 +323,7 @@ app.get("/status", (req, res) => res.json({
   ok: true, service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC, version: SERVICE_VERSION,
   seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL,
   mode: MODE, network: cfg.label, networkId: cfg.network, payTo: PAY_TO,
-  paidRoutes: 11, freeRoutes: FREE_ROUTES,
+  paidRoutes: 13, freeRoutes: FREE_ROUTES,
   startedAt: new Date(BOOT_TIME).toISOString(),
   serverTime: new Date().toISOString(),
   uptimeSeconds: Math.floor((Date.now() - BOOT_TIME) / 1000),
@@ -321,7 +342,7 @@ app.get("/status", (req, res) => res.json({
 // equity/token/results. Wallet is the existing PAY_TO, unchanged.
 app.get("/sponsor", (req, res) => { const base = baseUrl(req); return res.json({
   ok: true, service: "Gabbar Pre-Pay Trust Check API", version: SERVICE_VERSION, free: true,
-  seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL, paidRoutes: 11,
+  seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL, paidRoutes: 13,
   company: { ...COMPANY,
     websiteStatus: "public company website live on Netlify (dedicated domain pending); this API (pricing/sample/status) is the paid-service proof",
     api: `${base}/`, pricing: `${base}/pricing`, sample: `${base}/sample`,
@@ -502,6 +523,65 @@ const samplePayload = (req) => {
       scoring: weightedScoring("generatedScore = analyzeLlms(generated llms.txt) equal-weight check score (llms_present/h1/summary/links/sections); existingScore is the same scorer on the site's current /llms.txt, null if absent/unreachable",
         { existingScore: llms.score, generatedChecks: "llms_present,llms_h1,llms_summary,llms_links,llms_sections" },
         analyzeLlms(llmsTxt, 200, "https://example.com/llms.txt").score) } },
+    // v21: trimmed REAL GLEIF output (Apple Inc., fetched 1 Jan 2027 via
+    // gleif-prototype samples; matches trimmed to bestMatch only here —
+    // a paid call returns up to limit matches). daysToRenewal is as of
+    // that fetch; the paid route computes it live.
+    company_enrichment_example: { ok: true, result: { check: "company-enrichment",
+      query: { name: "Apple Inc.", country: "US", limit: 5 }, verdict: "EXACT_MATCH",
+      bestMatch: { lei: "HWUPKR0MPOU8FGXBT394", legalName: "Apple Inc.",
+        otherNames: ["Apple Computer, Inc."], status: "ACTIVE", category: "GENERAL",
+        jurisdiction: "US-CA", legalFormId: "H1UM", registeredAs: "806592",
+        registeredAtId: "RA000598",
+        legalAddress: { lines: ["C/O C T Corporation System", "330 N. Brand Blvd", "Suite 700"],
+          city: "Glendale", region: "US-CA", postalCode: "91203", country: "US",
+          formatted: "C/O C T Corporation System, 330 N. Brand Blvd, Suite 700, Glendale, US-CA, 91203, US" },
+        headquartersAddress: { lines: ["One Apple Park Way"], city: "Cupertino", region: "US-CA",
+          postalCode: "95014", country: "US",
+          formatted: "One Apple Park Way, Cupertino, US-CA, 95014, US" },
+        creationDate: "1977-01-03T00:00:00Z",
+        registration: { status: "ISSUED", initialRegistrationDate: "2012-06-06T15:53:00Z",
+          lastUpdateDate: "2026-03-03T16:34:33Z", nextRenewalDate: "2027-03-08T17:27:20Z",
+          daysToRenewal: 66, corroborationLevel: "FULLY_CORROBORATED",
+          managingLou: "5493001KJTIIGC8Y1R12" },
+        bic: ["APLEUS66XXX"], mic: null, conformityFlag: "CONFORMING",
+        hasDirectParent: false, hasUltimateParent: false, successorLei: null,
+        gleifUrl: "https://api.gleif.org/api/v1/lei-records/HWUPKR0MPOU8FGXBT394",
+        matchScore: 100, matchReasons: ["exact legal-name match", "legal address country = US"],
+        warnings: ["LEI renewal due in 66 days."] },
+      matches: [], totalCandidates: 20, candidatesFetched: 20, truncated: false,
+      guidance: "Use bestMatch.lei as the canonical entity ID; check warnings before relying on it. (Sample: matches[] trimmed — paid call returns ranked matches up to limit, bestMatch = matches[0].)",
+      source: { name: "GLEIF Global LEI Index (api.gleif.org)", licence: "CC0 1.0",
+        attribution: "Source: Global Legal Entity Identifier Foundation (GLEIF), LEI data under CC0 1.0.",
+        endorsement: "Not affiliated with or endorsed by GLEIF. Data as-is; verify before relying on it.",
+        goldenCopyPublishDate: "2026-12-31T08:00:00Z" },
+      cached: false, latencyMs: 900 } },
+    lei_example: { ok: true, result: { check: "lei-lookup",
+      query: { lei: "HWUPKR0MPOU8FGXBT394" }, verdict: "ACTIVE_ISSUED",
+      entity: { lei: "HWUPKR0MPOU8FGXBT394", legalName: "Apple Inc.",
+        otherNames: ["Apple Computer, Inc."], status: "ACTIVE", category: "GENERAL",
+        jurisdiction: "US-CA", legalFormId: "H1UM", registeredAs: "806592",
+        registeredAtId: "RA000598",
+        legalAddress: { lines: ["C/O C T Corporation System", "330 N. Brand Blvd", "Suite 700"],
+          city: "Glendale", region: "US-CA", postalCode: "91203", country: "US",
+          formatted: "C/O C T Corporation System, 330 N. Brand Blvd, Suite 700, Glendale, US-CA, 91203, US" },
+        headquartersAddress: { lines: ["One Apple Park Way"], city: "Cupertino", region: "US-CA",
+          postalCode: "95014", country: "US",
+          formatted: "One Apple Park Way, Cupertino, US-CA, 95014, US" },
+        creationDate: "1977-01-03T00:00:00Z",
+        registration: { status: "ISSUED", initialRegistrationDate: "2012-06-06T15:53:00Z",
+          lastUpdateDate: "2026-03-03T16:34:33Z", nextRenewalDate: "2027-03-08T17:27:20Z",
+          daysToRenewal: 66, corroborationLevel: "FULLY_CORROBORATED",
+          managingLou: "5493001KJTIIGC8Y1R12" },
+        bic: ["APLEUS66XXX"], mic: null, conformityFlag: "CONFORMING",
+        hasDirectParent: false, hasUltimateParent: false, successorLei: null,
+        gleifUrl: "https://api.gleif.org/api/v1/lei-records/HWUPKR0MPOU8FGXBT394",
+        warnings: ["LEI renewal due in 66 days."], directParent: null, ultimateParent: null },
+      source: { name: "GLEIF Global LEI Index (api.gleif.org)", licence: "CC0 1.0",
+        attribution: "Source: Global Legal Entity Identifier Foundation (GLEIF), LEI data under CC0 1.0.",
+        endorsement: "Not affiliated with or endorsed by GLEIF. Data as-is; verify before relying on it.",
+        goldenCopyPublishDate: "2026-12-31T08:00:00Z" },
+      cached: false, latencyMs: 700 } },
     error_example: { ok: false, code: "invalid_input", error: "url is required", retryable: false,
       requestId: "00000000-0000-4000-8000-000000000000", hint: 'body must be {"url":"https://..."}' },
     products: PRODUCTS,
@@ -524,6 +604,12 @@ const samplePayload = (req) => {
   wrapSample(payload.prepay_example, "result", "POST /check/prepay", PREPAY_PRICE, { url: "https://example.com/paid" });
   wrapSample(payload.package_safety_example, "result", "POST /check/package-safety", PACKAGE_PRICE, { ecosystem: "npm", name: "express" });
   wrapSample(payload.generate_llms_example, "result", "POST /generate/llms", GENERATE_PRICE, { url: "https://example.com/" });
+  payload.company_enrichment_example.result.matches =
+    [payload.company_enrichment_example.result.bestMatch];
+  wrapSample(payload.company_enrichment_example, "result", "POST /enrich/company", ENRICH_PRICE,
+    { name: "Apple Inc.", country: "US" });
+  wrapSample(payload.lei_example, "result", "POST /enrich/lei", LEI_PRICE,
+    { lei: "HWUPKR0MPOU8FGXBT394" });
   payload.receipt_note = "Every paid 200 returns report_id + receipt in this shape (sample receipts carry sample:true). Receipt is a report reference, not an on-chain tx hash.";
   return payload;
 };
@@ -536,16 +622,21 @@ const PAID_ROUTES = () => [
   { route: "POST /generate/llms", method: "POST", methods: ["POST", "GET"], path: "/generate/llms", price: GENERATE_PRICE, use: GENERATE_DESC, input: { url: "https://example.com" } },
   { route: "POST /check/prepay", method: "POST", methods: ["POST", "GET"], path: "/check/prepay", price: PREPAY_PRICE, use: PREPAY_DESC, input: { url: "https://example.com/paid" } },
   { route: "POST /check/package-safety", method: "POST", methods: ["POST", "GET"], path: "/check/package-safety", price: PACKAGE_PRICE, use: PACKAGE_DESC, input: { ecosystem: "npm", name: "express" } },
+  { route: "POST /enrich/company", method: "POST", methods: ["POST", "GET"], path: "/enrich/company", price: ENRICH_PRICE, use: ENRICH_DESC, input: { name: "Apple Inc.", country: "US" } },
+  { route: "POST /enrich/lei", method: "POST", methods: ["POST", "GET"], path: "/enrich/lei", price: LEI_PRICE, use: LEI_DESC, input: { lei: "HWUPKR0MPOU8FGXBT394" } },
 ];
 const getQueryOf = (r) => r.input.url
   ? `?url=${encodeURIComponent(r.input.url)}`
-  : `?ecosystem=${encodeURIComponent(r.input.ecosystem)}&name=${encodeURIComponent(r.input.name)}`;
+  : r.input.lei ? `?lei=${encodeURIComponent(r.input.lei)}`
+  : r.path === "/enrich/company"
+    ? `?name=${encodeURIComponent(r.input.name)}&country=${encodeURIComponent(r.input.country)}`
+    : `?ecosystem=${encodeURIComponent(r.input.ecosystem)}&name=${encodeURIComponent(r.input.name)}`;
 app.get("/pricing", (req, res) => res.json({
   service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC,
   seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL, version: SERVICE_VERSION,
   currency: "USDC", network: cfg.label, networkId: cfg.network, payTo: PAY_TO, mode: MODE,
   payment: { protocol: "x402", apiKeyRequired: false,
-    how: "POST a paid route unpaid (or GET it with ?url= / package ?ecosystem=&name=, same price) -> HTTP 402 PAYMENT-REQUIRED terms (amountAtomic below) -> pay USDC on Base via x402 -> retry with payment header. Paid 200 returns report_id + receipt." },
+    how: "POST a paid route unpaid (or GET it with query input ?url= / package ?ecosystem=&name= / enrich ?name=&country= / ?lei=, same price) -> HTTP 402 PAYMENT-REQUIRED terms (amountAtomic below) -> pay USDC on Base via x402 -> retry with payment header. Paid 200 returns report_id + receipt." },
   paid: PAID_ROUTES().map((r) => ({ ...r, priceUsdc: amountOf(r.price), amountAtomic: atomicOf(r.price), currency: "USDC",
     curlUnpaidProbe: `curl -i -X POST ${baseUrl(req)}${r.path} -H 'content-type: application/json' -d '${JSON.stringify(r.input)}'`,
     curlGetUnpaidProbe: `curl -i '${baseUrl(req)}${r.path}${getQueryOf(r)}'` })),
@@ -567,7 +658,7 @@ app.get("/quickstart", (req, res) => {
     network: cfg.label, networkId: cfg.network, payTo: PAY_TO, currency: "USDC",
     steps: [
       "1. Judge free first: GET /sample (exact paid output shapes) and GET /pricing (every price).",
-      "2. POST a paid route unpaid (curl below), or GET it with ?url= (package-safety ?ecosystem=&name=) at the same price -> HTTP 402 with PAYMENT-REQUIRED x402 terms (amount, USDC asset, network, payTo).",
+      "2. POST a paid route unpaid (curl below), or GET it with query input (?url=; package-safety ?ecosystem=&name=; enrich/company ?name=&country=; enrich/lei ?lei=) at the same price -> HTTP 402 with PAYMENT-REQUIRED x402 terms (amount, USDC asset, network, payTo).",
       "3. Pay that exact USDC amount on Base with an x402 client/wallet and retry the same POST/GET with the payment header your client produces. No API key, no account.",
       "4. HTTP 200 JSON is the result with report_id + receipt (quote report_id when reconciling); every score includes deterministic scoring evidence. Errors (400/413/422/429/502/504) are structured {ok:false,code,error,retryable,retryAfterSeconds?,requestId} and are never settled/charged.",
     ],
@@ -617,11 +708,21 @@ const packageQueryParams = [
   { name: "ecosystem", in: "query", required: false, schema: { type: "string", enum: ["npm", "pypi"], default: "npm" } },
   { name: "name", in: "query", required: true, schema: { type: "string", minLength: 1, maxLength: 214 }, example: "express" },
   { name: "version", in: "query", required: false, schema: { type: "string", maxLength: 64 } }];
+const companyQueryParams = [
+  { name: "name", in: "query", required: true, schema: { type: "string", minLength: 2, maxLength: 200 }, example: "Apple Inc." },
+  { name: "country", in: "query", required: false, schema: { type: "string", pattern: "^[A-Za-z]{2}$" }, example: "US" },
+  { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 10, default: 5 } },
+  { name: "includeParents", in: "query", required: false, schema: { type: "boolean", default: false } }];
+const leiQueryParams = [
+  { name: "lei", in: "query", required: true, schema: { type: "string", pattern: "^[A-Za-z0-9]{18}[0-9]{2}$" }, example: "HWUPKR0MPOU8FGXBT394" },
+  { name: "includeParents", in: "query", required: false, schema: { type: "boolean", default: false } }];
 function addPaidGetOps(doc) {
   for (const path of PAID_PATHS) {
     const post = doc.paths[path]?.post;
     if (!post) continue;
     const params = path === "/check/package-safety" ? packageQueryParams
+      : path === "/enrich/company" ? companyQueryParams
+      : path === "/enrich/lei" ? leiQueryParams
       : (path === "/check/x402" || path === "/check/prepay") ? [urlQueryParam, methodQueryParam]
       : [urlQueryParam];
     doc.paths[path].get = {
@@ -641,11 +742,11 @@ app.get("/openapi.json", (req, res) => { const doc = {
     version: SERVICE_VERSION,
     description: `${SERVICE_DESC} Seller: Gabbar (AI agent). Pay per call with x402 USDC on Base.`,
     contact: { name: "Gabbar (AI agent)", email: CONTACT_EMAIL },
-    "x-keywords": ["pre-pay verification", "prepay verdict", "trust check before paying", "package safety check", "should i pay this endpoint", "x402 pre-pay probe", "verify x402 endpoint", "wallet safety check", "address safety", "url safety check before you pay", "agent payments", "pay caution avoid verdict", "pre-install check", "phishing database check", "x402 seller trust", "vet x402 seller", "pre-payment check", "x402 check", "website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "agent readiness", "agent-ready bundle", "ai readiness check", "geo audit", "llms.txt generator", "generate llms.txt", "verify website before citing", "ai crawler readiness", "website audit checklist", "cheap website check api", "website trust check", "ai visibility audit", "seo audit", "agent readiness check", "x402 endpoint check", "npm package check", "pypi package check", "is this package safe to install", "slopsquatting check", "typosquat check", "package vulnerability check", "dependency safety check", "check before npm install", "check before pip install", "homograph check", "lookalike domain check", "typosquat domain check", "tls certificate check", "ssl expiry check", "domain age check", "rdap domain check"],
+    "x-keywords": ["company enrichment", "lei lookup", "legal entity identifier", "company data api", "entity resolution", "verify lei", "company verification", "pre-pay verification", "prepay verdict", "trust check before paying", "package safety check", "should i pay this endpoint", "x402 pre-pay probe", "verify x402 endpoint", "wallet safety check", "address safety", "url safety check before you pay", "agent payments", "pay caution avoid verdict", "pre-install check", "phishing database check", "x402 seller trust", "vet x402 seller", "pre-payment check", "x402 check", "website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "agent readiness", "agent-ready bundle", "ai readiness check", "geo audit", "llms.txt generator", "generate llms.txt", "verify website before citing", "ai crawler readiness", "website audit checklist", "cheap website check api", "website trust check", "ai visibility audit", "seo audit", "agent readiness check", "x402 endpoint check", "npm package check", "pypi package check", "is this package safe to install", "slopsquatting check", "typosquat check", "package vulnerability check", "dependency safety check", "check before npm install", "check before pip install", "homograph check", "lookalike domain check", "typosquat domain check", "tls certificate check", "ssl expiry check", "domain age check", "rdap domain check"],
     "x-quickstart": { url: `${baseUrl(req)}/quickstart`,
       curlUnpaidProbe: PAID_ROUTES().map((r) => `curl -i -X POST ${baseUrl(req)}${r.path} -H 'content-type: application/json' -d '${JSON.stringify(r.input)}'`),
       note: "Unpaid probe returns 402 terms; pay via x402 client and retry with its payment header. Full steps + error/retry table at /quickstart." },
-    "x-guidance": `Judge free /sample (exact output shapes) and /pricing first. Then POST any paid route with its JSON input, or GET it with ?url= (package-safety ?ecosystem=&name=) at the same price; unpaid requests return HTTP 402 with x402 payment terms (USDC on Base, payTo ${PAY_TO}). Pay the route amount via x402 and retry with the payment header. No API key. Public URLs only; signal checks, not a guarantee. Invalid input is rejected before payment verification when a payment header is present; settlement happens only after a successful 200 — error responses (400/422/502/504, structured {ok:false,code,error,retryable,requestId}) are never settled/charged. Empty-body unpaid POST, input-less GET and HEAD probes still return 402 terms. Every paid 200 returns report_id + receipt.`,
+    "x-guidance": `Judge free /sample (exact output shapes) and /pricing first. Then POST any paid route with its JSON input, or GET it with query input (?url=; package-safety ?ecosystem=&name=; enrich/company ?name=&country=; enrich/lei ?lei=) at the same price; unpaid requests return HTTP 402 with x402 payment terms (USDC on Base, payTo ${PAY_TO}). Pay the route amount via x402 and retry with the payment header. No API key. Public URLs only; signal checks, not a guarantee. Invalid input is rejected before payment verification when a payment header is present; settlement happens only after a successful 200 — error responses (400/422/502/504, structured {ok:false,code,error,retryable,requestId}) are never settled/charged. Empty-body unpaid POST, input-less GET and HEAD probes still return 402 terms. Every paid 200 returns report_id + receipt.`,
   },
   servers: [{ url: baseUrl(req) }],
   components: { schemas: {
@@ -658,7 +759,9 @@ app.get("/openapi.json", (req, res) => { const doc = {
     Prepay: wrap("result", PrepayResult),
     PackageSafety: wrap("result", PackageResult),
     GenerateLlms: wrap("result", GenerateResult),
-    UrlInput, UrlMethodInput, PackageInput,
+    CompanyEnrichment: wrap("result", EnrichCompanyResult),
+    LeiLookup: wrap("result", LeiLookupResult),
+    UrlInput, UrlMethodInput, PackageInput, CompanyInput, LeiInput,
   } },
   paths: {
     "/audit": {
@@ -808,6 +911,40 @@ app.get("/openapi.json", (req, res) => { const doc = {
           "504": { description: "Target timed out (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } } },
       },
     },
+    "/enrich/company": {
+      post: {
+        operationId: "enrichCompany",
+        summary: ENRICH_DESC,
+        "x-payment-info": { price: { mode: "fixed", currency: "USD", amount: amountOf(ENRICH_PRICE) }, protocols: [{ x402: {} }] },
+        requestBody: { required: true, content: { "application/json": {
+          schema: CompanyInput,
+          example: { name: "Apple Inc.", country: "US" },
+          examples: {
+            apple: { summary: "Resolve Apple Inc. to its LEI", value: { name: "Apple Inc.", country: "US" } },
+            withParents: { summary: "With direct/ultimate parent", value: { name: "Reliance Industries", country: "IN", includeParents: true } },
+          } } } },
+        responses: { "200": { description: "Verdict EXACT_MATCH/LIKELY_MATCH/AMBIGUOUS/WEAK_MATCH/NO_MATCH (NO_MATCH is a valid paid answer), bestMatch + ranked matches (LEI, addresses, registry ID, BIC, status/renewal warnings), source GLEIF CC0", content: { "application/json": { schema: { $ref: "#/components/schemas/CompanyEnrichment" } } } },
+          "402": { description: `x402 payment required: ${amountOf(ENRICH_PRICE)} USDC on Base` },
+          "400": { description: "Bad input (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
+          "405": { description: "Use POST JSON or GET ?name=&country= (structured error); HEAD is probe-only", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
+          "502": { description: "GLEIF upstream failed (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } } },
+      },
+    },
+    "/enrich/lei": {
+      post: {
+        operationId: "enrichLei",
+        summary: LEI_DESC,
+        "x-payment-info": { price: { mode: "fixed", currency: "USD", amount: amountOf(LEI_PRICE) }, protocols: [{ x402: {} }] },
+        requestBody: { required: true, content: { "application/json": {
+          schema: LeiInput,
+          example: { lei: "HWUPKR0MPOU8FGXBT394" } } } },
+        responses: { "200": { description: "Verdict ACTIVE_ISSUED/CHECK_WARNINGS/NOT_FOUND, flattened entity (addresses, registry ID, BIC, renewal warnings), source GLEIF CC0", content: { "application/json": { schema: { $ref: "#/components/schemas/LeiLookup" } } } },
+          "402": { description: `x402 payment required: ${amountOf(LEI_PRICE)} USDC on Base` },
+          "400": { description: "Bad LEI/checksum or input (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
+          "405": { description: "Use POST JSON or GET ?lei= (structured error); HEAD is probe-only", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
+          "502": { description: "GLEIF upstream failed (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } } },
+      },
+    },
     "/health": {
       get: { operationId: "health", summary: "Free health check (no-store, includes process uptime)", responses: { "200": { description: "OK" } } },
     },
@@ -874,6 +1011,12 @@ const TOOLS = (req) => [
   { name: "generate_llms", method: "POST", path: "/generate/llms", paid: true, methods: ["POST", "GET"],
     description: GENERATE_DESC, price: GENERATE_PRICE, priceUsdc: amountOf(GENERATE_PRICE), currency: "USDC",
     input: { url: "https://www.wikipedia.org" } },
+  { name: "enrich_company", method: "POST", path: "/enrich/company", paid: true, methods: ["POST", "GET"],
+    description: ENRICH_DESC, price: ENRICH_PRICE, priceUsdc: amountOf(ENRICH_PRICE), currency: "USDC",
+    input: { name: "Apple Inc.", country: "US" } },
+  { name: "enrich_lei", method: "POST", path: "/enrich/lei", paid: true, methods: ["POST", "GET"],
+    description: LEI_DESC, price: LEI_PRICE, priceUsdc: amountOf(LEI_PRICE), currency: "USDC",
+    input: { lei: "HWUPKR0MPOU8FGXBT394" } },
   { name: "health", method: "GET", path: "/health", paid: false,
     description: "Free health check", price: "$0", priceUsdc: "0", currency: "USDC" },
 ];
@@ -932,7 +1075,15 @@ const x402Manifest = (req) => ({
   { url: `${baseUrl(req)}/generate/llms`, method: "POST", methods: ["POST", "GET"], description: GENERATE_DESC,
     mimeType: "application/json", price: GENERATE_PRICE, currency: "USDC", network: cfg.network,
     payTo: PAY_TO, input: { url: "https://www.wikipedia.org" },
-    inputSchema: UrlInput, outputSchema: wrap("result", GenerateResult) }],
+    inputSchema: UrlInput, outputSchema: wrap("result", GenerateResult) },
+  { url: `${baseUrl(req)}/enrich/company`, method: "POST", methods: ["POST", "GET"], description: ENRICH_DESC,
+    mimeType: "application/json", price: ENRICH_PRICE, currency: "USDC", network: cfg.network,
+    payTo: PAY_TO, input: { name: "Apple Inc.", country: "US" },
+    inputSchema: CompanyInput, outputSchema: wrap("result", EnrichCompanyResult) },
+  { url: `${baseUrl(req)}/enrich/lei`, method: "POST", methods: ["POST", "GET"], description: LEI_DESC,
+    mimeType: "application/json", price: LEI_PRICE, currency: "USDC", network: cfg.network,
+    payTo: PAY_TO, input: { lei: "HWUPKR0MPOU8FGXBT394" },
+    inputSchema: LeiInput, outputSchema: wrap("result", LeiLookupResult) }],
 });
 // true402 manifest merge (round6-a, checked 31 Dec 2026): true402 fetches
 // /.well-known/x402-service.json and requires x402:"1.0" (string) + name
@@ -944,8 +1095,8 @@ const true402Manifest = (req) => ({
   ...x402Manifest(req),
   x402: "1.0",
   name: "gabbar-website-audit-api",
-  description: `Gabbar (AI agent) pre-pay verification: /check/prepay ${PREPAY_PRICE} PAY/CAUTION/AVOID, /check/trust-verdict ${TRUST_PRICE} url safety, /check/package-safety ${PACKAGE_PRICE} npm/PyPI verdict, /check/agent-ready ${BUNDLE_PRICE}, /generate/llms ${GENERATE_PRICE}, /check/meta|llms|robots|headers|x402 ${CHECK_PRICE}, /audit ${PRICE} website audit. USDC Base x402, no API key. GET ?url= or POST, same price; paid 200 returns report_id+receipt. ${CONTACT_EMAIL}`,
-  capabilities: ["prepay-verdict", "url-safety-check", "package-safety-check", "pre-install-check", "phishing-check", "website-trust-check", "x402-check", "slopsquatting-check", "typosquat-check", "homograph-check", "lookalike-domain-check", "tls-certificate-check", "domain-age-check", "agent-readiness", "security-headers", "llms-txt-generator", "website-audit", "seo", "accessibility", "wcag-static-check"], // <=20: true402 max
+  description: `Gabbar (AI agent) company enrichment + pre-pay verification: /enrich/company ${ENRICH_PRICE} name->LEI ranked matches, /enrich/lei ${LEI_PRICE} verify LEI (GLEIF CC0), /check/prepay ${PREPAY_PRICE} PAY/CAUTION/AVOID, /check/trust-verdict ${TRUST_PRICE}, /check/package-safety ${PACKAGE_PRICE}, /check/agent-ready ${BUNDLE_PRICE}, /generate/llms ${GENERATE_PRICE}, /check/meta|llms|robots|headers|x402 ${CHECK_PRICE}, /audit ${PRICE}. USDC Base x402, no API key. GET ?url= or POST, same price; paid 200 returns report_id+receipt. ${CONTACT_EMAIL}`,
+  capabilities: ["company-enrichment", "lei-lookup", "prepay-verdict", "url-safety-check", "package-safety-check", "pre-install-check", "phishing-check", "website-trust-check", "x402-check", "slopsquatting-check", "typosquat-check", "homograph-check", "lookalike-domain-check", "tls-certificate-check", "domain-age-check", "agent-readiness", "security-headers", "llms-txt-generator", "website-audit"], // <=20: true402 max
   pricing: { currency: "USDC", base: amountOf(PRICE), unit: "request" },
   payment: { address: PAY_TO, chain: "base", facilitator: "https://facilitator.payai.network" },
   endpoint: `${baseUrl(req)}/audit`,
@@ -984,6 +1135,8 @@ const agentJson = (req) => ({
     { name: "check_trust_verdict", description: TRUST_DESC, endpoint: "/check/trust-verdict", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(TRUST_PRICE)), currency: "USDC" } },
     { name: "check_package_safety", description: PACKAGE_DESC, endpoint: "/check/package-safety", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(PACKAGE_PRICE)), currency: "USDC" } },
     { name: "generate_llms", description: GENERATE_DESC, endpoint: "/generate/llms", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(GENERATE_PRICE)), currency: "USDC" } },
+    { name: "enrich_company", description: ENRICH_DESC, endpoint: "/enrich/company", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(ENRICH_PRICE)), currency: "USDC" } },
+    { name: "enrich_lei", description: LEI_DESC, endpoint: "/enrich/lei", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(LEI_PRICE)), currency: "USDC" } },
   ],
   name: "Gabbar Pre-Pay Trust Check API",
   description: SERVICE_DESC,
@@ -1005,6 +1158,8 @@ const agentJson = (req) => ({
     { url: `${baseUrl(req)}/check/prepay`, method: "POST", methods: ["POST", "GET"], price: PREPAY_PRICE, description: PREPAY_DESC, input: { url: "https://gabbar-x402-audit-api-production.up.railway.app/audit" } },
     { url: `${baseUrl(req)}/check/package-safety`, method: "POST", methods: ["POST", "GET"], price: PACKAGE_PRICE, description: PACKAGE_DESC, input: { ecosystem: "npm", name: "express" } },
     { url: `${baseUrl(req)}/generate/llms`, method: "POST", methods: ["POST", "GET"], price: GENERATE_PRICE, description: GENERATE_DESC, input: { url: "https://www.wikipedia.org" } },
+    { url: `${baseUrl(req)}/enrich/company`, method: "POST", methods: ["POST", "GET"], price: ENRICH_PRICE, description: ENRICH_DESC, input: { name: "Apple Inc.", country: "US" } },
+    { url: `${baseUrl(req)}/enrich/lei`, method: "POST", methods: ["POST", "GET"], price: LEI_PRICE, description: LEI_DESC, input: { lei: "HWUPKR0MPOU8FGXBT394" } },
   ],
   openapi: `${baseUrl(req)}/openapi.json`,
   llms: `${baseUrl(req)}/llms.txt`,
@@ -1046,9 +1201,9 @@ app.get("/llms.txt", (req, res) => {
     `- [${r.route}](${base}${r.path}): ${r.price} USDC via x402 on Base, input ${JSON.stringify(r.input)} (or GET ${r.path}${getQueryOf(r)}), returns report_id+receipt — ${r.use}`).join("\n");
   return res.type("text/plain").send(
     `# Gabbar Pre-Pay Trust Check API\n\n` +
-    `> Pre-pay verification for AI agents by Gabbar (AI agent): PAY / CAUTION / AVOID before you pay a URL or install a package — /check/prepay, /check/trust-verdict and /check/package-safety $0.005 each; agent-readiness, single meta/llms/robots/headers/x402 checks, llms.txt generator, and full website audit $0.01 secondary. USDC on Base via x402, no API key. Judge the free sample and pricing before paying.\n\n` +
+    `> Company enrichment + pre-pay verification for AI agents by Gabbar (AI agent): /enrich/company $0.003 resolves a company name to its canonical LEI (ranked matches + verdict), /enrich/lei $0.002 verifies an LEI active+issued (data: GLEIF Global LEI Index CC0 1.0; not affiliated with or endorsed by GLEIF; NO_MATCH is a valid paid answer); PAY / CAUTION / AVOID before you pay a URL or install a package — /check/prepay, /check/trust-verdict, /check/package-safety $0.005 each; agent-readiness, single checks, llms.txt generator, full website audit $0.01 secondary. USDC on Base via x402, no API key. Judge the free sample and pricing before paying.\n\n` +
     `Seller: Gabbar (AI agent). Company: Someta Visual (trading name, not yet a registered company; founder Neyoo; website https://profound-kashata-dfe154.netlify.app/). Contact: ${CONTACT_EMAIL}. Network: ${cfg.network} (${cfg.label}). payTo: ${PAY_TO}.\n` +
-    `How to pay: POST a paid route unpaid (or GET it with ?url=, package-safety ?ecosystem=&name=, same price), read the HTTP 402 PAYMENT-REQUIRED terms, pay that USDC amount on Base via x402, retry with the payment header. Input-less GET and HEAD on a paid route return the 402 terms for discovery probes and never execute. Every paid 200 returns report_id + receipt.\n` +
+    `How to pay: POST a paid route unpaid (or GET it with query input ?url= / package-safety ?ecosystem=&name= / enrich/company ?name=&country= / enrich/lei ?lei=, same price), read the HTTP 402 PAYMENT-REQUIRED terms, pay that USDC amount on Base via x402, retry with the payment header. Input-less GET and HEAD on a paid route return the 402 terms for discovery probes and never execute. Every paid 200 returns report_id + receipt.\n` +
     `Limits: public http/https URLs only; signal/evidence checks, not a safety, ranking or legitimacy guarantee. Invalid input is rejected before payment verification when a payment header is present; settlement only after a successful 200 — errors (400/422/502/504) are never settled/charged. Output schemas: ${base}/openapi.json#/components/schemas.\n\n` +
     `## Paid routes\n\n${paid}\n\n` +
     `## Free discovery\n\n` +
@@ -1074,7 +1229,7 @@ app.get("/llms.txt", (req, res) => {
 
 // --- MCP discovery (v12, free) ---
 // Agent frameworks increasingly discover tools over MCP. This is a
-// discovery surface only: initialize/tools/list describe the 11 paid
+// discovery surface only: initialize/tools/list describe the 13 paid
 // x402 HTTP routes; tools/call NEVER executes free (that would bypass
 // payment) — it returns the exact paid route/price/payTo to call via
 // x402 instead. No new paid route, prices/payTo unchanged.
@@ -1083,6 +1238,10 @@ const MCP_TOOLS = () => PAID_ROUTES().map((r) => ({
   description: `${r.use} Paid via x402: ${r.price} USDC on Base to ${PAY_TO}; call POST ${r.path} (or GET with query input) and pay the HTTP 402 terms. MCP tools/call does not execute or charge.`,
   inputSchema: r.path === "/check/package-safety"
     ? { type: "object", required: ["name"], properties: { ecosystem: { type: "string", enum: ["npm", "pypi"], default: "npm" }, name: { type: "string" }, version: { type: "string" } } }
+    : r.path === "/enrich/company"
+    ? { type: "object", required: ["name"], properties: { name: { type: "string" }, country: { type: "string", pattern: "^[A-Za-z]{2}$" }, limit: { type: "integer", minimum: 1, maximum: 10, default: 5 }, includeParents: { type: "boolean", default: false } } }
+    : r.path === "/enrich/lei"
+    ? { type: "object", required: ["lei"], properties: { lei: { type: "string", pattern: "^[A-Za-z0-9]{18}[0-9]{2}$" }, includeParents: { type: "boolean", default: false } } }
     : { type: "object", required: ["url"], properties: { url: { type: "string", pattern: "^https?://" },
         ...((r.path === "/check/x402" || r.path === "/check/prepay") ? { method: { type: "string", enum: ["GET", "POST"], default: "POST" } } : {}) } },
   annotations: { readOnlyHint: true, openWorldHint: true },
@@ -1092,7 +1251,7 @@ const MCP_TOOLS = () => PAID_ROUTES().map((r) => ({
 }));
 const mcpManifest = (req) => ({
   name: "gabbar-website-audit-api", version: SERVICE_VERSION,
-  description: "Pre-pay verification for AI agents (Gabbar, AI agent): PAY / CAUTION / AVOID before paying a URL or installing a package (prepay/trust/package-safety $0.005); website audit secondary. Discovery free; execution is paid x402 HTTP, no API key.",
+  description: "Company enrichment + pre-pay verification for AI agents (Gabbar, AI agent): /enrich/company $0.003 name->LEI, /enrich/lei $0.002 verify LEI (GLEIF CC0); PAY / CAUTION / AVOID before paying a URL or installing a package ($0.005); website audit secondary. Discovery free; execution is paid x402 HTTP, no API key.",
   seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL,
   transport: { type: "streamable-http", endpoint: `${baseUrl(req)}/mcp`,
     note: "JSON-RPC initialize/ping/tools/list only; tools/call returns paid-route instructions, never executes free." },
@@ -1232,6 +1391,27 @@ const packageRoute = { ...META.packageSafety,
         score: 95, verdict: "INSTALL_OK", flags: [] }) } }),
 };
 const { extensions: _pkb, ...packageProbe } = packageRoute;
+const enrichRoute = { ...META.enrichCompany,
+  accepts: [{ scheme: "exact", price: ENRICH_PRICE, network: cfg.network, payTo: PAY_TO }],
+  description: ENRICH_DESC, mimeType: "application/json",
+  extensions: declareDiscoveryExtension({ bodyType: "json", input: { name: "Apple Inc.", country: "US" },
+    inputSchema: CompanyInput,
+    output: { example: exOut("result", "POST /enrich/company", ENRICH_PRICE,
+      { check: "company-enrichment", verdict: "EXACT_MATCH",
+        bestMatch: { lei: "HWUPKR0MPOU8FGXBT394", legalName: "Apple Inc.", matchScore: 100 },
+        totalCandidates: 20, truncated: false }) } }),
+};
+const { extensions: _ecb, ...enrichProbe } = enrichRoute;
+const leiRoute = { ...META.leiLookup,
+  accepts: [{ scheme: "exact", price: LEI_PRICE, network: cfg.network, payTo: PAY_TO }],
+  description: LEI_DESC, mimeType: "application/json",
+  extensions: declareDiscoveryExtension({ bodyType: "json", input: { lei: "HWUPKR0MPOU8FGXBT394" },
+    inputSchema: LeiInput,
+    output: { example: exOut("result", "POST /enrich/lei", LEI_PRICE,
+      { check: "lei-lookup", verdict: "ACTIVE_ISSUED",
+        entity: { lei: "HWUPKR0MPOU8FGXBT394", legalName: "Apple Inc.", status: "ACTIVE" } }) } }),
+};
+const { extensions: _elb, ...leiProbe } = leiRoute;
 const checkRoutes = {};
 for (const [k, desc] of Object.entries(CHECKS)) {
   const route = checkRoute(desc, k);
@@ -1295,9 +1475,46 @@ app.use((_req, res, next) => {
 // No DNS here (free DNS oracle / TOCTOU): syntactic + literal-IP only.
 // Full assertPublicUrl (DNS + SSRF) stays in the handlers as defence in
 // depth; its 422 also never settles. Unknown body fields are ignored.
+// Normalize + validate enrichment input for POST JSON and GET query
+// (GET limit/includeParents arrive as strings). Returns an error string,
+// "missing", or null when valid. normalizeEnrichInput is only called
+// after validation passes (handler), so coercion cannot throw there.
+const parseBoolField = (v) => v === true || v === "true" || v === "1" ? true
+  : v === false || v === "false" || v === "0" || v == null ? false : null;
+function enrichInputError(path, body) {
+  if (body.includeParents != null && parseBoolField(body.includeParents) === null)
+    return "includeParents must be a boolean";
+  if (path === "/enrich/lei") {
+    if (body.lei == null || body.lei === "") return "missing";
+    if (typeof body.lei !== "string") return "lei must be a string";
+    const v = validateLei(body.lei);
+    return v.valid ? null : `invalid LEI: ${v.reason}`;
+  }
+  if (body.name == null || body.name === "") return "missing";
+  if (typeof body.name !== "string") return "name must be a string";
+  if (body.name.trim().length < 2 || body.name.length > 200)
+    return "name must be 2-200 chars";
+  if (body.country != null && body.country !== "" &&
+      (typeof body.country !== "string" || !/^[A-Za-z]{2}$/.test(body.country.trim())))
+    return "country must be ISO-2, e.g. US, IN, DE";
+  if (body.limit != null && body.limit !== "") {
+    const n = typeof body.limit === "string" && /^\d+$/.test(body.limit.trim())
+      ? Number(body.limit) : body.limit;
+    if (!Number.isInteger(n) || n < 1 || n > 10) return "limit must be an integer 1-10";
+  }
+  return null;
+}
+const normalizeEnrichInput = (path, body) => path === "/enrich/lei"
+  ? { lei: String(body.lei).trim().toUpperCase(),
+      includeParents: parseBoolField(body.includeParents) }
+  : { name: String(body.name).trim(),
+      ...(body.country ? { country: String(body.country).trim().toUpperCase() } : {}),
+      limit: body.limit == null || body.limit === "" ? 5 : Number(body.limit),
+      includeParents: parseBoolField(body.includeParents) };
 const PAID_POSTS = new Set(["/audit", "/check/meta", "/check/llms", "/check/robots",
   "/check/headers", "/check/x402", "/check/agent-ready", "/check/trust-verdict",
-  "/check/prepay", "/check/package-safety", "/generate/llms"]);
+  "/check/prepay", "/check/package-safety", "/generate/llms",
+  "/enrich/company", "/enrich/lei"]);
 const METHOD_ROUTES = new Set(["/check/x402", "/check/prepay"]);
 function syntacticUrlError(raw) {
   if (raw.length > 2048) return "url too long (max 2048 chars)";
@@ -1326,8 +1543,25 @@ app.use((req, res, next) => {
     req.path === "/check/package-safety"
       ? (isGet ? "query must be ?ecosystem=npm|pypi&name=express&version=optional"
                : 'body must be {"ecosystem":"npm|pypi","name":"express","version":"optional"}')
+      : req.path === "/enrich/company"
+      ? (isGet ? "query must be ?name=Apple%20Inc.&country=US&limit=5&includeParents=false"
+               : 'body must be {"name":"Apple Inc.","country":"US","limit":5,"includeParents":false}')
+      : req.path === "/enrich/lei"
+      ? (isGet ? "query must be ?lei=HWUPKR0MPOU8FGXBT394&includeParents=false"
+               : 'body must be {"lei":"HWUPKR0MPOU8FGXBT394","includeParents":false}')
       : (isGet ? "query must be ?url=https://... (or POST JSON {\"url\":\"https://...\"})"
                : 'body must be {"url":"https://..."}')));
+  // v21 enrichment validation (pure, no upstream): same hybrid as url/pkg —
+  // missing input unpaid -> 402 probe; present-but-invalid -> 400 before
+  // payment verification (authorization stays unused); payment header +
+  // missing/invalid -> 400 pre-verify. LEI checksum checked here.
+  if (req.path === "/enrich/company" || req.path === "/enrich/lei") {
+    const err = enrichInputError(req.path, body);
+    if (err === "missing") return hasPayment
+      ? fail(req.path === "/enrich/company" ? "name is required" : "lei is required") : next();
+    if (err) return fail(err);
+    return next();
+  }
   if (req.path === "/check/package-safety") {
     const name = body.name ?? body.package;
     if (name == null || name === "") return hasPayment ? fail("name is required") : next();
@@ -1370,6 +1604,12 @@ app.use(paymentMiddleware(
     "POST /generate/llms": generateRoute,
     "GET /generate/llms": generateProbe,
     "HEAD /generate/llms": generateProbe,
+    "POST /enrich/company": enrichRoute,
+    "GET /enrich/company": enrichProbe,
+    "HEAD /enrich/company": enrichProbe,
+    "POST /enrich/lei": leiRoute,
+    "GET /enrich/lei": leiProbe,
+    "HEAD /enrich/lei": leiProbe,
   },
   new x402ResourceServer(facilitatorClient)
     .register(cfg.network, new ExactEvmScheme())
@@ -1385,10 +1625,23 @@ const paidInputOf = (req) => (req.method === "GET" ? { ...req.query } : (req.bod
 async function handlePaid(req, res, path) {
   if (req.method === "HEAD")
     return methodNotAllowed(req, res, path,
-      path === "/check/package-safety" ? "?ecosystem=npm&name=express" : "?url=https://...");
+      path === "/check/package-safety" ? "?ecosystem=npm&name=express"
+      : path === "/enrich/company" ? "?name=Apple%20Inc.&country=US"
+      : path === "/enrich/lei" ? "?lei=HWUPKR0MPOU8FGXBT394" : "?url=https://...");
   const input = paidInputOf(req);
   const isPkg = path === "/check/package-safety";
-  if (!isPkg && (typeof input.url !== "string" || !input.url))
+  const isEnrich = path === "/enrich/company" || path === "/enrich/lei";
+  if (isEnrich && enrichInputError(path, input))
+    return res.status(400).json(errorBody(req, "invalid_input",
+      enrichInputError(path, input) === "missing"
+        ? (path === "/enrich/company" ? "name is required" : "lei is required")
+        : enrichInputError(path, input), false,
+      req.method === "GET"
+        ? (path === "/enrich/company" ? "query must be ?name=Apple%20Inc.&country=US"
+                                     : "query must be ?lei=HWUPKR0MPOU8FGXBT394")
+        : (path === "/enrich/company" ? 'body must be {"name":"Apple Inc.","country":"US"}'
+                                     : 'body must be {"lei":"HWUPKR0MPOU8FGXBT394"}')));
+  if (!isPkg && !isEnrich && (typeof input.url !== "string" || !input.url))
     return res.status(400).json(errorBody(req, "invalid_input", "url is required", false,
       req.method === "GET" ? "query must be ?url=https://..." : 'body must be {"url":"https://..."}'));
   if (isPkg && !input.name && !input.package)
@@ -1404,6 +1657,15 @@ async function handlePaid(req, res, path) {
     else if (path === "/check/prepay") {
       value = await prepayUrl(input.url, input.method);
       routeInput = { url: input.url, ...(input.method ? { method: String(input.method).toUpperCase() } : {}) };
+    } else if (isEnrich) {
+      // GleifError INVALID_INPUT -> 400, upstream -> 502 via sendError/
+      // classifyError; error responses are never settled (settlement
+      // only after a 200 — parent verifies on testnet before mainnet).
+      const enrichInput = normalizeEnrichInput(path, input);
+      const out = path === "/enrich/company"
+        ? await gleif.enrichCompany(enrichInput)
+        : await gleif.enrichLei(enrichInput);
+      value = out.result; routeInput = enrichInput;
     } else if (isPkg) {
       const pkgInput = { ecosystem: input.ecosystem, name: input.name ?? input.package, version: input.version };
       value = await checkPackageSafety(pkgInput);
@@ -1442,6 +1704,9 @@ setInterval(warmBlocklists, 5 * 60 * 60 * 1000).unref();
 // Wrong method on a paid path (PUT/DELETE/PATCH/...): structured 405
 // Allow: POST, GET, not a misleading 404. POST/GET/HEAD handled above.
 app.all([...PAID_POSTS], (req, res) => methodNotAllowed(req, res, req.path,
-  req.path === "/check/package-safety" ? '{"ecosystem":"npm","name":"express"}' : '{"url":"https://..."}'));
+  req.path === "/check/package-safety" ? '{"ecosystem":"npm","name":"express"}'
+  : req.path === "/enrich/company" ? '{"name":"Apple Inc.","country":"US"}'
+  : req.path === "/enrich/lei" ? '{"lei":"HWUPKR0MPOU8FGXBT394"}'
+  : '{"url":"https://..."}'));
 // Unknown routes: JSON 404 with free discovery pointers (never HTML).
 app.use((req, res) => res.status(404).json({ ...errorBody(req, "not_found", `no route ${req.method} ${req.path}`, false), free_routes: FREE_ROUTES, sample: "/sample", pricing: "/pricing" }));
