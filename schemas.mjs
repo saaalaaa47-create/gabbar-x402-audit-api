@@ -4,7 +4,8 @@
 // analyzers in audit.mjs (v8: two blocklists + lookalike/TLS/domain-age;
 // v9: 196-brand corpus, TLS presented chain, static contrast estimate;
 // v10: deterministic scoring evidence on every paid result, retry
-// guidance + rate_limited/payload_too_large error codes)
+// guidance + rate_limited/payload_too_large error codes;
+// v11: report_id + receipt on every paid 200 envelope, GET ?url= form)
 // and the /sample fixture examples (test.mjs validates both).
 // Result objects keep additionalProperties open (forward-compatible:
 // new fields may be added without breaking buyers). Input schemas
@@ -44,9 +45,20 @@ export const ErrorBody = { type: "object", required: ["ok", "code", "error", "re
     retryAfterSeconds: { type: "integer", minimum: 0 },
     hint: { type: "string" }, phishing: { type: "object" } } };
 
+// v11 receipt: server-issued report reference (no tx hash/settlement
+// claim; settlement proof is the x402 payment-response header).
+// Compact on purpose (402 PAYMENT-REQUIRED header size limit): required
+// keys + the two constrained fields; priceUsdc/network/serviceVersion/
+// input/sample/note are also returned (see /sample), object stays open.
+export const Receipt = { type: "object",
+  required: ["report_id", "route", "method", "price", "amountAtomic", "currency",
+    "networkId", "payTo", "issuedAt", "requestId"],
+  properties: { method: { type: "string", enum: ["POST", "GET"] },
+    currency: { const: "USDC" } } };
+
 const checkBase = { type: "object",
   required: ["check", "url", "status", "score", "passed", "checks", "fixes", "fixDetails"],
-  properties: { check: { type: "string" }, url: { type: "string" }, status: { type: "integer" },
+  properties: { report_id: { type: "string" }, check: { type: "string" }, url: { type: "string" }, status: { type: "integer" },
     score, passed: passedStr,
     checks: { type: "array", items: CheckItem }, fixes: strArr, scoring: Scoring,
     fixDetails: { type: "array", items: FixDetail },
@@ -65,7 +77,7 @@ const x402Terms = { type: ["object", "null"],
     acceptsCount: { type: "integer" } } };
 export const X402Result = { type: "object",
   required: ["check", "url", "probeMethod", "status", "is402", "score", "passed", "verdict", "terms", "checks", "warnings"],
-  properties: { check: { const: "x402" }, url: { type: "string" },
+  properties: { report_id: { type: "string" }, check: { const: "x402" }, url: { type: "string" },
     probeMethod: { type: "string", enum: ["GET", "POST"] }, status: { type: "integer" },
     is402: { type: "boolean" }, score, passed: passedStr, verdict: { type: "string" },
     terms: x402Terms, checks: { type: "array", items: CheckItem }, scoring: Scoring, warnings: strArr } };
@@ -87,7 +99,7 @@ export const AccessibilityResult = { type: "object",
 export const AuditResult = { type: "object",
   required: ["url", "status", "score", "grade", "pageScore", "agentFileScore", "passed", "checks",
     "fixes", "fixDetails", "quickFixes", "markdown", "headers", "agentFiles", "accessibility"],
-  properties: { url: { type: "string" }, status: { type: "integer" }, fetchMs: { type: "number" },
+  properties: { report_id: { type: "string" }, url: { type: "string" }, status: { type: "integer" }, fetchMs: { type: "number" },
     htmlBytes: { type: "integer" }, title: { type: ["string", "null"] },
     score, grade, pageScore: score, agentFileScore: score, passed: passedStr,
     checks: { type: "array", items: CheckItem }, fixes: strArr,
@@ -106,7 +118,7 @@ const redirectHop = { type: "object", required: ["from", "status", "to"],
 
 export const AgentReadyResult = { type: "object",
   required: ["check", "url", "score", "grade", "verdict", "parts", "fixes", "quickFixes", "markdown"],
-  properties: { check: { const: "agent-ready" }, url: { type: "string" },
+  properties: { report_id: { type: "string" }, check: { const: "agent-ready" }, url: { type: "string" },
     requestedUrl: { type: "string" }, redirectChain: { type: "array", items: redirectHop },
     redirectHops: { type: "integer" }, crossHostRedirect: { type: "boolean" },
     score, grade, verdict: { type: "string" }, parts, fixes: strArr, scoring: Scoring,
@@ -169,7 +181,7 @@ export const TrustResult = { type: "object",
   required: ["check", "url", "requestedUrl", "score", "riskScore", "grade", "verdict", "safetyVerdict",
     "payVerdict", "phishing", "lookalike", "tls", "domainAge", "redirects", "reasons", "parts",
     "fixes", "note"],
-  properties: { check: { const: "trust-verdict" }, url: { type: "string" },
+  properties: { report_id: { type: "string" }, check: { const: "trust-verdict" }, url: { type: "string" },
     requestedUrl: { type: "string" }, score, riskScore: score, grade,
     // verdicts are prefixed strings, not enums (v7 adds DO_NOT_TRUST: for blocklist hits)
     verdict: { type: "string", pattern: "^(TRUST|CAUTION|DO_NOT_TRUST)" },
@@ -186,7 +198,7 @@ export const TrustResult = { type: "object",
 
 export const PrepayResult = { type: "object",
   required: ["check", "url", "priceUsd", "score", "verdict", "reasons", "terms", "payToWallet", "x402Checks", "warnings", "note"],
-  properties: { check: { const: "prepay" }, url: { type: "string" },
+  properties: { report_id: { type: "string" }, check: { const: "prepay" }, url: { type: "string" },
     priceUsd: { type: ["number", "null"] }, score,
     verdict: { type: "string", pattern: "^(PAY|CAUTION|AVOID)\\b" }, reasons: strArr, terms: x402Terms,
     payToWallet: { type: ["object", "null"],
@@ -198,7 +210,7 @@ export const PrepayResult = { type: "object",
 export const PackageResult = { type: "object",
   required: ["check", "ecosystem", "name", "version", "latestVersion", "exists", "score", "verdict",
     "reasons", "flags", "typosquat", "vulns", "facts", "sources", "note"],
-  properties: { check: { const: "package-safety" },
+  properties: { report_id: { type: "string" }, check: { const: "package-safety" },
     ecosystem: { type: "string", enum: ["npm", "pypi"] }, name: { type: "string" },
     version: { type: ["string", "null"] }, latestVersion: { type: ["string", "null"] },
     exists: { type: "boolean" }, score,
@@ -227,7 +239,7 @@ export const PackageResult = { type: "object",
 export const GenerateResult = { type: "object",
   required: ["generate", "url", "title", "pagesUsed", "sitemapUrls", "sitemapPresent", "robotsPresent",
     "existingScore", "existingPresent", "install", "llmsTxt", "generatedScore"],
-  properties: { generate: { const: "llms.txt" }, url: { type: "string" },
+  properties: { report_id: { type: "string" }, generate: { const: "llms.txt" }, url: { type: "string" },
     title: { type: ["string", "null"] }, pagesUsed: { type: "integer" },
     sitemapUrls: { type: "integer" }, sitemapPresent: { type: "boolean" },
     robotsPresent: { type: "boolean" },
@@ -247,6 +259,9 @@ export const PackageInput = { type: "object", required: ["name"], additionalProp
     version: { type: "string", maxLength: 64 },
     package: { type: "string", description: "Deprecated alias for name" } } };
 
-// Paid success envelope: {ok:true, audit:{...}} or {ok:true, result:{...}}
-export const wrap = (key, schema) => ({ type: "object", required: ["ok", key],
-  properties: { ok: { const: true }, [key]: schema } });
+// Paid success envelope (v11): {ok:true, report_id, receipt, audit|result}
+// report_id also appears inside audit/result and the X-Report-Id header.
+export const wrap = (key, schema) => ({ type: "object",
+  required: ["ok", "report_id", "receipt", key],
+  properties: { ok: { const: true }, report_id: { type: "string" },
+    receipt: Receipt, [key]: schema } });

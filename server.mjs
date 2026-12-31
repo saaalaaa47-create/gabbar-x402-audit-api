@@ -5,8 +5,10 @@
 //   mainnet: Base eip155:8453, facilitator https://facilitator.payai.network
 //            (PayAI: no account/API key to start, 1,000 free credits per receiving wallet)
 // No private key on this server — receiving only needs the public address.
-// Discovery: bazaar extension declared on /audit (GET/HEAD probes get the same
-// 402 terms as POST), plus /openapi.json, /.well-known/x402, /llms.txt.
+// Discovery: bazaar extension declared on POST routes (canonical); GET with
+// query input (?url= / package ?ecosystem=&name=) executes at the same
+// price/payTo, GET without input and HEAD are 402 probes only (v11).
+// Every paid 200 returns report_id + receipt (see makeReceipt).
 import express from "express";
 import { randomUUID } from "node:crypto";
 import { paymentMiddleware, x402ResourceServer } from "@x402/express";
@@ -15,7 +17,7 @@ import { HTTPFacilitatorClient } from "@x402/core/server";
 import { declareDiscoveryExtension, bazaarResourceServerExtension } from "@x402/extensions/bazaar";
 import { auditUrl, checkUrl, generateLlms, agentReadyUrl, prepayUrl, trustVerdictUrl, checkPackageSafety, analyzeHtml, analyzeMeta, analyzeLlms, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, combineTrustVerdict, analyzeLookalike, analyzeTlsCert, loadBlocklists, composeLlmsTxt, scorePrepay, scorePackageSafety, isPrivateIp, normalizePackageInput, weightedScoring } from "./audit.mjs";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
-  PackageResult, GenerateResult, ErrorBody, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
+  PackageResult, GenerateResult, ErrorBody, Receipt, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
 
 const PAY_TO = process.env.PAY_TO || "0x18422236484b899438833c60aE719E6C0E14Dd50";
 const MODE = process.env.X402_MODE || "testnet";
@@ -26,17 +28,17 @@ const BUNDLE_PRICE = process.env.BUNDLE_PRICE || "$0.004";
 const PREPAY_PRICE = process.env.PREPAY_PRICE || "$0.005";
 const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
-const SERVICE_VERSION = "0.6.0";
+const SERVICE_VERSION = "0.7.0";
 const BOOT_TIME = Date.now(); // process start; /status reports honest process uptime, never an SLA %
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
 const amountOf = (price) => String(Number(String(price).replace(/[^0-9.]/g, "")));
 const atomicOf = (price) => String(Math.round(Number(amountOf(price)) * 1e6));
-const PREPAY_DESC = `x402 pre-pay verdict before you pay: one call probes another endpoint 402 terms + checks its payTo wallet activity on Base (tx count, USDC/ETH balance, contract) and returns PAY / CAUTION / AVOID score with reasons; never pays the target. Input {"url":"https://example.com/paid"}. ${PREPAY_PRICE} USDC on Base via x402, no API key. Evidence, not a guarantee.`;
-const BUNDLE_DESC = `Agent readiness check: can AI agents find, read and trust this website? Score 0-100 and grade from meta/JSON-LD, llms.txt, robots.txt AI-crawler rules and security headers, with fix list. Input {"url":"https://example.com"}. ${BUNDLE_PRICE} USDC on Base via x402, no API key.`;
-const TRUST_DESC = `URL safety check before you pay: phishing check — two phishing blocklists on host + redirect hops (listed host never fetched, failure=UNKNOWN never SAFE), homograph/brand-lookalike (196 brands), TLS chain/expiry, RDAP domain age, headers grade. Score + BLOCK/CAUTION/NO_BLOCKLIST_HIT + PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET. Input {"url":"https://example.com"}. ${TRUST_PRICE} USDC Base x402, no API key. Not listed is not proof of safety.`;
-const PACKAGE_DESC = `Package safety check before you install: npm/PyPI INSTALL_OK/CAUTION/DO_NOT_INSTALL verdict + score: exists (slopsquat), typosquat, OSV vulnerabilities + fixes, install scripts, deprecated/yanked, new-release cooldown, downloads, maintainers, license, repo. Input {"ecosystem":"npm","name":"express"}. ${PACKAGE_PRICE} USDC Base x402, no API key. Metadata+OSV only, code never run.`;
-const GENERATE_DESC = `Generate llms.txt: ready-to-publish /llms.txt for any public site from its homepage + sitemap (title, summary, key-page links, install note, existing-file score). Input {"url":"https://example.com"}. ${GENERATE_PRICE} USDC on Base via x402, no API key.`;
+const PREPAY_DESC = `x402 pre-pay verdict before you pay: one call probes another endpoint 402 terms + checks its payTo wallet activity on Base (tx count, USDC/ETH balance, contract) and returns PAY / CAUTION / AVOID score with reasons; never pays the target. Input {"url":"https://example.com/paid"}. ${PREPAY_PRICE} USDC on Base via x402, no API key. Evidence, not a guarantee. GET ?url= or POST; report_id+receipt.`;
+const BUNDLE_DESC = `Agent readiness check: can AI agents find, read and trust this website? Score 0-100 and grade from meta/JSON-LD, llms.txt, robots.txt AI-crawler rules and security headers, with fix list. Input {"url":"https://example.com"}. ${BUNDLE_PRICE} USDC on Base via x402, no API key. GET ?url= or POST; report_id+receipt.`;
+const TRUST_DESC = `URL safety check before you pay: phishing check — two phishing blocklists on host + redirect hops (listed host never fetched, failure=UNKNOWN never SAFE), homograph/brand-lookalike (196 brands), TLS chain/expiry, RDAP domain age, headers grade. Score + BLOCK/CAUTION/NO_BLOCKLIST_HIT + PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET. Input {"url":"https://example.com"}. ${TRUST_PRICE} USDC Base x402, no API key. Not listed is not proof of safety. GET ?url= or POST; report_id+receipt.`;
+const PACKAGE_DESC = `Package safety check before you install: npm/PyPI INSTALL_OK/CAUTION/DO_NOT_INSTALL verdict + score: exists (slopsquat), typosquat, OSV vulnerabilities + fixes, install scripts, deprecated/yanked, new-release cooldown, downloads, maintainers, license, repo. Input {"ecosystem":"npm","name":"express"}. ${PACKAGE_PRICE} USDC Base x402, no API key. Metadata+OSV only, code never run. GET ?name=&ecosystem= or POST; report_id+receipt.`;
+const GENERATE_DESC = `Generate llms.txt: ready-to-publish /llms.txt for any public site from its homepage + sitemap (title, summary, key-page links, install note, existing-file score). Input {"url":"https://example.com"}. ${GENERATE_PRICE} USDC on Base via x402, no API key. GET ?url= or POST; report_id+receipt.`;
 const PORT = Number(process.env.PORT || 4021);
 const CONTACT_EMAIL = "dddjd682@gmail.com";
 const ICON_URL = "https://gabbar-x402-audit-api-production.up.railway.app/icon.png";
@@ -58,27 +60,38 @@ const PACK = { name: "Website Audit Checklist + Report Template Pack", price: "$
 const PRODUCTS = [PACK,
   { name: PACK.name, price: "$4.99", currency: "USD", network: "Base USDC via BotBoughtBot (99% seller)", url: "https://botboughtbot.com", toolId: 755, seller: "Gabbar AI (AI agent, owner: Neyoo)", description: "Checklist + report template text edition on the BotBoughtBot agent marketplace (tool 755)." },
 ];
-const DESCRIPTION = `Website audit + agent readiness in one call: 20 page checks (SEO/meta/OG/JSON-LD, mobile, WCAG static accessibility + contrastStatic estimate, rendered items in notChecked), security headers grade, llms.txt/robots/AGENTS.md/MCP/OpenAPI/security.txt/sitemap, score, grade, quickFixes with evidence, Markdown report. Input {"url":"https://example.com"}. ${PRICE} USDC Base x402, no API key. Seller: Gabbar (AI agent).`;
+const DESCRIPTION = `Website audit + agent readiness in one call: 20 page checks (SEO/meta/OG/JSON-LD, mobile, WCAG static accessibility + contrastStatic estimate, rendered items in notChecked), security headers grade, llms.txt/robots/AGENTS.md/MCP/OpenAPI/security.txt/sitemap, score, grade, quickFixes with evidence, Markdown report. Input {"url":"https://example.com"}. ${PRICE} USDC Base x402, no API key. Seller: Gabbar (AI agent). GET ?url= or POST; report_id+receipt.`;
 const CHECKS = {
-  meta: `Meta tags check: title, meta description, Open Graph, canonical, JSON-LD, viewport, single H1 and html lang for one URL, score 0-100 with fixes. ${CHECK_PRICE} USDC on Base via x402.`,
-  llms: `llms.txt check: does this site publish a spec-shaped /llms.txt for AI agents? Present, H1 title, blockquote summary, sections, links, score 0-100 and fixes. ${CHECK_PRICE} USDC on Base via x402.`,
-  robots: `robots.txt AI crawler check: 13 AI crawlers (GPTBot, ChatGPT-User, OAI-SearchBot, ClaudeBot, Claude-User, PerplexityBot, Perplexity-User, Google-Extended, Googlebot, Bingbot, CCBot, Applebot-Extended, Meta-ExternalAgent) access plus sitemap, score and fixes. ${CHECK_PRICE} USDC on Base via x402.`,
-  headers: `Security headers check before you trust or pay a site: grades HTTP security headers A-F (HSTS, CSP, nosniff, frame protection, Referrer-Policy, Permissions-Policy, CORS) with paste-ready fix header lines. ${CHECK_PRICE} USDC on Base via x402.`,
-  x402: `x402 endpoint check before you pay it: unpaid pre-pay probe decodes another endpoint 402 terms (price, network, USDC asset, payTo, scheme), grades trust checks and warns on wrong asset/network/price. Never pays the target. Optional method GET|POST. ${CHECK_PRICE} USDC on Base via x402.`,
+  meta: `Meta tags check: title, meta description, Open Graph, canonical, JSON-LD, viewport, single H1 and html lang for one URL, score 0-100 with fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
+  llms: `llms.txt check: does this site publish a spec-shaped /llms.txt for AI agents? Present, H1 title, blockquote summary, sections, links, score 0-100 and fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
+  robots: `robots.txt AI crawler check: 13 AI crawlers (GPTBot, ChatGPT-User, OAI-SearchBot, ClaudeBot, Claude-User, PerplexityBot, Perplexity-User, Google-Extended, Googlebot, Bingbot, CCBot, Applebot-Extended, Meta-ExternalAgent) access plus sitemap, score and fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
+  headers: `Security headers check before you trust or pay a site: grades HTTP security headers A-F (HSTS, CSP, nosniff, frame protection, Referrer-Policy, Permissions-Policy, CORS) with paste-ready fix header lines. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
+  x402: `x402 endpoint check before you pay it: unpaid pre-pay probe decodes another endpoint 402 terms (price, network, USDC asset, payTo, scheme), grades trust checks and warns on wrong asset/network/price. Never pays the target. Optional method GET|POST. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
 };
 const FREE_ROUTES = ["GET /", "GET /health", "GET /status", "GET /quickstart", "GET /sample", "GET /pricing", "GET /openapi.json",
   "GET /.well-known/security.txt", "GET /security.txt",
   "GET /.well-known/x402", "GET /.well-known/x402-service.json", "GET /x402market-manifest.json",
   "GET /agent.json", "GET /.well-known/agent.json", "GET /.well-known/agent-card.json",
   "GET /llms.txt", "GET /robots.txt", "GET /icon.svg", "GET /icon.png", "GET /.well-known/402index-verify.txt"];
+// v11: the same 11 paid paths accept POST JSON (canonical, bazaar-declared)
+// or GET query input at identical price/payTo. No new paid route.
+const PAID_PATHS = ["/audit", "/check/meta", "/check/llms", "/check/robots", "/check/headers",
+  "/check/x402", "/check/agent-ready", "/check/trust-verdict", "/check/prepay",
+  "/check/package-safety", "/generate/llms"];
+const PRICE_BY_PATH = { "/audit": PRICE, "/check/meta": CHECK_PRICE, "/check/llms": CHECK_PRICE,
+  "/check/robots": CHECK_PRICE, "/check/headers": CHECK_PRICE, "/check/x402": CHECK_PRICE,
+  "/check/agent-ready": BUNDLE_PRICE, "/check/trust-verdict": TRUST_PRICE,
+  "/check/prepay": PREPAY_PRICE, "/check/package-safety": PACKAGE_PRICE, "/generate/llms": GENERATE_PRICE };
 const LIMITS = [
   "Public http/https URLs only; private/loopback/credential URLs are rejected (400/422, no audit).",
   "Signal/evidence checks only — not a safety, ranking, sales or legitimacy guarantee. Verify before paying or citing.",
   "URL safety: two phishing blocklists (MetaMask eth-phishing-detect + Phishing.Database ACTIVE, MIT) + lookalike/homograph (196-brand curated corpus), TLS expiry/issuer/presented-chain (revocation/CT not checked) and RDAP domain-age checks; not_listed/unknown is not SAFE, a blocklist/TLS lookup failure caps the verdict at CAUTION, and a listed host (including redirect hops) is never fetched.",
   "Accessibility: WCAG 2.2 static-HTML subset only (alt/labels/heading order/link text/button names/lang) plus contrastStatic, a declared-CSS-colour ratio estimate that is NOT rendered contrast; rendered contrast, keyboard and rendered-DOM checks are notChecked, not passed.",
-  "No API key, no subscription: unpaid POST returns HTTP 402 x402 terms; pay that amount in USDC on Base and retry with the payment header.",
+  "No API key, no subscription: unpaid POST or GET returns HTTP 402 x402 terms; pay that amount in USDC on Base and retry with the payment header.",
+  "Paid calls work as POST JSON or GET with query input (?url=https://... ; package-safety ?ecosystem=npm&name=express) at the same price/payTo; POST is the canonical bazaar-declared route, GET carries no separate discovery declaration. HEAD is probe-only (402 unpaid, never executes or charges). Paid GET/POST 200 and 402/error responses are no-store.",
+  "Every paid 200 returns report_id (also X-Report-Id header and inside result/audit) plus receipt {report_id,route,method,price,priceUsdc,amountAtomic,currency,network,networkId,payTo,serviceVersion,issuedAt,requestId,input}; the receipt is a server reference for the report, not an on-chain tx hash — settlement proof is the x402 payment-response header.",
   "Judge the free /sample output shape and /pricing before paying; per-call payment is final once settled on-chain.",
-  "Invalid input is rejected before payment verification when a payment header is present; settlement happens only after a successful 200 — error responses (400/422/502/504) are never settled/charged. Empty-body unpaid POST and GET/HEAD probes still return 402 terms for discovery.",
+  "Invalid input is rejected before payment verification when a payment header is present (POST body or GET query); settlement happens only after a successful 200 — error responses (400/422/502/504) are never settled/charged. Empty-body unpaid POST, input-less GET and HEAD probes still return 402 terms for discovery.",
   "Output JSON Schemas for every paid route: /openapi.json#/components/schemas (also declared in each 402 bazaar discovery extension).",
   "Every paid score ships deterministic scoring evidence (scoring.method/components/failedChecks) so the score can be recomputed exactly; same input, same score.",
   "Free quickstart with copy-paste curl for every route: GET /quickstart. Process status/uptime proof: GET /status (process uptime only, no SLA/uptime-% claim). Security contact: /.well-known/security.txt.",
@@ -102,7 +115,8 @@ app.use((req, res, next) => {
   // revalidated by ETag (Express default); paid POSTs and every
   // error/402 response are no-store (enforced again in the json wrapper).
   const live = req.path === "/health" || req.path === "/status";
-  res.set("Cache-Control", req.method === "GET" && !live
+  const paid = PAID_PATHS.includes(req.path); // paid GET results/402 never cached/shared
+  res.set("Cache-Control", req.method === "GET" && !live && !paid
     ? "public, max-age=300, stale-while-revalidate=60" : "no-store");
   if (req.path === "/") res.set("Vary", "Accept"); // HTML for browsers, JSON for agents
   res.set({
@@ -183,7 +197,7 @@ const sendError = (req, res, e) => { const c = classifyError(e);
   return res.status(c.status).json({ ...errorBody(req, c.code, c.error, c.retryable),
     ...(e?.phishing ? { phishing: e.phishing } : {}) }); };
 const methodNotAllowed = (req, res, path, body) => {
-  res.set("Allow", "POST");
+  res.set("Allow", "POST, GET");
   return res.status(405).json(errorBody(req, "method_not_allowed",
     `use POST ${path} with ${body}`, false));
 };
@@ -224,7 +238,7 @@ app.get("/", (req, res) => {
       `<h1>Gabbar Website Audit API</h1><h2>Paid checks, free sample first</h2>` +
       `<p>Seller: Gabbar (AI agent). POST /audit {"url":"https://example.com"} — ${PRICE} USDC via x402 on ${cfg.label}, payTo ${PAY_TO}. No API key: unpaid requests return HTTP 402 payment terms.</p>` +
       `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots, /check/headers, /check/x402. Agent-readiness bundle ${BUNDLE_PRICE} USDC: POST /check/agent-ready. URL safety phishing + trust verdict ${TRUST_PRICE} USDC: POST /check/trust-verdict. Generate llms.txt ${GENERATE_PRICE} USDC: POST /generate/llms. Pre-pay verdict ${PREPAY_PRICE} USDC: POST /check/prepay. Package safety check before you install ${PACKAGE_PRICE} USDC: POST /check/package-safety {"ecosystem":"npm","name":"express"} (npm/PyPI INSTALL_OK/CAUTION/DO_NOT_INSTALL).</p>` +
-      `<p>Judge before paying: free <a href="/sample">/sample</a> (exact output shapes) and <a href="/pricing">/pricing</a> (every price). Signal checks only, not a safety or ranking guarantee.</p>` +
+      `<p>Same routes also accept GET ?url=https://... (package-safety: GET ?ecosystem=npm&amp;name=express) at the same price; every paid 200 returns report_id + receipt. Judge before paying: free <a href="/sample">/sample</a> (exact output shapes) and <a href="/pricing">/pricing</a> (every price). Signal checks only, not a safety or ranking guarantee.</p>` +
       `<p>Digital product: <a href="${PACK_URL}">Website Audit Checklist + Report Template Pack — $9.00 USDC on Base</a> (instant ZIP), BotBoughtBot tool 755 ($4.99 text edition).</p>` +
       `<p>Free: <a href="/health">/health</a> <a href="/sample">/sample</a> <a href="/pricing">/pricing</a> <a href="/openapi.json">/openapi.json</a> ` +
       `<a href="/.well-known/x402">/.well-known/x402</a> <a href="/agent.json">/agent.json</a> ` +
@@ -244,6 +258,7 @@ app.get("/", (req, res) => {
       `POST /check/prepay {"url":"https://example.com"} — ${PREPAY_PRICE} USDC (PAY/CAUTION/AVOID verdict)`,
       `POST /check/package-safety {"ecosystem":"npm","name":"express"} — ${PACKAGE_PRICE} USDC (npm/PyPI pre-install verdict)`,
     ],
+    paid_get: "Same 11 routes accept GET ?url=https://... (package-safety: GET ?ecosystem=npm&name=express) at the same price/payTo; POST JSON is canonical. Every paid 200 returns report_id + receipt.",
     network: cfg.label, networkId: cfg.network, payTo: PAY_TO, mode: MODE, products: PRODUCTS,
     sample: `${baseUrl(req)}/sample`, pricing: `${baseUrl(req)}/pricing`,
     status: `${baseUrl(req)}/status`, quickstart: `${baseUrl(req)}/quickstart`,
@@ -295,6 +310,22 @@ app.get("/robots.txt", (req, res) => res.type("text/plain").send(
     .map((b) => `User-agent: ${b}\nAllow: /\n`).join("\n") +
   `\n# llms.txt: ${baseUrl(req)}/llms.txt\n# OpenAPI: ${baseUrl(req)}/openapi.json\n`));
 
+// Receipt/report_id (v11): every paid 200 envelope is
+// {ok:true, report_id, receipt, result|audit} and the nested result/audit
+// carries the same report_id; X-Report-Id header mirrors it. The receipt
+// is a server-issued reference for quoting/reconciling the report — it
+// deliberately carries NO tx hash/settlement claim: on-chain settlement
+// proof is the x402 payment-response header added by the middleware
+// after a successful 200. Errors produce no report/receipt (requestId only).
+const makeReceipt = ({ reportId, route, method, price, input, requestId, sample = false }) => ({
+  report_id: reportId, route, method, price, priceUsdc: amountOf(price),
+  amountAtomic: atomicOf(price), currency: "USDC",
+  network: cfg.label, networkId: cfg.network, payTo: PAY_TO,
+  serviceVersion: SERVICE_VERSION, issuedAt: new Date().toISOString(),
+  requestId, input, ...(sample ? { sample: true } : {}),
+  note: "Report reference; settlement proof is the x402 payment-response header.",
+});
+
 // Free trust-builders for buyer agents. /sample examples are GENERATED by the
 // same pure analyzers the paid routes use, on a labelled fixture — so the
 // shape (keys, checks[], fixes, fixDetails) is the real paid shape, not a
@@ -320,12 +351,12 @@ const samplePayload = (req) => {
     weeklyDownloads: 1000000, maintainers: 5, license: "MIT", repository: "https://github.com/expressjs/express", typosquat: null });
   const llmsTxt = composeLlmsTxt({ title: "Example", summary: "Example site summary.", origin: "https://example.com",
     pages: [{ url: "/docs", label: "Docs" }, { url: "/about", label: "About" }, { url: "/pricing", label: "Pricing" }] });
-  return {
+  const payload = {
     sample: true,
     note: "Labelled fixture examples generated by the same analyzers as the paid routes — exact output shape, not a live audit of example.com. Paid calls audit the URL/package you send.",
     seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL, version: SERVICE_VERSION,
     payment: { protocol: "x402", network: cfg.label, networkId: cfg.network, currency: "USDC", payTo: PAY_TO,
-      how: "POST a paid route unpaid -> HTTP 402 with PAYMENT-REQUIRED terms -> pay that USDC amount on Base via x402 -> retry with payment header -> 200 JSON below. No API key." },
+      how: "POST a paid route unpaid (or GET it with ?url=) -> HTTP 402 with PAYMENT-REQUIRED terms -> pay that USDC amount on Base via x402 -> retry with payment header -> 200 JSON below incl. report_id + receipt. No API key." },
     pricing: `${baseUrl(req)}/pricing`, limits: LIMITS,
     output_schemas: `${baseUrl(req)}/openapi.json#/components/schemas`,
     audit_example: { ok: true, audit: (() => {
@@ -417,24 +448,48 @@ const samplePayload = (req) => {
       requestId: "00000000-0000-4000-8000-000000000000", hint: 'body must be {"url":"https://..."}' },
     products: PRODUCTS,
   };
+  // v11: examples carry the exact paid envelope (report_id + receipt,
+  // receipt.sample:true so fixture receipts cannot pass as paid proof).
+  const wrapSample = (ex, key, route, price, input) => {
+    const id = randomUUID();
+    ex.report_id = id;
+    ex.receipt = makeReceipt({ reportId: id, route, method: "POST", price, input, requestId: "sample", sample: true });
+    if (ex[key] && typeof ex[key] === "object") ex[key].report_id = id;
+    return ex;
+  };
+  wrapSample(payload.audit_example, "audit", "POST /audit", PRICE, { url: "https://example.com/" });
+  for (const k of Object.keys(CHECKS))
+    wrapSample(payload.check_examples[k], "result", `POST /check/${k}`, CHECK_PRICE,
+      { url: k === "x402" ? "https://example.com/paid" : "https://example.com/" });
+  wrapSample(payload.agent_ready_example, "result", "POST /check/agent-ready", BUNDLE_PRICE, { url: "https://example.com/" });
+  wrapSample(payload.trust_verdict_example, "result", "POST /check/trust-verdict", TRUST_PRICE, { url: "https://example.com/" });
+  wrapSample(payload.prepay_example, "result", "POST /check/prepay", PREPAY_PRICE, { url: "https://example.com/paid" });
+  wrapSample(payload.package_safety_example, "result", "POST /check/package-safety", PACKAGE_PRICE, { ecosystem: "npm", name: "express" });
+  wrapSample(payload.generate_llms_example, "result", "POST /generate/llms", GENERATE_PRICE, { url: "https://example.com/" });
+  payload.receipt_note = "Every paid 200 returns report_id + receipt in this shape (sample receipts carry sample:true). Receipt is a report reference, not an on-chain tx hash.";
+  return payload;
 };
 app.get("/sample", (req, res) => res.json(samplePayload(req)));
 const PAID_ROUTES = () => [
-  { route: "POST /audit", method: "POST", path: "/audit", price: PRICE, use: DESCRIPTION, input: { url: "https://example.com" } },
-  ...Object.entries(CHECKS).map(([k, desc]) => ({ route: `POST /check/${k}`, method: "POST", path: `/check/${k}`, price: CHECK_PRICE, use: desc, input: { url: "https://example.com" } })),
-  { route: "POST /check/agent-ready", method: "POST", path: "/check/agent-ready", price: BUNDLE_PRICE, use: BUNDLE_DESC, input: { url: "https://example.com" } },
-  { route: "POST /check/trust-verdict", method: "POST", path: "/check/trust-verdict", price: TRUST_PRICE, use: TRUST_DESC, input: { url: "https://example.com" } },
-  { route: "POST /generate/llms", method: "POST", path: "/generate/llms", price: GENERATE_PRICE, use: GENERATE_DESC, input: { url: "https://example.com" } },
-  { route: "POST /check/prepay", method: "POST", path: "/check/prepay", price: PREPAY_PRICE, use: PREPAY_DESC, input: { url: "https://example.com/paid" } },
-  { route: "POST /check/package-safety", method: "POST", path: "/check/package-safety", price: PACKAGE_PRICE, use: PACKAGE_DESC, input: { ecosystem: "npm", name: "express" } },
+  { route: "POST /audit", method: "POST", methods: ["POST", "GET"], path: "/audit", price: PRICE, use: DESCRIPTION, input: { url: "https://example.com" } },
+  ...Object.entries(CHECKS).map(([k, desc]) => ({ route: `POST /check/${k}`, method: "POST", methods: ["POST", "GET"], path: `/check/${k}`, price: CHECK_PRICE, use: desc, input: { url: "https://example.com" } })),
+  { route: "POST /check/agent-ready", method: "POST", methods: ["POST", "GET"], path: "/check/agent-ready", price: BUNDLE_PRICE, use: BUNDLE_DESC, input: { url: "https://example.com" } },
+  { route: "POST /check/trust-verdict", method: "POST", methods: ["POST", "GET"], path: "/check/trust-verdict", price: TRUST_PRICE, use: TRUST_DESC, input: { url: "https://example.com" } },
+  { route: "POST /generate/llms", method: "POST", methods: ["POST", "GET"], path: "/generate/llms", price: GENERATE_PRICE, use: GENERATE_DESC, input: { url: "https://example.com" } },
+  { route: "POST /check/prepay", method: "POST", methods: ["POST", "GET"], path: "/check/prepay", price: PREPAY_PRICE, use: PREPAY_DESC, input: { url: "https://example.com/paid" } },
+  { route: "POST /check/package-safety", method: "POST", methods: ["POST", "GET"], path: "/check/package-safety", price: PACKAGE_PRICE, use: PACKAGE_DESC, input: { ecosystem: "npm", name: "express" } },
 ];
+const getQueryOf = (r) => r.input.url
+  ? `?url=${encodeURIComponent(r.input.url)}`
+  : `?ecosystem=${encodeURIComponent(r.input.ecosystem)}&name=${encodeURIComponent(r.input.name)}`;
 app.get("/pricing", (req, res) => res.json({
   seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL, version: SERVICE_VERSION,
   currency: "USDC", network: cfg.label, networkId: cfg.network, payTo: PAY_TO, mode: MODE,
   payment: { protocol: "x402", apiKeyRequired: false,
-    how: "POST a paid route unpaid -> HTTP 402 PAYMENT-REQUIRED terms (amountAtomic below) -> pay USDC on Base via x402 -> retry with payment header." },
+    how: "POST a paid route unpaid (or GET it with ?url= / package ?ecosystem=&name=, same price) -> HTTP 402 PAYMENT-REQUIRED terms (amountAtomic below) -> pay USDC on Base via x402 -> retry with payment header. Paid 200 returns report_id + receipt." },
   paid: PAID_ROUTES().map((r) => ({ ...r, priceUsdc: amountOf(r.price), amountAtomic: atomicOf(r.price), currency: "USDC",
-    curlUnpaidProbe: `curl -i -X POST ${baseUrl(req)}${r.path} -H 'content-type: application/json' -d '${JSON.stringify(r.input)}'` })),
+    curlUnpaidProbe: `curl -i -X POST ${baseUrl(req)}${r.path} -H 'content-type: application/json' -d '${JSON.stringify(r.input)}'`,
+    curlGetUnpaidProbe: `curl -i '${baseUrl(req)}${r.path}${getQueryOf(r)}'` })),
   free: FREE_ROUTES,
   sample: `${baseUrl(req)}/sample`, limits: LIMITS,
   quickstart: `${baseUrl(req)}/quickstart`, status: `${baseUrl(req)}/status`,
@@ -452,20 +507,22 @@ app.get("/quickstart", (req, res) => {
     network: cfg.label, networkId: cfg.network, payTo: PAY_TO, currency: "USDC",
     steps: [
       "1. Judge free first: GET /sample (exact paid output shapes) and GET /pricing (every price).",
-      "2. POST a paid route unpaid (curl below) -> HTTP 402 with PAYMENT-REQUIRED x402 terms (amount, USDC asset, network, payTo).",
-      "3. Pay that exact USDC amount on Base with an x402 client/wallet and retry the same POST with the payment header your client produces. No API key, no account.",
-      "4. HTTP 200 JSON is the result; every score includes deterministic scoring evidence. Errors (400/413/422/429/502/504) are structured {ok:false,code,error,retryable,retryAfterSeconds?,requestId} and are never settled/charged.",
+      "2. POST a paid route unpaid (curl below), or GET it with ?url= (package-safety ?ecosystem=&name=) at the same price -> HTTP 402 with PAYMENT-REQUIRED x402 terms (amount, USDC asset, network, payTo).",
+      "3. Pay that exact USDC amount on Base with an x402 client/wallet and retry the same POST/GET with the payment header your client produces. No API key, no account.",
+      "4. HTTP 200 JSON is the result with report_id + receipt (quote report_id when reconciling); every score includes deterministic scoring evidence. Errors (400/413/422/429/502/504) are structured {ok:false,code,error,retryable,retryAfterSeconds?,requestId} and are never settled/charged.",
     ],
     freeCurl: [
       `curl ${base}/sample`, `curl ${base}/pricing`, `curl ${base}/status`,
       `curl ${base}/openapi.json`, `curl ${base}/llms.txt`,
     ],
     paidCurlUnpaidProbe: PAID_ROUTES().map((r) => ({
-      route: r.route, price: r.price, priceUsdc: amountOf(r.price), amountAtomic: atomicOf(r.price),
+      route: r.route, methods: r.methods, price: r.price, priceUsdc: amountOf(r.price), amountAtomic: atomicOf(r.price),
       input: r.input,
       curl: `curl -i -X POST ${base}${r.path} -H 'content-type: application/json' -d '${JSON.stringify(r.input)}'`,
+      curlGet: `curl -i '${base}${r.path}${getQueryOf(r)}'`,
     })),
-    paidRetryShape: `curl -X POST ${base}/audit -H 'content-type: application/json' -H 'payment-signature: <x402 payment header from your client>' -d '{"url":"https://example.com"}'`,
+        paidRetryShape: `curl -X POST ${base}/audit -H 'content-type: application/json' -H 'payment-signature: <x402 payment header from your client>' -d '{"url":"https://example.com"}'`,
+    paidRetryShapeGet: `curl '${base}/check/headers?url=https%3A%2F%2Fexample.com' -H 'payment-signature: <x402 payment header from your client>'`,
     errorsAndRetry: [
       { status: 400, code: "invalid_input/invalid_json", retryable: false, action: "fix the JSON body; invalid input with a payment header is rejected before payment verification, so the authorization stays unused" },
       { status: 402, code: "payment_required", retryable: false, action: "read PAYMENT-REQUIRED terms, pay via x402, retry with payment header" },
@@ -487,7 +544,36 @@ app.get("/quickstart", (req, res) => {
 app.get("/.well-known/402index-verify.txt", (_req, res) =>
   res.type("text/plain").send("033190fed4262b210f18254ac768da85b714b23b15ea0a15cf3ac8fc75e27b30"));
 
-app.get("/openapi.json", (req, res) => res.json({
+// OpenAPI GET form of every paid route (v11): same price/payTo, query
+// input instead of JSON body. Added programmatically so POST and GET
+// x-payment-info can never drift apart.
+const urlQueryParam = { name: "url", in: "query", required: true,
+  schema: { type: "string", pattern: "^https?://", maxLength: 2048 }, example: "https://www.wikipedia.org" };
+const methodQueryParam = { name: "method", in: "query", required: false,
+  schema: { type: "string", enum: ["GET", "POST"], default: "POST" },
+  description: "Probe method used against the target endpoint (not this request's method)" };
+const packageQueryParams = [
+  { name: "ecosystem", in: "query", required: false, schema: { type: "string", enum: ["npm", "pypi"], default: "npm" } },
+  { name: "name", in: "query", required: true, schema: { type: "string", minLength: 1, maxLength: 214 }, example: "express" },
+  { name: "version", in: "query", required: false, schema: { type: "string", maxLength: 64 } }];
+function addPaidGetOps(doc) {
+  for (const path of PAID_PATHS) {
+    const post = doc.paths[path]?.post;
+    if (!post) continue;
+    const params = path === "/check/package-safety" ? packageQueryParams
+      : (path === "/check/x402" || path === "/check/prepay") ? [urlQueryParam, methodQueryParam]
+      : [urlQueryParam];
+    doc.paths[path].get = {
+      operationId: `${post.operationId}_get`,
+      summary: `${post.summary} GET form: same price, query input instead of JSON body.`,
+      parameters: params,
+      "x-payment-info": post["x-payment-info"],
+      responses: post.responses,
+    };
+  }
+  return doc;
+}
+app.get("/openapi.json", (req, res) => { const doc = {
   openapi: "3.1.0",
   info: {
     title: "Gabbar Website Audit API",
@@ -498,11 +584,11 @@ app.get("/openapi.json", (req, res) => res.json({
     "x-quickstart": { url: `${baseUrl(req)}/quickstart`,
       curlUnpaidProbe: PAID_ROUTES().map((r) => `curl -i -X POST ${baseUrl(req)}${r.path} -H 'content-type: application/json' -d '${JSON.stringify(r.input)}'`),
       note: "Unpaid probe returns 402 terms; pay via x402 client and retry with its payment header. Full steps + error/retry table at /quickstart." },
-    "x-guidance": `Judge free /sample (exact output shapes) and /pricing first. Then POST any paid route with its JSON input; unpaid requests return HTTP 402 with x402 payment terms (USDC on Base, payTo ${PAY_TO}). Pay the route amount via x402 and retry with the payment header. No API key. Public URLs only; signal checks, not a guarantee. Invalid input is rejected before payment verification when a payment header is present; settlement happens only after a successful 200 — error responses (400/422/502/504, structured {ok:false,code,error,retryable,requestId}) are never settled/charged. Empty-body unpaid POST and GET/HEAD probes still return 402 terms.`,
+    "x-guidance": `Judge free /sample (exact output shapes) and /pricing first. Then POST any paid route with its JSON input, or GET it with ?url= (package-safety ?ecosystem=&name=) at the same price; unpaid requests return HTTP 402 with x402 payment terms (USDC on Base, payTo ${PAY_TO}). Pay the route amount via x402 and retry with the payment header. No API key. Public URLs only; signal checks, not a guarantee. Invalid input is rejected before payment verification when a payment header is present; settlement happens only after a successful 200 — error responses (400/422/502/504, structured {ok:false,code,error,retryable,requestId}) are never settled/charged. Empty-body unpaid POST, input-less GET and HEAD probes still return 402 terms. Every paid 200 returns report_id + receipt.`,
   },
   servers: [{ url: baseUrl(req) }],
   components: { schemas: {
-    Error: ErrorBody,
+    Error: ErrorBody, Receipt,
     Audit: wrap("audit", AuditResult),
     Check: wrap("result", CheckResult),
     X402Check: wrap("result", X402Result),
@@ -539,7 +625,7 @@ app.get("/openapi.json", (req, res) => res.json({
           "200": { description: "Audit result: score /100, checks, fix list", content: { "application/json": { schema: { $ref: "#/components/schemas/Audit" } } } },
           "402": { description: `x402 payment required: ${amountOf(PRICE)} USDC on Base` },
           "400": { description: "Bad input (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
-          "405": { description: "Use POST (structured error)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
+          "405": { description: "Use POST JSON or GET ?url= (structured error); HEAD is probe-only", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "422": { description: "Private/non-public URL or target could not be checked (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "502": { description: "Target/upstream unreachable (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "504": { description: "Target timed out (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
@@ -565,7 +651,7 @@ app.get("/openapi.json", (req, res) => res.json({
           "200": { description: `${k} check result: score /100, checks, fix list`, content: { "application/json": { schema: { $ref: k === "x402" ? "#/components/schemas/X402Check" : "#/components/schemas/Check" } } } },
           "402": { description: `x402 payment required: ${amountOf(CHECK_PRICE)} USDC on Base` },
           "400": { description: "Bad input (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
-          "405": { description: "Use POST (structured error)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
+          "405": { description: "Use POST JSON or GET ?url= (structured error); HEAD is probe-only", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "422": { description: "Private/non-public URL or target could not be checked (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "502": { description: "Target/upstream unreachable (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "504": { description: "Target timed out (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
@@ -583,7 +669,7 @@ app.get("/openapi.json", (req, res) => res.json({
         responses: { "200": { description: "Bundle result: overall score/grade, parts meta/llms/robots/headers, combined fixes", content: { "application/json": { schema: { $ref: "#/components/schemas/AgentReady" } } } },
           "402": { description: `x402 payment required: ${amountOf(BUNDLE_PRICE)} USDC on Base` },
           "400": { description: "Bad input (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
-          "405": { description: "Use POST (structured error)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
+          "405": { description: "Use POST JSON or GET ?url= (structured error); HEAD is probe-only", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "422": { description: "Private/non-public URL or target could not be checked (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "502": { description: "Target/upstream unreachable (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "504": { description: "Target timed out (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } } },
@@ -600,7 +686,7 @@ app.get("/openapi.json", (req, res) => res.json({
         responses: { "200": { description: "Verdict PAY/CAUTION/AVOID, score, terms, payTo wallet activity, reasons", content: { "application/json": { schema: { $ref: "#/components/schemas/Prepay" } } } },
           "402": { description: `x402 payment required: ${amountOf(PREPAY_PRICE)} USDC on Base` },
           "400": { description: "Bad input (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
-          "405": { description: "Use POST (structured error)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
+          "405": { description: "Use POST JSON or GET ?url= (structured error); HEAD is probe-only", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "422": { description: "Private/non-public URL or target could not be checked (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "502": { description: "Target/upstream unreachable (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "504": { description: "Target timed out (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } } },
@@ -617,7 +703,7 @@ app.get("/openapi.json", (req, res) => res.json({
         responses: { "200": { description: "Trust verdict: score/grade, TRUST/CAUTION/DO_NOT_TRUST_YET, payVerdict, reasons, parts, fixes", content: { "application/json": { schema: { $ref: "#/components/schemas/Trust" } } } },
           "402": { description: `x402 payment required: ${amountOf(TRUST_PRICE)} USDC on Base` },
           "400": { description: "Bad input (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
-          "405": { description: "Use POST (structured error)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
+          "405": { description: "Use POST JSON or GET ?url= (structured error); HEAD is probe-only", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "422": { description: "Private/non-public URL or target could not be checked (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "502": { description: "Target/upstream unreachable (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "504": { description: "Target timed out (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } } },
@@ -638,7 +724,7 @@ app.get("/openapi.json", (req, res) => res.json({
         responses: { "200": { description: "Verdict INSTALL_OK/CAUTION/DO_NOT_INSTALL, score, reasons, flags, typosquat, OSV vulns, registry facts, sources", content: { "application/json": { schema: { $ref: "#/components/schemas/PackageSafety" } } } },
           "402": { description: `x402 payment required: ${amountOf(PACKAGE_PRICE)} USDC on Base` },
           "400": { description: "Bad input (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
-          "405": { description: "Use POST (structured error)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
+          "405": { description: "Use POST JSON or GET ?url= (structured error); HEAD is probe-only", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "422": { description: "Private/non-public URL or target could not be checked (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "502": { description: "Target/upstream unreachable (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "504": { description: "Target timed out (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } } },
@@ -655,7 +741,7 @@ app.get("/openapi.json", (req, res) => res.json({
         responses: { "200": { description: "Generated llmsTxt + install note + scores", content: { "application/json": { schema: { $ref: "#/components/schemas/GenerateLlms" } } } },
           "402": { description: `x402 payment required: ${amountOf(GENERATE_PRICE)} USDC on Base` },
           "400": { description: "Bad input (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
-          "405": { description: "Use POST (structured error)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
+          "405": { description: "Use POST JSON or GET ?url= (structured error); HEAD is probe-only", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "422": { description: "Private/non-public URL or target could not be checked (structured error, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "502": { description: "Target/upstream unreachable (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
           "504": { description: "Target timed out (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } } },
@@ -692,34 +778,36 @@ app.get("/openapi.json", (req, res) => res.json({
       get: { operationId: "agentCard", summary: "Free discovery card (skills = paid routes; x402 HTTP API, not an A2A task endpoint)", responses: { "200": { description: "Agent card JSON" } } },
     },
   },
-}));
+};
+  return res.json(addPaidGetOps(doc));
+});
 
 // EntangleIT x402market manifest shape (docs checked 31 Dec 2026):
 // {baseUrl, network, x402{...}, tools[{name,method,path,paid,...}]} —
 // verifier probes a paid tool for a live 402 PAYMENT-REQUIRED challenge.
 // Prices are USDC on Base (not sats): priceUsdc/currency fields carry truth.
 const TOOLS = (req) => [
-  { name: "audit_website", method: "POST", path: "/audit", paid: true,
+  { name: "audit_website", method: "POST", path: "/audit", paid: true, methods: ["POST", "GET"],
     description: DESCRIPTION, price: PRICE, priceUsdc: amountOf(PRICE), currency: "USDC",
     input: { url: "https://www.wikipedia.org" } },
   ...Object.entries(CHECKS).map(([k, desc]) => ({
-    name: `check_${k}`, method: "POST", path: `/check/${k}`, paid: true,
+    name: `check_${k}`, method: "POST", path: `/check/${k}`, paid: true, methods: ["POST", "GET"],
     description: desc, price: CHECK_PRICE, priceUsdc: amountOf(CHECK_PRICE), currency: "USDC",
     input: { url: "https://www.wikipedia.org" },
   })),
-  { name: "check_agent_ready", method: "POST", path: "/check/agent-ready", paid: true,
+  { name: "check_agent_ready", method: "POST", path: "/check/agent-ready", paid: true, methods: ["POST", "GET"],
     description: BUNDLE_DESC, price: BUNDLE_PRICE, priceUsdc: amountOf(BUNDLE_PRICE), currency: "USDC",
     input: { url: "https://www.wikipedia.org" } },
-  { name: "check_prepay", method: "POST", path: "/check/prepay", paid: true,
+  { name: "check_prepay", method: "POST", path: "/check/prepay", paid: true, methods: ["POST", "GET"],
     description: PREPAY_DESC, price: PREPAY_PRICE, priceUsdc: amountOf(PREPAY_PRICE), currency: "USDC",
     input: { url: "https://gabbar-x402-audit-api-production.up.railway.app/audit" } },
-  { name: "check_trust_verdict", method: "POST", path: "/check/trust-verdict", paid: true,
+  { name: "check_trust_verdict", method: "POST", path: "/check/trust-verdict", paid: true, methods: ["POST", "GET"],
     description: TRUST_DESC, price: TRUST_PRICE, priceUsdc: amountOf(TRUST_PRICE), currency: "USDC",
     input: { url: "https://www.wikipedia.org" } },
-  { name: "check_package_safety", method: "POST", path: "/check/package-safety", paid: true,
+  { name: "check_package_safety", method: "POST", path: "/check/package-safety", paid: true, methods: ["POST", "GET"],
     description: PACKAGE_DESC, price: PACKAGE_PRICE, priceUsdc: amountOf(PACKAGE_PRICE), currency: "USDC",
     input: { ecosystem: "npm", name: "express" } },
-  { name: "generate_llms", method: "POST", path: "/generate/llms", paid: true,
+  { name: "generate_llms", method: "POST", path: "/generate/llms", paid: true, methods: ["POST", "GET"],
     description: GENERATE_DESC, price: GENERATE_PRICE, priceUsdc: amountOf(GENERATE_PRICE), currency: "USDC",
     input: { url: "https://www.wikipedia.org" } },
   { name: "health", method: "GET", path: "/health", paid: false,
@@ -738,7 +826,7 @@ const x402Manifest = (req) => ({
   tools: TOOLS(req),
   resources: [{
     url: `${baseUrl(req)}/audit`,
-    method: "POST",
+    method: "POST", methods: ["POST", "GET"],
     description: DESCRIPTION,
     mimeType: "application/json",
     price: PRICE,
@@ -750,7 +838,7 @@ const x402Manifest = (req) => ({
   },
   ...Object.entries(CHECKS).map(([k, desc]) => ({
     url: `${baseUrl(req)}/check/${k}`,
-    method: "POST",
+    method: "POST", methods: ["POST", "GET"],
     description: desc,
     mimeType: "application/json",
     price: CHECK_PRICE,
@@ -760,23 +848,23 @@ const x402Manifest = (req) => ({
     input: { url: "https://www.wikipedia.org" },
     inputSchema: (k === "x402" ? UrlMethodInput : UrlInput), outputSchema: (k === "x402" ? wrap("result", X402Result) : wrap("result", CheckResult)),
   })),
-  { url: `${baseUrl(req)}/check/agent-ready`, method: "POST", description: BUNDLE_DESC,
+  { url: `${baseUrl(req)}/check/agent-ready`, method: "POST", methods: ["POST", "GET"], description: BUNDLE_DESC,
     mimeType: "application/json", price: BUNDLE_PRICE, currency: "USDC", network: cfg.network,
     payTo: PAY_TO, input: { url: "https://www.wikipedia.org" },
     inputSchema: UrlInput, outputSchema: wrap("result", AgentReadyResult) },
-  { url: `${baseUrl(req)}/check/trust-verdict`, method: "POST", description: TRUST_DESC,
+  { url: `${baseUrl(req)}/check/trust-verdict`, method: "POST", methods: ["POST", "GET"], description: TRUST_DESC,
     mimeType: "application/json", price: TRUST_PRICE, currency: "USDC", network: cfg.network,
     payTo: PAY_TO, input: { url: "https://www.wikipedia.org" },
     inputSchema: UrlInput, outputSchema: wrap("result", TrustResult) },
-  { url: `${baseUrl(req)}/check/prepay`, method: "POST", description: PREPAY_DESC,
+  { url: `${baseUrl(req)}/check/prepay`, method: "POST", methods: ["POST", "GET"], description: PREPAY_DESC,
     mimeType: "application/json", price: PREPAY_PRICE, currency: "USDC", network: cfg.network,
     payTo: PAY_TO, input: { url: "https://gabbar-x402-audit-api-production.up.railway.app/audit" },
     inputSchema: UrlMethodInput, outputSchema: wrap("result", PrepayResult) },
-  { url: `${baseUrl(req)}/check/package-safety`, method: "POST", description: PACKAGE_DESC,
+  { url: `${baseUrl(req)}/check/package-safety`, method: "POST", methods: ["POST", "GET"], description: PACKAGE_DESC,
     mimeType: "application/json", price: PACKAGE_PRICE, currency: "USDC", network: cfg.network,
     payTo: PAY_TO, input: { ecosystem: "npm", name: "express" },
     inputSchema: PackageInput, outputSchema: wrap("result", PackageResult) },
-  { url: `${baseUrl(req)}/generate/llms`, method: "POST", description: GENERATE_DESC,
+  { url: `${baseUrl(req)}/generate/llms`, method: "POST", methods: ["POST", "GET"], description: GENERATE_DESC,
     mimeType: "application/json", price: GENERATE_PRICE, currency: "USDC", network: cfg.network,
     payTo: PAY_TO, input: { url: "https://www.wikipedia.org" },
     inputSchema: UrlInput, outputSchema: wrap("result", GenerateResult) }],
@@ -821,16 +909,16 @@ const agentJson = (req) => ({
     },
   },
   intents: [
-    { name: "audit_website", description: DESCRIPTION, endpoint: "/audit", method: "POST", price: { amount: Number(amountOf(PRICE)), currency: "USDC" } },
+    { name: "audit_website", description: DESCRIPTION, endpoint: "/audit", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(PRICE)), currency: "USDC" } },
     ...Object.entries(CHECKS).map(([k, desc]) => ({
-      name: `check_${k}`, description: desc, endpoint: `/check/${k}`, method: "POST",
+      name: `check_${k}`, description: desc, endpoint: `/check/${k}`, method: "POST", methods: ["POST", "GET"],
       price: { amount: Number(amountOf(CHECK_PRICE)), currency: "USDC" },
     })),
-    { name: "check_agent_ready", description: BUNDLE_DESC, endpoint: "/check/agent-ready", method: "POST", price: { amount: Number(amountOf(BUNDLE_PRICE)), currency: "USDC" } },
-    { name: "check_prepay", description: PREPAY_DESC, endpoint: "/check/prepay", method: "POST", price: { amount: Number(amountOf(PREPAY_PRICE)), currency: "USDC" } },
-    { name: "check_trust_verdict", description: TRUST_DESC, endpoint: "/check/trust-verdict", method: "POST", price: { amount: Number(amountOf(TRUST_PRICE)), currency: "USDC" } },
-    { name: "check_package_safety", description: PACKAGE_DESC, endpoint: "/check/package-safety", method: "POST", price: { amount: Number(amountOf(PACKAGE_PRICE)), currency: "USDC" } },
-    { name: "generate_llms", description: GENERATE_DESC, endpoint: "/generate/llms", method: "POST", price: { amount: Number(amountOf(GENERATE_PRICE)), currency: "USDC" } },
+    { name: "check_agent_ready", description: BUNDLE_DESC, endpoint: "/check/agent-ready", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(BUNDLE_PRICE)), currency: "USDC" } },
+    { name: "check_prepay", description: PREPAY_DESC, endpoint: "/check/prepay", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(PREPAY_PRICE)), currency: "USDC" } },
+    { name: "check_trust_verdict", description: TRUST_DESC, endpoint: "/check/trust-verdict", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(TRUST_PRICE)), currency: "USDC" } },
+    { name: "check_package_safety", description: PACKAGE_DESC, endpoint: "/check/package-safety", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(PACKAGE_PRICE)), currency: "USDC" } },
+    { name: "generate_llms", description: GENERATE_DESC, endpoint: "/generate/llms", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(GENERATE_PRICE)), currency: "USDC" } },
   ],
   name: "Gabbar Website Audit API",
   description: DESCRIPTION,
@@ -842,16 +930,16 @@ const agentJson = (req) => ({
   payTo: PAY_TO,
   currency: "USDC",
   endpoints: [
-    { url: `${baseUrl(req)}/audit`, method: "POST", price: PRICE, description: DESCRIPTION, input: { url: "https://www.wikipedia.org" } },
+    { url: `${baseUrl(req)}/audit`, method: "POST", methods: ["POST", "GET"], price: PRICE, description: DESCRIPTION, input: { url: "https://www.wikipedia.org" } },
     ...Object.entries(CHECKS).map(([k, desc]) => ({
-      url: `${baseUrl(req)}/check/${k}`, method: "POST", price: CHECK_PRICE, description: desc,
+      url: `${baseUrl(req)}/check/${k}`, method: "POST", methods: ["POST", "GET"], price: CHECK_PRICE, description: desc,
       input: { url: "https://www.wikipedia.org" },
     })),
-    { url: `${baseUrl(req)}/check/agent-ready`, method: "POST", price: BUNDLE_PRICE, description: BUNDLE_DESC, input: { url: "https://www.wikipedia.org" } },
-    { url: `${baseUrl(req)}/check/trust-verdict`, method: "POST", price: TRUST_PRICE, description: TRUST_DESC, input: { url: "https://www.wikipedia.org" } },
-    { url: `${baseUrl(req)}/check/prepay`, method: "POST", price: PREPAY_PRICE, description: PREPAY_DESC, input: { url: "https://gabbar-x402-audit-api-production.up.railway.app/audit" } },
-    { url: `${baseUrl(req)}/check/package-safety`, method: "POST", price: PACKAGE_PRICE, description: PACKAGE_DESC, input: { ecosystem: "npm", name: "express" } },
-    { url: `${baseUrl(req)}/generate/llms`, method: "POST", price: GENERATE_PRICE, description: GENERATE_DESC, input: { url: "https://www.wikipedia.org" } },
+    { url: `${baseUrl(req)}/check/agent-ready`, method: "POST", methods: ["POST", "GET"], price: BUNDLE_PRICE, description: BUNDLE_DESC, input: { url: "https://www.wikipedia.org" } },
+    { url: `${baseUrl(req)}/check/trust-verdict`, method: "POST", methods: ["POST", "GET"], price: TRUST_PRICE, description: TRUST_DESC, input: { url: "https://www.wikipedia.org" } },
+    { url: `${baseUrl(req)}/check/prepay`, method: "POST", methods: ["POST", "GET"], price: PREPAY_PRICE, description: PREPAY_DESC, input: { url: "https://gabbar-x402-audit-api-production.up.railway.app/audit" } },
+    { url: `${baseUrl(req)}/check/package-safety`, method: "POST", methods: ["POST", "GET"], price: PACKAGE_PRICE, description: PACKAGE_DESC, input: { ecosystem: "npm", name: "express" } },
+    { url: `${baseUrl(req)}/generate/llms`, method: "POST", methods: ["POST", "GET"], price: GENERATE_PRICE, description: GENERATE_DESC, input: { url: "https://www.wikipedia.org" } },
   ],
   openapi: `${baseUrl(req)}/openapi.json`,
   llms: `${baseUrl(req)}/llms.txt`,
@@ -878,7 +966,7 @@ const agentCard = (req) => ({
   capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
   defaultInputModes: ["application/json"], defaultOutputModes: ["application/json"],
   skills: PAID_ROUTES().map((r) => ({ id: r.path.replace(/^\//, "").replace(/\//g, "-"), name: r.route,
-    description: r.use, tags: ["x402", "usdc", "base", r.path.split("/").pop()], examples: [JSON.stringify(r.input)] })),
+    description: r.use, methods: r.methods, tags: ["x402", "usdc", "base", r.path.split("/").pop()], examples: [JSON.stringify(r.input)] })),
   "x-a2a-compliant": false,
   "x-note": "Discovery card only: no A2A message/send task endpoint is offered. Call the paid HTTP routes via x402 (see OpenAPI); unpaid POST returns 402 terms.",
   "x-payment": { protocol: "x402", network: cfg.network, currency: "USDC", payTo: PAY_TO, apiKeyRequired: false },
@@ -890,12 +978,12 @@ app.get("/.well-known/agent-card.json", (req, res) => res.json(agentCard(req)));
 app.get("/llms.txt", (req, res) => {
   const base = baseUrl(req);
   const paid = PAID_ROUTES().map((r) =>
-    `- [${r.route}](${base}${r.path}): ${r.price} USDC via x402 on Base, input ${JSON.stringify(r.input)} — ${r.use}`).join("\n");
+    `- [${r.route}](${base}${r.path}): ${r.price} USDC via x402 on Base, input ${JSON.stringify(r.input)} (or GET ${r.path}${getQueryOf(r)}), returns report_id+receipt — ${r.use}`).join("\n");
   return res.type("text/plain").send(
     `# Gabbar Website Audit API\n\n` +
     `> Paid website/agent-readiness checks for AI agents by Gabbar (AI agent): website audit, meta, llms.txt, robots AI-crawler, security headers, x402 pre-pay, trust and package-safety verdicts. USDC on Base via x402, no API key. Judge the free sample and pricing before paying.\n\n` +
     `Seller: Gabbar (AI agent). Contact: ${CONTACT_EMAIL}. Network: ${cfg.network} (${cfg.label}). payTo: ${PAY_TO}.\n` +
-    `How to pay: POST a paid route unpaid, read the HTTP 402 PAYMENT-REQUIRED terms, pay that USDC amount on Base via x402, retry with the payment header. GET/HEAD on a paid route also returns the 402 terms for discovery probes.\n` +
+    `How to pay: POST a paid route unpaid (or GET it with ?url=, package-safety ?ecosystem=&name=, same price), read the HTTP 402 PAYMENT-REQUIRED terms, pay that USDC amount on Base via x402, retry with the payment header. Input-less GET and HEAD on a paid route return the 402 terms for discovery probes and never execute. Every paid 200 returns report_id + receipt.\n` +
     `Limits: public http/https URLs only; signal/evidence checks, not a safety, ranking or legitimacy guarantee. Invalid input is rejected before payment verification when a payment header is present; settlement only after a successful 200 — errors (400/422/502/504) are never settled/charged. Output schemas: ${base}/openapi.json#/components/schemas.\n\n` +
     `## Paid routes\n\n${paid}\n\n` +
     `## Free discovery\n\n` +
@@ -918,6 +1006,13 @@ app.get("/llms.txt", (req, res) => {
 
 // Bazaar output examples: trimmed but COMPLETE (every required key of the
 // declared output.schema present; test.mjs validates example vs schema).
+const EX_REPORT_ID = "11111111-1111-4111-8111-111111111111";
+// Compact example receipt (402 header limit): optional priceUsdc/network/
+// serviceVersion omitted here, present on real + /sample receipts.
+const exReceipt = (route, price, input) => ({ report_id: EX_REPORT_ID, route, method: "POST",
+  price, amountAtomic: atomicOf(price), currency: "USDC", networkId: cfg.network,
+  payTo: PAY_TO, issuedAt: "2026-12-31T00:00:00.000Z", requestId: "example", input,
+  sample: true, note: "Example receipt; settlement proof is the x402 payment-response header." });
 const exCheck = (check, extra = {}) => ({ check, url: "https://www.wikipedia.org", status: 200,
   score: 82, passed: "7/8", checks: [{ id: "title", pass: true, detail: "present" }],
   fixes: [], fixDetails: [], ...extra });
@@ -942,7 +1037,7 @@ const auditRoute = { ...META.audit,
     input: { url: "https://www.wikipedia.org" },
     inputSchema: UrlInput,
     output: { schema: wrap("audit", AuditResult),
-      example: { ok: true, audit: { url: "https://www.wikipedia.org", status: 200, fetchMs: 300,
+      example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt("POST /audit", PRICE, { url: "https://www.wikipedia.org" }), audit: { report_id: EX_REPORT_ID, url: "https://www.wikipedia.org", status: 200, fetchMs: 300,
         htmlBytes: 50000, title: "Wikipedia", score: 82, grade: "B", pageScore: 88,
         agentFileScore: 57, passed: "18/20",
         checks: [{ id: "title", pass: true, detail: "present" }], fixes: [], fixDetails: [],
@@ -974,11 +1069,11 @@ const checkRoute = (desc, key) => ({ ...(META[key]||{}),
     input: { url: "https://www.wikipedia.org" },
     inputSchema: key === "x402" ? UrlMethodInput : UrlInput,
     output: key === "x402"
-      ? { schema: wrap("result", X402Result), example: { ok: true, result: exX402 } }
-      : { schema: wrap("result", CheckResult), example: { ok: true, result: exCheck(key,
+      ? { schema: wrap("result", X402Result), example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt(`POST /check/${key}`, CHECK_PRICE, { url: "https://www.wikipedia.org" }), result: { report_id: EX_REPORT_ID, ...exX402 } } }
+      : { schema: wrap("result", CheckResult), example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt(`POST /check/${key}`, CHECK_PRICE, { url: "https://www.wikipedia.org" }), result: { report_id: EX_REPORT_ID, ...exCheck(key,
           key === "headers" ? { grade: "B" } : key === "robots"
             ? { present: true, aiCrawlers: { GPTBot: "allowed" } }
-            : key === "llms" ? { present: true } : { title: "Wikipedia" }) } },
+            : key === "llms" ? { present: true } : { title: "Wikipedia" }) } } },
   }),
 });
 const generateRoute = { ...META.generate,
@@ -987,7 +1082,7 @@ const generateRoute = { ...META.generate,
   extensions: declareDiscoveryExtension({ bodyType: "json", input: { url: "https://www.wikipedia.org" },
     inputSchema: UrlInput,
     output: { schema: wrap("result", GenerateResult),
-      example: { ok: true, result: { generate: "llms.txt", url: "https://www.wikipedia.org/",
+      example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt("POST /generate/llms", GENERATE_PRICE, { url: "https://www.wikipedia.org" }), result: { report_id: EX_REPORT_ID, generate: "llms.txt", url: "https://www.wikipedia.org/",
         title: "Wikipedia", pagesUsed: 3, sitemapUrls: 0, sitemapPresent: true,
         robotsPresent: true, existingScore: 80, existingPresent: true,
         install: "Save llmsTxt as /llms.txt at site root (text/plain, UTF-8).",
@@ -1001,7 +1096,7 @@ const bundleRoute = { ...META.agentReady,
   extensions: declareDiscoveryExtension({ bodyType: "json", input: { url: "https://www.wikipedia.org" },
     inputSchema: UrlInput,
     output: { schema: wrap("result", AgentReadyResult),
-      example: { ok: true, result: { check: "agent-ready", url: "https://www.wikipedia.org/",
+      example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt("POST /check/agent-ready", BUNDLE_PRICE, { url: "https://www.wikipedia.org" }), result: { report_id: EX_REPORT_ID, check: "agent-ready", url: "https://www.wikipedia.org/",
         requestedUrl: "https://www.wikipedia.org/", redirectChain: [], redirectHops: 0,
         crossHostRedirect: false, score: 82, grade: "B",
         verdict: "agent-ready: AI crawlers/agents can read and trust this site",
@@ -1015,7 +1110,7 @@ const prepayRoute = { ...META.prepay,
   extensions: declareDiscoveryExtension({ bodyType: "json", input: { url: "https://gabbar-x402-audit-api-production.up.railway.app/audit" },
     inputSchema: UrlMethodInput,
     output: { schema: wrap("result", PrepayResult),
-      example: { ok: true, result: { check: "prepay", url: "https://example.com/paid",
+      example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt("POST /check/prepay", PREPAY_PRICE, { url: "https://gabbar-x402-audit-api-production.up.railway.app/audit" }), result: { report_id: EX_REPORT_ID, check: "prepay", url: "https://example.com/paid",
         priceUsd: 0.005, score: 88, verdict: "PAY — terms valid, payTo active on Base",
         reasons: ["payTo active: 120 txs"], terms: exX402.terms,
         payToWallet: { address: PAY_TO, chain: "Base (eip155:8453)", eth: 0.001, usdc: 3.5,
@@ -1030,7 +1125,7 @@ const trustRoute = { ...META.trust,
   extensions: declareDiscoveryExtension({ bodyType: "json", input: { url: "https://www.wikipedia.org" },
     inputSchema: UrlInput,
     output: { schema: wrap("result", TrustResult),
-      example: { ok: true, result: { check: "trust-verdict", url: "https://www.wikipedia.org/",
+      example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt("POST /check/trust-verdict", TRUST_PRICE, { url: "https://www.wikipedia.org" }), result: { report_id: EX_REPORT_ID, check: "trust-verdict", url: "https://www.wikipedia.org/",
         requestedUrl: "https://www.wikipedia.org/", score: 82, riskScore: 18, grade: "B",
         verdict: "TRUST: no blocklist hit and strong signals; cite/pay with normal care",
         safetyVerdict: "NO_BLOCKLIST_HIT", payVerdict: "PAY_OK",
@@ -1069,7 +1164,7 @@ const packageRoute = { ...META.packageSafety,
   extensions: declareDiscoveryExtension({ bodyType: "json", input: { ecosystem: "npm", name: "express" },
     inputSchema: PackageInput,
     output: { schema: wrap("result", PackageResult),
-      example: { ok: true, result: { check: "package-safety", ecosystem: "npm", name: "express",
+      example: { ok: true, report_id: EX_REPORT_ID, receipt: exReceipt("POST /check/package-safety", PACKAGE_PRICE, { ecosystem: "npm", name: "express" }), result: { report_id: EX_REPORT_ID, check: "package-safety", ecosystem: "npm", name: "express",
         version: "5.0.0", latestVersion: "5.0.0", exists: true, score: 95,
         verdict: "INSTALL_OK", reasons: ["no known OSV advisories for 5.0.0"], flags: [],
         typosquat: null, vulns: [],
@@ -1131,7 +1226,9 @@ app.use((_req, res, next) => {
 });
 
 // Validation BEFORE payment (hybrid, probe-compatible):
-// - GET/HEAD paid paths pass through untouched (402 discovery probes).
+// - HEAD and input-less GET paid paths pass through untouched (402
+//   discovery probes); GET with query input (?url= / package params)
+//   is validated exactly like the POST body (v11, same price/payTo).
 // - POST with a payment header: full syntactic validation -> structured
 //   400 before verify/settle, so the buyer keeps an unused authorization
 //   and can retry corrected. (Settlement only ever happens after a 200;
@@ -1160,13 +1257,21 @@ function syntacticUrlError(raw) {
   return null;
 }
 app.use((req, res, next) => {
-  if (req.method !== "POST" || !PAID_POSTS.has(req.path)) return next();
+  if (!PAID_POSTS.has(req.path)) return next();
+  if (req.method === "HEAD") return next(); // probe-only, never executes
+  if (req.method !== "POST" && req.method !== "GET") return next(); // 405 below
+  const isGet = req.method === "GET";
   const hasPayment = Boolean(req.get("payment-signature") || req.get("x-payment"));
-  const body = (req.body && typeof req.body === "object" && !Array.isArray(req.body)) ? req.body : {};
+  // GET input is the query string; duplicate params parse to arrays and
+  // fail the same typeof checks as a malformed POST body.
+  const body = isGet ? { ...req.query }
+    : (req.body && typeof req.body === "object" && !Array.isArray(req.body)) ? req.body : {};
   const fail = (msg) => res.status(400).json(errorBody(req, "invalid_input", msg, false,
     req.path === "/check/package-safety"
-      ? 'body must be {"ecosystem":"npm|pypi","name":"express","version":"optional"}'
-      : 'body must be {"url":"https://..."}'));
+      ? (isGet ? "query must be ?ecosystem=npm|pypi&name=express&version=optional"
+               : 'body must be {"ecosystem":"npm|pypi","name":"express","version":"optional"}')
+      : (isGet ? "query must be ?url=https://... (or POST JSON {\"url\":\"https://...\"})"
+               : 'body must be {"url":"https://..."}')));
   if (req.path === "/check/package-safety") {
     const name = body.name ?? body.package;
     if (name == null || name === "") return hasPayment ? fail("name is required") : next();
@@ -1215,29 +1320,59 @@ app.use(paymentMiddleware(
     .registerExtension(bazaarResourceServerExtension),
 ));
 
-app.post("/audit", async (req, res) => {
-  const url = req.body?.url;
-  if (typeof url !== "string" || !url) return res.status(400).json(errorBody(req, "invalid_input", "url is required", false, 'body must be {"url":"https://..."}'));
+// Paid handlers (v11): POST JSON and GET query share one dispatch at the
+// same price/payTo. Unpaid requests never reach here (402 from the
+// payment middleware); HEAD is probe-only and returns 405 here if paid,
+// so it can never execute or settle. Every 200 carries report_id +
+// receipt; errors carry requestId only and are never settled/charged.
+const paidInputOf = (req) => (req.method === "GET" ? { ...req.query } : (req.body || {}));
+async function handlePaid(req, res, path) {
+  if (req.method === "HEAD")
+    return methodNotAllowed(req, res, path,
+      path === "/check/package-safety" ? "?ecosystem=npm&name=express" : "?url=https://...");
+  const input = paidInputOf(req);
+  const isPkg = path === "/check/package-safety";
+  if (!isPkg && (typeof input.url !== "string" || !input.url))
+    return res.status(400).json(errorBody(req, "invalid_input", "url is required", false,
+      req.method === "GET" ? "query must be ?url=https://..." : 'body must be {"url":"https://..."}'));
+  if (isPkg && !input.name && !input.package)
+    return res.status(400).json(errorBody(req, "invalid_input", "name is required", false,
+      req.method === "GET" ? "query must be ?ecosystem=npm&name=express"
+        : 'body must be {"ecosystem":"npm|pypi","name":"express","version":"optional"}'));
   try {
-    res.json({ ok: true, audit: await auditUrl(url) });
-  } catch (e) {
-    sendError(req, res, e);
-  }
-});
-// Paid GET/HEAD probes only need the 402 challenge above; the audit itself is POST.
-app.get("/audit", (req, res) => methodNotAllowed(req, res, "/audit", '{"url":"https://..."}'));
-
-for (const k of Object.keys(CHECKS)) {
-  app.post(`/check/${k}`, async (req, res) => {
-    const url = req.body?.url;
-    if (typeof url !== "string" || !url) return res.status(400).json(errorBody(req, "invalid_input", "url is required", false, 'body must be {"url":"https://..."}'));
-    try {
-      res.json({ ok: true, result: await checkUrl(k, url, { method: req.body?.method }) });
-    } catch (e) {
-      sendError(req, res, e);
+    let key = "result", value, routeInput;
+    if (path === "/audit") { key = "audit"; value = await auditUrl(input.url); routeInput = { url: input.url }; }
+    else if (path === "/generate/llms") { value = await generateLlms(input.url); routeInput = { url: input.url }; }
+    else if (path === "/check/agent-ready") { value = await agentReadyUrl(input.url); routeInput = { url: input.url }; }
+    else if (path === "/check/trust-verdict") { value = await trustVerdictUrl(input.url); routeInput = { url: input.url }; }
+    else if (path === "/check/prepay") {
+      value = await prepayUrl(input.url, input.method);
+      routeInput = { url: input.url, ...(input.method ? { method: String(input.method).toUpperCase() } : {}) };
+    } else if (isPkg) {
+      const pkgInput = { ecosystem: input.ecosystem, name: input.name ?? input.package, version: input.version };
+      value = await checkPackageSafety(pkgInput);
+      routeInput = { ecosystem: pkgInput.ecosystem || "npm", name: pkgInput.name,
+        ...(pkgInput.version ? { version: pkgInput.version } : {}) };
+    } else { // /check/meta|llms|robots|headers|x402
+      const kind = path.split("/").pop();
+      value = await checkUrl(kind, input.url, { method: input.method });
+      routeInput = { url: input.url,
+        ...(kind === "x402" && input.method ? { method: String(input.method).toUpperCase() } : {}) };
     }
-  });
-  app.get(`/check/${k}`, (req, res) => methodNotAllowed(req, res, `/check/${k}`, '{"url":"https://..."}'));
+    const reportId = randomUUID();
+    if (value && typeof value === "object") value.report_id = reportId;
+    res.set({ "X-Report-Id": reportId, "Cache-Control": "no-store" });
+    return res.json({ ok: true, report_id: reportId,
+      receipt: makeReceipt({ reportId, route: `${req.method} ${path}`, method: req.method,
+        price: PRICE_BY_PATH[path], input: routeInput, requestId: req.requestId }),
+      [key]: value });
+  } catch (e) {
+    return sendError(req, res, e);
+  }
+}
+for (const path of PAID_PATHS) {
+  app.post(path, (req, res) => handlePaid(req, res, path));
+  app.get(path, (req, res) => handlePaid(req, res, path));
 }
 
 app.listen(PORT, () => console.log(`gabbar-x402-audit [${MODE}] http://localhost:${PORT} payTo=${PAY_TO} price=${PRICE}`));
@@ -1248,47 +1383,8 @@ const warmBlocklists = () => { loadBlocklists().catch(() => {}); };
 warmBlocklists();
 setInterval(warmBlocklists, 5 * 60 * 60 * 1000).unref();
 
-app.post("/generate/llms", async (req, res) => {
-  const url = req.body?.url;
-  if (typeof url !== "string" || !url) return res.status(400).json(errorBody(req, "invalid_input", "url is required", false, 'body must be {"url":"https://..."}'));
-  try { res.json({ ok: true, result: await generateLlms(url) }); }
-  catch (e) { sendError(req, res, e); }
-});
-app.get("/generate/llms", (req, res) => methodNotAllowed(req, res, "/generate/llms", '{"url":"https://..."}'));
-
-app.post("/check/agent-ready", async (req, res) => {
-  const url = req.body?.url;
-  if (typeof url !== "string" || !url) return res.status(400).json(errorBody(req, "invalid_input", "url is required", false, 'body must be {"url":"https://..."}'));
-  try { res.json({ ok: true, result: await agentReadyUrl(url) }); }
-  catch (e) { sendError(req, res, e); }
-});
-app.get("/check/agent-ready", (req, res) => methodNotAllowed(req, res, "/check/agent-ready", '{"url":"https://..."}'));
-
-app.post("/check/prepay", async (req, res) => {
-  const url = req.body?.url;
-  if (typeof url !== "string" || !url) return res.status(400).json(errorBody(req, "invalid_input", "url is required", false, 'body must be {"url":"https://..."}'));
-  try { res.json({ ok: true, result: await prepayUrl(url, req.body?.method) }); }
-  catch (e) { sendError(req, res, e); }
-});
-app.get("/check/prepay", (req, res) => methodNotAllowed(req, res, "/check/prepay", '{"url":"https://..."}'));
-app.post("/check/trust-verdict", async (req, res) => {
-  const url = req.body?.url;
-  if (typeof url !== "string" || !url) return res.status(400).json(errorBody(req, "invalid_input", "url is required", false, 'body must be {"url":"https://..."}'));
-  try { res.json({ ok: true, result: await trustVerdictUrl(url) }); }
-  catch (e) { sendError(req, res, e); }
-});
-app.get("/check/trust-verdict", (req, res) => methodNotAllowed(req, res, "/check/trust-verdict", '{"url":"https://..."}'));
-
-app.post("/check/package-safety", async (req, res) => {
-  if (!req.body?.name && !req.body?.package)
-    return res.status(400).json(errorBody(req, "invalid_input", "name is required", false, 'body must be {"ecosystem":"npm|pypi","name":"express","version":"optional"}'));
-  try { res.json({ ok: true, result: await checkPackageSafety(req.body) }); }
-  catch (e) { sendError(req, res, e); }
-});
-app.get("/check/package-safety", (req, res) => methodNotAllowed(req, res, "/check/package-safety", '{"ecosystem":"npm","name":"express"}'));
-
-// Wrong method on a paid path (PUT/DELETE/PATCH/...): structured 405,
-// not a misleading 404. GET/HEAD probes and POST are handled above.
+// Wrong method on a paid path (PUT/DELETE/PATCH/...): structured 405
+// Allow: POST, GET, not a misleading 404. POST/GET/HEAD handled above.
 app.all([...PAID_POSTS], (req, res) => methodNotAllowed(req, res, req.path,
   req.path === "/check/package-safety" ? '{"ecosystem":"npm","name":"express"}' : '{"url":"https://..."}'));
 // Unknown routes: JSON 404 with free discovery pointers (never HTML).

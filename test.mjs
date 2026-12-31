@@ -7,7 +7,7 @@
 import { spawn } from "node:child_process";
 import http from "node:http";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
-  PackageResult, GenerateResult, ErrorBody, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
+  PackageResult, GenerateResult, ErrorBody, Receipt, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
 import assert from "node:assert";
 import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, analyzeStaticContrast, contrastRatio, parseCssColor, extractTlsChain, LOOKALIKE_BRANDS, LOOKALIKE_BRAND_COUNT, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety, scoringEvidence, gradeFor } from "./audit.mjs";
 
@@ -549,7 +549,18 @@ assertSchema(GenerateResult, { generate: "llms.txt", url: "https://example.com/"
   pagesUsed: 2, sitemapUrls: 0, sitemapPresent: false, robotsPresent: true, existingScore: null,
   existingPresent: false, install: "Save llmsTxt as /llms.txt", llmsTxt: gen, generatedScore: 100 },
   "generate (existingScore null) vs GenerateResult");
-assertSchema(wrap("result", CheckResult), { ok: true, result: meta }, "wrap envelope");
+const fixtureReceipt = { report_id: "11111111-1111-4111-8111-111111111111",
+  route: "POST /check/meta", method: "POST", price: "$0.002", priceUsdc: "0.002",
+  amountAtomic: "2000", currency: "USDC", network: "Base mainnet", networkId: "eip155:8453",
+  payTo: PAY_TO, serviceVersion: "0.7.0", issuedAt: "2026-12-31T00:00:00.000Z",
+  requestId: "fixture", input: { url: "https://example.com" }, sample: true,
+  note: "Report reference; settlement proof is the x402 payment-response header." };
+assertSchema(Receipt, fixtureReceipt, "Receipt fixture");
+assertSchema(wrap("result", CheckResult),
+  { ok: true, report_id: fixtureReceipt.report_id, receipt: fixtureReceipt, result: meta },
+  "wrap envelope v11 report_id+receipt");
+assert.ok(schemaErrors(wrap("result", CheckResult), { ok: true, result: meta }).length > 0,
+  "v11 wrap rejects envelope without report_id/receipt");
 assertSchema(ErrorBody, { ok: false, code: "invalid_input", error: "url is required",
   retryable: false, requestId: "abc", hint: 'body must be {"url":"https://..."}' }, "ErrorBody");
 assert.ok(schemaErrors(ErrorBody, { ok: false, error: "old shape" }).length > 0, "old error shape rejected by ErrorBody");
@@ -833,7 +844,7 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
-    assert.equal(sample.version, "0.6.0", "sample version 0.6.0");
+    assert.equal(sample.version, "0.7.0", "sample version 0.7.0");
     assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
       "sample contrastStatic not rendered");
     assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
@@ -863,14 +874,14 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.6.0", "openapi version");
+    assert.equal(openapi.info.version, "0.7.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
 
     // Lane-B merge: OpenAPI components/refs, manifest schemas, sample vs schema
     const comp = openapi.components?.schemas || {};
-    for (const k of ["Error", "Audit", "Check", "X402Check", "AgentReady", "Trust", "Prepay",
+    for (const k of ["Error", "Receipt", "Audit", "Check", "X402Check", "AgentReady", "Trust", "Prepay",
       "PackageSafety", "GenerateLlms", "UrlInput", "UrlMethodInput", "PackageInput"])
       assert.ok(comp[k], `openapi component ${k}`);
     assert.equal(openapi.paths["/audit"].post.responses["200"].content["application/json"].schema.$ref,
@@ -979,7 +990,7 @@ async function challenge(mode, port) {
     assert.equal(st.status, 200, "status 200");
     assert.equal(st.headers.get("cache-control"), "no-store", "status never cached");
     const stJson = await st.json();
-    assert.equal(stJson.version, "0.6.0", "status version");
+    assert.equal(stJson.version, "0.7.0", "status version");
     assert.equal(stJson.paidRoutes, 11, "status paidRoutes 11 (no new paid route)");
     assert.equal(stJson.payTo.toLowerCase(), PAY_TO.toLowerCase(), "status payTo unchanged");
     assert.ok(Number.isInteger(stJson.uptimeSeconds) && stJson.uptimeSeconds >= 0, "status process uptime");
@@ -1024,7 +1035,7 @@ async function challenge(mode, port) {
     const healthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(healthRes.headers.get("cache-control"), "no-store", "health never cached");
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.version, "0.6.0", "health version 0.6.0");
+    assert.equal(healthJson.version, "0.7.0", "health version 0.7.0");
     assert.ok(Number.isInteger(healthJson.uptimeSeconds), "health uptimeSeconds");
     ok(`${mode}: v10 cache policy (SWR+ETag 304 discovery, no-store health/status/402, Vary Accept) + rate-limit headers`);
     // OpenAPI examples + free paths + sample scoring shapes
@@ -1050,9 +1061,126 @@ async function challenge(mode, port) {
     const put = await fetch(`http://localhost:${port}/audit`, { method: "PUT",
       headers: { "content-type": "application/json" }, body: "{}" });
     assert.equal(put.status, 405, "PUT /audit 405 not 404");
-    assert.equal(put.headers.get("allow"), "POST", "405 Allow POST");
+    assert.equal(put.headers.get("allow"), "POST, GET", "405 Allow POST, GET");
     assert.equal((await put.json()).code, "method_not_allowed", "405 code");
-    ok(`${mode}: v10 structured 413 payload_too_large + PUT paid path 405 Allow:POST`);
+    ok(`${mode}: v10 structured 413 payload_too_large + PUT paid path 405 Allow:POST,GET`);
+
+    // v11: GET ?url= form (same price/payTo), report_id+receipt envelope,
+    // description <500 verified on the live 402 of every paid route.
+    const PAID11 = [
+      ["/audit", { url: "https://example.com" }, "10000", "?url=https%3A%2F%2Fexample.com"],
+      ...["meta", "llms", "robots", "headers", "x402"].map((k) =>
+        [`/check/${k}`, { url: "https://example.com" }, "2000", "?url=https%3A%2F%2Fexample.com"]),
+      ["/check/agent-ready", { url: "https://example.com" }, "4000", "?url=https%3A%2F%2Fexample.com"],
+      ["/check/trust-verdict", { url: "https://example.com" }, "5000", "?url=https%3A%2F%2Fexample.com"],
+      ["/check/prepay", { url: "https://example.com/paid" }, "5000", "?url=https%3A%2F%2Fexample.com%2Fpaid"],
+      ["/check/package-safety", { ecosystem: "npm", name: "express" }, "5000", "?ecosystem=npm&name=express"],
+      ["/generate/llms", { url: "https://example.com" }, "5000", "?url=https%3A%2F%2Fexample.com"],
+    ];
+    const descLens = {};
+    for (const [path, body, amount, getq] of PAID11) {
+      const rp = await post(path, body);
+      assert.equal(rp.status, 402, `v11 POST ${path} unpaid 402`);
+      const tp = JSON.parse(Buffer.from(rp.headers.get("payment-required"), "base64").toString("utf8"));
+      const desc = tp.resource?.description || "";
+      descLens[path] = desc.length;
+      assert.ok(desc.length > 50 && desc.length < 500, `v11 ${path} description ${desc.length} chars <500 (CDP limit)`);
+      assert.ok(desc.includes("report_id+receipt"), `v11 ${path} description advertises report_id+receipt`);
+      assert.equal(String(tp.accepts?.[0]?.amount), amount, `v11 POST ${path} amount unchanged`);
+      assert.equal((tp.accepts?.[0]?.payTo || "").toLowerCase(), PAY_TO.toLowerCase(), `v11 POST ${path} payTo unchanged`);
+      const rg = await fetch(`http://localhost:${port}${path}${getq}`);
+      assert.equal(rg.status, 402, `v11 GET ${path}${getq} unpaid -> 402 probe, got ${rg.status}`);
+      const tg = JSON.parse(Buffer.from(rg.headers.get("payment-required"), "base64").toString("utf8"));
+      assert.equal(String(tg.accepts?.[0]?.amount), amount, `v11 GET ${path} amount = POST amount`);
+      assert.equal((tg.accepts?.[0]?.payTo || "").toLowerCase(), PAY_TO.toLowerCase(), `v11 GET ${path} payTo = POST payTo`);
+      assert.equal(tg.resource?.description, desc, `v11 GET ${path} description = POST description (<500)`);
+      assert.equal(rg.headers.get("cache-control"), "no-store", `v11 GET ${path} 402 never cached`);
+      assert.equal((await fetch(`http://localhost:${port}${path}`, { method: "HEAD" })).status, 402,
+        `v11 HEAD ${path} probe-only 402`);
+    }
+    ok(`${mode}: v11 all 11 routes 402 description<500 (max ${Math.max(...Object.values(descLens))} chars), GET ?url= unpaid 402 same amount/payTo/description as POST, no-store, HEAD probe 402`);
+    for (const [path, label] of [
+      ["/check/headers?url=ftp%3A%2F%2Fexample.com", "GET ftp url"],
+      ["/check/meta?url=http%3A%2F%2F127.0.0.1%2Fadmin", "GET private IP"],
+      ["/check/meta?url=https%3A%2F%2Fa.example&url=https%3A%2F%2Fb.example", "GET duplicate url param"],
+      ["/check/x402?url=https%3A%2F%2Fexample.com&method=DELETE", "GET method DELETE"],
+      ["/check/package-safety?ecosystem=gem&name=rails", "GET bad ecosystem"],
+      ["/check/package-safety?name=a&name=b", "GET duplicate name param"],
+    ]) {
+      const r = await fetch(`http://localhost:${port}${path}`);
+      assert.equal(r.status, 400, `v11 ${label}: present-but-invalid GET -> 400, got ${r.status}`);
+      const j = await r.json();
+      assertSchema(ErrorBody, j, `v11 ${label} structured error`);
+      assert.equal(j.code, "invalid_input", `v11 ${label} code`);
+      assert.ok(!("report_id" in j) && !("receipt" in j), `v11 ${label} error carries no report/receipt`);
+    }
+    const dummyGet = await fetch(`http://localhost:${port}/check/headers`,
+      { headers: { "payment-signature": "dummy-not-a-payment" } });
+    assert.equal(dummyGet.status, 400, "v11 payment header + GET missing url -> 400 before verify");
+    const dummyGetPkg = await fetch(`http://localhost:${port}/check/package-safety`,
+      { headers: { "x-payment": "dummy" } });
+    assert.equal(dummyGetPkg.status, 400, "v11 payment header + GET missing name -> 400 before verify");
+    assert.equal((await fetch(`http://localhost:${port}/check/meta`)).status, 402,
+      "v11 input-less GET unpaid still 402 discovery probe");
+    ok(`${mode}: v11 GET validation hybrid (invalid/duplicate=400 structured no receipt, payment-header missing input=400 pre-verify, input-less GET=402)`);
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const sampleExamples = [
+      [sample.audit_example, "audit", "POST /audit", "$0.01", "10000"],
+      ...["meta", "llms", "robots", "headers", "x402"].map((k) =>
+        [sample.check_examples[k], "result", `POST /check/${k}`, "$0.002", "2000"]),
+      [sample.agent_ready_example, "result", "POST /check/agent-ready", "$0.004", "4000"],
+      [sample.trust_verdict_example, "result", "POST /check/trust-verdict", "$0.005", "5000"],
+      [sample.prepay_example, "result", "POST /check/prepay", "$0.005", "5000"],
+      [sample.package_safety_example, "result", "POST /check/package-safety", "$0.005", "5000"],
+      [sample.generate_llms_example, "result", "POST /generate/llms", "$0.005", "5000"],
+    ];
+    for (const [ex, key, route, price, atomic] of sampleExamples) {
+      assert.ok(uuidRe.test(ex.report_id || ""), `v11 sample ${route} report_id uuid`);
+      assert.equal(ex[key].report_id, ex.report_id, `v11 sample ${route} nested report_id matches envelope`);
+      assertSchema(Receipt, ex.receipt, `v11 sample ${route} receipt vs Receipt schema`);
+      assert.equal(ex.receipt.report_id, ex.report_id, `v11 sample ${route} receipt.report_id`);
+      assert.equal(ex.receipt.route, route, `v11 sample ${route} receipt.route`);
+      assert.equal(ex.receipt.method, "POST", `v11 sample ${route} receipt.method`);
+      assert.equal(ex.receipt.price, price, `v11 sample ${route} receipt.price unchanged`);
+      assert.equal(ex.receipt.amountAtomic, atomic, `v11 sample ${route} receipt.amountAtomic`);
+      assert.equal(ex.receipt.currency, "USDC", `v11 sample ${route} receipt.currency`);
+      assert.equal(ex.receipt.payTo.toLowerCase(), PAY_TO.toLowerCase(), `v11 sample ${route} receipt.payTo`);
+      assert.equal(ex.receipt.networkId, mode === "mainnet" ? "eip155:8453" : "eip155:84532",
+        `v11 sample ${route} receipt.networkId`);
+      assert.equal(ex.receipt.serviceVersion, "0.7.0", `v11 sample ${route} receipt.serviceVersion`);
+      assert.equal(ex.receipt.sample, true, `v11 sample ${route} receipt labelled sample`);
+      assert.ok(!Number.isNaN(Date.parse(ex.receipt.issuedAt)), `v11 sample ${route} receipt.issuedAt`);
+      assert.ok(ex.receipt.input && typeof ex.receipt.input === "object", `v11 sample ${route} receipt.input`);
+      assert.ok(ex.receipt.note.includes("payment-response"), `v11 sample ${route} receipt honest settlement note`);
+      assert.ok(!("txHash" in ex.receipt) && !("transaction" in ex.receipt),
+        `v11 sample ${route} receipt claims no tx hash`);
+    }
+    assert.ok(sample.receipt_note?.includes("report_id"), "v11 sample receipt_note");
+    ok(`${mode}: v11 sample every example report_id (envelope+nested) + receipt (route/price/atomic/payTo/network/sample-labelled, no tx claim)`);
+    assert.ok(pricing.paid.every((x) => x.methods?.join(",") === "POST,GET" &&
+      x.curlGetUnpaidProbe?.includes("curl -i '") &&
+      (x.curlGetUnpaidProbe.includes("?url=") || x.curlGetUnpaidProbe.includes("?ecosystem="))),
+      "v11 pricing methods + GET curl per route");
+    assert.ok(qs.paidCurlUnpaidProbe.every((r) => r.curlGet && r.methods?.length === 2),
+      "v11 quickstart GET curl + methods per route");
+    assert.ok(qs.paidRetryShapeGet?.includes("?url="), "v11 quickstart GET retry shape");
+    assert.ok(qs.steps.join(" ").includes("report_id + receipt"), "v11 quickstart receipt step");
+    for (const [path] of PAID11) {
+      const get = openapi.paths[path]?.get, postOp = openapi.paths[path]?.post;
+      assert.ok(get, `v11 openapi GET ${path} documented`);
+      assert.equal(get["x-payment-info"].price.amount, postOp["x-payment-info"].price.amount,
+        `v11 openapi GET ${path} price = POST price`);
+      assert.ok(get.operationId.endsWith("_get"), `v11 openapi GET ${path} operationId`);
+      const reqParam = path === "/check/package-safety" ? "name" : "url";
+      assert.ok(get.parameters.some((q) => q.name === reqParam && q.in === "query" && q.required),
+        `v11 openapi GET ${path} required ?${reqParam}= query param`);
+      assert.ok(get.summary.includes("GET form"), `v11 openapi GET ${path} summary`);
+    }
+    assert.ok(openapi.components.schemas.Receipt, "v11 openapi Receipt component");
+    assert.ok(homeJson.paid_get?.includes("report_id"), "v11 homepage JSON paid_get + receipt");
+    assert.ok(pricing.limits.some((l) => l.includes("report_id") && l.includes("receipt")),
+      "v11 limits receipt honesty");
+    ok(`${mode}: v11 pricing/quickstart/OpenAPI/homepage GET-form + receipt surfaces, GET price = POST price every route`);
     return terms;
   } finally {
     srv.kill("SIGTERM");
