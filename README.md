@@ -7,15 +7,34 @@ per call in USDC on Base via the x402 protocol (HTTP 402). Money lands directly
 in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 
 - **Live now (v14, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
-  — 11 paid routes, version 0.10.0 live. **This folder is v15,
-  staged, NOT deployed** — parent deploys (deploy v15's 5 files, it
-  is a superset of v14). No new paid route/price/payTo change in
-  v9–v15. **v15 (service version 0.11.0) gap fix:** free
+  — 11 paid routes, version 0.10.0 live. **This folder is v16,
+  staged, NOT deployed** — parent deploys (deploy v16's 5 files, it
+  is a superset of v15). No new paid route/price/payTo change in
+  v9–v16. **v16 (service version 0.12.0) gap fixes:** (1) company
+  website is live — `company.website` =
+  https://profound-kashata-dfe154.netlify.app/ on `/sponsor`, `/`,
+  `/status`, `/pricing`, `/quickstart`, homepage HTML link + JSON-LD
+  provider and `/llms.txt` (was `website:null` deployment-pending in
+  v15; still a trading name, not yet a registered company, dedicated
+  domain pending); (2) /audit + /check/meta gain `indexability`
+  depth — meta robots + `X-Robots-Tag` (incl. bot-prefixed rules
+  like `googlebot: noindex`) parsed from the same static HTML +
+  already-fetched headers, no extra fetch, check count/score formula
+  unchanged (noindex is often intentional): verdict
+  `indexable_by_meta`/`noindex`/`bot_specific_noindex`,
+  nofollow/conflicting/duplicate directives flagged
+  verify-intentional, issues+fixes folded into audit `quickFixes` +
+  Markdown. A high-scoring page carrying `noindex` was previously
+  reported with no warning. robots.txt crawl blocking (separate
+  check), JS-injected meta and canonical-target indexability are
+  `notChecked`, never claimed. Paid descriptions (<500 chars)/
+  prices/payTo/11 routes unchanged. **v15 (service version 0.11.0)
+  gap fix:** free
   `GET /sponsor` — Someta Visual company/sponsor surface (founder
   Neyoo, operator Gabbar AI agent disclosed, motto "We accept all
   the work and respect everyone."), honest status (trading name,
   not yet a registered company; public company website deployment
-  pending, `website:null`, this live API is the public proof),
+  pending at v15, `website:null` then — live since v16, see above),
   voluntary USDC tip wallet = existing payTo on Base, terms stated
   plainly: no equity/token/revenue share/perk promised,
   sponsorship does not buy an audit result/score/ranking/listing,

@@ -9,7 +9,7 @@ import http from "node:http";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
   PackageResult, GenerateResult, ErrorBody, Receipt, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
 import assert from "node:assert";
-import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, analyzeDomainAuth, checkDomainAuth, analyzeSitemap, analyzeSecurityTxt, analyzeCanonicalHreflang, analyzeStructuredData, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, analyzeStaticContrast, contrastRatio, parseCssColor, extractTlsChain, LOOKALIKE_BRANDS, LOOKALIKE_BRAND_COUNT, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety, scoringEvidence, gradeFor } from "./audit.mjs";
+import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, analyzeDomainAuth, checkDomainAuth, analyzeSitemap, analyzeSecurityTxt, analyzeCanonicalHreflang, analyzeStructuredData, analyzeIndexability, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, analyzeStaticContrast, contrastRatio, parseCssColor, extractTlsChain, LOOKALIKE_BRANDS, LOOKALIKE_BRAND_COUNT, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety, scoringEvidence, gradeFor } from "./audit.mjs";
 
 const PAY_TO = "0x18422236484b899438833c60aE719E6C0E14Dd50";
 let n = 0;
@@ -436,6 +436,27 @@ const metaEmptyLd = analyzeMeta(`<html lang="en"><head><title>A Very Good Websit
 assert.equal(metaEmptyLd.checks.find((c) => c.id === "json_ld").pass, false, "meta {} JSON-LD fails json_ld (false pass closed)");
 assert.equal(good.structuredData.types[0], "WebSite", "analyzeHtml carries structuredData, score unchanged");
 ok("v14 JSON-LD: graph types+schema.org clean, {}/broken/empty flagged never pass, absent precise, non-schema verify");
+// v16 indexability: noindex/none/nofollow, bot-specific, X-Robots-Tag, conflicts
+const ixNone = analyzeIndexability(`<html><head><title>x</title></head></html>`);
+assert.equal(ixNone.verdict, "indexable_by_meta"); assert.equal(ixNone.present, false); assert.equal(ixNone.issues.length, 0);
+const ixNo = analyzeIndexability(`<meta content="noindex, nofollow" name="robots">`);
+assert.equal(ixNo.verdict, "noindex"); assert.equal(ixNo.indexableByMeta, false); assert.equal(ixNo.nofollow, true);
+assert.ok(ixNo.issues[0].includes("verify intentional") && ixNo.fixes.length >= 1);
+assert.ok(ixNo.notChecked.some((x) => x.includes("robots.txt crawl")), "robots.txt honestly notChecked here");
+const ixBot = analyzeIndexability(`<meta name="googlebot" content="none">`);
+assert.equal(ixBot.verdict, "bot_specific_noindex"); assert.equal(ixBot.indexableByMeta, true);
+const ixHdr = analyzeIndexability(`<html></html>`, { "x-robots-tag": "noindex" });
+assert.equal(ixHdr.verdict, "noindex", "X-Robots-Tag noindex caught");
+const ixHdrBot = analyzeIndexability(`<html></html>`, { "x-robots-tag": "googlebot: noindex, nofollow" });
+assert.equal(ixHdrBot.verdict, "bot_specific_noindex", "bot-prefixed X-Robots-Tag parsed");
+assert.equal(ixHdrBot.botSpecific[0].bot, "googlebot");
+const ixConflict = analyzeIndexability(`<meta name="robots" content="index, noindex"><meta name="robots" content="follow">`);
+assert.ok(ixConflict.issues.some((i) => i.includes("conflicting")) && ixConflict.issues.some((i) => i.includes('2 meta name="robots"')));
+const metaNoindex = analyzeMeta(`<html lang="en"><head><title>A Very Good Website Title Here</title><meta name="robots" content="noindex"></head><body><h1>Hi</h1></body></html>`, "https://example.com/", 200);
+assert.equal(metaNoindex.indexability.verdict, "noindex", "meta carries indexability");
+assert.equal(good.indexability.verdict, "indexable_by_meta", "analyzeHtml carries indexability, score unchanged");
+assert.ok(good.markdown.includes("Indexability: indexable_by_meta"), "audit markdown indexability line");
+ok("v16 indexability: absent ok, noindex/none/bot/X-Robots-Tag/conflict/duplicate flagged verify-intentional, score unchanged");
 
 // WCAG static: good/bad fixtures, placeholder is not a label, empty alt ok
 assert.equal(good.accessibility.passed, "6/6"); assert.equal(good.accessibility.score, 100);
@@ -655,7 +676,7 @@ assertSchema(GenerateResult, { generate: "llms.txt", url: "https://example.com/"
 const fixtureReceipt = { report_id: "11111111-1111-4111-8111-111111111111",
   route: "POST /check/meta", method: "POST", price: "$0.002", priceUsdc: "0.002",
   amountAtomic: "2000", currency: "USDC", network: "Base mainnet", networkId: "eip155:8453",
-  payTo: PAY_TO, serviceVersion: "0.11.0", issuedAt: "2026-12-31T00:00:00.000Z",
+  payTo: PAY_TO, serviceVersion: "0.12.0", issuedAt: "2026-12-31T00:00:00.000Z",
   requestId: "fixture", input: { url: "https://example.com" }, sample: true,
   note: "Report reference; settlement proof is the x402 payment-response header." };
 assertSchema(Receipt, fixtureReceipt, "Receipt fixture");
@@ -948,7 +969,7 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
-    assert.equal(sample.version, "0.11.0", "sample version 0.11.0");
+    assert.equal(sample.version, "0.12.0", "sample version 0.12.0");
     assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
       "sample contrastStatic not rendered");
     assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
@@ -978,7 +999,7 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.11.0", "openapi version");
+    assert.equal(openapi.info.version, "0.12.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
@@ -1094,7 +1115,7 @@ async function challenge(mode, port) {
     assert.equal(st.status, 200, "status 200");
     assert.equal(st.headers.get("cache-control"), "no-store", "status never cached");
     const stJson = await st.json();
-    assert.equal(stJson.version, "0.11.0", "status version");
+    assert.equal(stJson.version, "0.12.0", "status version");
     assert.equal(stJson.paidRoutes, 11, "status paidRoutes 11 (no new paid route)");
     assert.equal(stJson.payTo.toLowerCase(), PAY_TO.toLowerCase(), "status payTo unchanged");
     assert.ok(Number.isInteger(stJson.uptimeSeconds) && stJson.uptimeSeconds >= 0, "status process uptime");
@@ -1121,25 +1142,26 @@ async function challenge(mode, port) {
     const sp = await fetch(`http://localhost:${port}/sponsor`);
     assert.equal(sp.status, 200, "sponsor free 200 (never 402)");
     const spJson = await sp.json();
-    assert.equal(spJson.version, "0.11.0", "sponsor version");
+    assert.equal(spJson.version, "0.12.0", "sponsor version");
     assert.equal(spJson.free, true, "sponsor endpoint free");
     assert.equal(spJson.company.name, "Someta Visual", "sponsor company name");
     assert.equal(spJson.company.founder, "Neyoo", "sponsor founder");
     assert.ok(spJson.company.registrationStatus.includes("not yet a registered company"), "sponsor honest company status");
-    assert.equal(spJson.company.website, null, "sponsor no fake company website URL");
-    assert.ok(spJson.company.websiteStatus.includes("deployment pending"), "sponsor website pending honest");
+    assert.equal(spJson.company.website, "https://profound-kashata-dfe154.netlify.app/", "v16 sponsor company website live URL");
+    assert.ok(spJson.company.websiteStatus.includes("live on Netlify"), "sponsor website live honest, dedicated domain pending");
     assert.equal(spJson.sponsor.wallet.toLowerCase(), PAY_TO.toLowerCase(), "sponsor wallet = existing payTo");
     assert.equal(spJson.sponsor.currency, "USDC", "sponsor currency USDC");
     assert.ok(spJson.sponsor.terms.join(" ").includes("No equity, token"), "sponsor no equity/token promise");
     assert.ok(spJson.sponsor.terms.join(" ").includes("does not buy an audit result"), "sponsor does not buy result/ranking");
     assert.equal(spJson.paidRoutes, 11, "sponsor paidRoutes still 11 (no new paid route)");
     assert.ok(pricing.free.includes("GET /sponsor") && pricing.sponsor.endsWith("/sponsor") &&
-      pricing.company.name === "Someta Visual", "pricing sponsor/company pointer");
+      pricing.company.name === "Someta Visual" && pricing.company.website === "https://profound-kashata-dfe154.netlify.app/", "pricing sponsor/company pointer + website");
     assert.ok(stJson.sponsor.endsWith("/sponsor") && qs.sponsor.endsWith("/sponsor"), "status/quickstart sponsor pointer");
     assert.ok(openapi.paths["/sponsor"]?.get, "openapi documents /sponsor");
-    assert.ok(llmsText.includes("/sponsor") && llmsText.includes("Someta Visual"), "llms sponsor/company line");
-    assert.ok(homeHtml.includes('href="/sponsor"') && homeHtml.includes("Someta Visual"), "homepage sponsor/company link");
-    ok(`${mode}: v15 free /sponsor Someta Visual (honest trading-name status, wallet=payTo, no equity/token/result promised, discoverable)`);
+    assert.ok(llmsText.includes("/sponsor") && llmsText.includes("Someta Visual") && llmsText.includes("https://profound-kashata-dfe154.netlify.app/"), "llms sponsor/company+website line");
+    assert.ok(homeHtml.includes('href="/sponsor"') && homeHtml.includes('href="https://profound-kashata-dfe154.netlify.app/"'), "homepage sponsor/company website link");
+    assert.ok(homeHtml.includes('"url":"https://profound-kashata-dfe154.netlify.app/"'), "homepage JSON-LD provider url = company website");
+    ok(`${mode}: v15/v16 free /sponsor Someta Visual (website live, honest trading-name status, wallet=payTo, no equity/token/result promised, discoverable)`);
     // cache: static discovery cacheable + ETag revalidation; 402/errors no-store; Vary on /
     const pr1 = await fetch(`http://localhost:${port}/pricing`);
     assert.ok((pr1.headers.get("cache-control") || "").includes("stale-while-revalidate=60"), "pricing SWR cache");
@@ -1162,7 +1184,7 @@ async function challenge(mode, port) {
     const healthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(healthRes.headers.get("cache-control"), "no-store", "health never cached");
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.version, "0.11.0", "health version 0.11.0");
+    assert.equal(healthJson.version, "0.12.0", "health version 0.12.0");
     assert.ok(Number.isInteger(healthJson.uptimeSeconds), "health uptimeSeconds");
     ok(`${mode}: v10 cache policy (SWR+ETag 304 discovery, no-store health/status/402, Vary Accept) + rate-limit headers`);
     // OpenAPI examples + free paths + sample scoring shapes
@@ -1274,7 +1296,7 @@ async function challenge(mode, port) {
       assert.equal(ex.receipt.payTo.toLowerCase(), PAY_TO.toLowerCase(), `v11 sample ${route} receipt.payTo`);
       assert.equal(ex.receipt.networkId, mode === "mainnet" ? "eip155:8453" : "eip155:84532",
         `v11 sample ${route} receipt.networkId`);
-      assert.equal(ex.receipt.serviceVersion, "0.11.0", `v11 sample ${route} receipt.serviceVersion`);
+      assert.equal(ex.receipt.serviceVersion, "0.12.0", `v11 sample ${route} receipt.serviceVersion`);
       assert.equal(ex.receipt.sample, true, `v11 sample ${route} receipt labelled sample`);
       assert.ok(!Number.isNaN(Date.parse(ex.receipt.issuedAt)), `v11 sample ${route} receipt.issuedAt`);
       assert.ok(ex.receipt.input && typeof ex.receipt.input === "object", `v11 sample ${route} receipt.input`);
@@ -1340,7 +1362,9 @@ async function challenge(mode, port) {
     assert.deepEqual(sample.audit_example.audit.structuredData.types, ["WebSite", "Organization"], "v14 sample structuredData types");
     assert.equal(sample.check_examples.meta.result.structuredData.issues.length, 0, "v14 sample meta structuredData clean");
     assert.equal(sample.audit_example.audit.structuredData.validBlocks, 1, "v14 sample JSON-LD valid");
-    ok(`${mode}: v12 MCP discovery (manifest/tools/list, tools/call payment-required no free exec) + sample domainAuth/agentFileDetails/canonicalHreflang/structuredData`);
+    assert.equal(sample.audit_example.audit.indexability.verdict, "indexable_by_meta", "v16 sample indexability");
+    assert.equal(sample.check_examples.meta.result.indexability.issues.length, 0, "v16 sample meta indexability clean");
+    ok(`${mode}: v12 MCP discovery (manifest/tools/list, tools/call payment-required no free exec) + sample domainAuth/agentFileDetails/canonicalHreflang/structuredData/indexability`);
     return terms;
   } finally {
     srv.kill("SIGTERM");

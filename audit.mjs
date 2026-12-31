@@ -479,6 +479,70 @@ export function analyzeStructuredData(html) {
       "per-type required-property completeness (types reported, not validated against schema.org)"] };
 }
 
+
+// --- Meta-robots / X-Robots-Tag indexability (v16) ---
+// A page could score high on every SEO/meta check while carrying
+// <meta name="robots" content="noindex"> (or an X-Robots-Tag: noindex
+// header) and be invisible to search — previously never reported.
+// Same static HTML + already-fetched headers, no extra fetch, check
+// count/score formula unchanged (noindex is often intentional, so it
+// is surfaced as evidence + fix, not auto-failed). robots.txt crawl
+// blocking is the separate /check/robots route; JS-injected meta and
+// canonical-target indexability are notChecked, never claimed.
+export function analyzeIndexability(html, headers = {}) {
+  const tags = [...String(html).matchAll(/<meta\b[^>]*>/gi)].map((m) => m[0])
+    .map((t) => ({ name: (attrOf(t, "name") || "").toLowerCase().trim(),
+      content: (attrOf(t, "content") || "").trim() }))
+    .filter((t) => ["robots", "googlebot", "bingbot"].includes(t.name));
+  const parse = (content) => content.toLowerCase().split(",")
+    .map((d) => d.trim()).filter(Boolean).slice(0, 20);
+  const metaRobots = tags.slice(0, 10).map((t) => ({ name: t.name,
+    content: t.content.slice(0, 200), directives: parse(t.content) }));
+  const xRobotsTagRaw = headers?.["x-robots-tag"] ?? headers?.["X-Robots-Tag"] ?? null;
+  // X-Robots-Tag may carry bot-prefixed rules: "googlebot: noindex, nofollow"
+  const headerGeneric = [], headerBot = [];
+  if (xRobotsTagRaw) for (const entry of parse(String(xRobotsTagRaw))) {
+    const m = entry.match(/^([a-z][a-z0-9_-]*):\s*(.+)$/);
+    if (m && !["unavailable_after", "max-snippet", "max-image-preview", "max-video-preview"].includes(m[1]))
+      headerBot.push({ bot: m[1], directives: [m[2].trim()],
+        noindex: ["noindex", "none"].includes(m[2].trim()) });
+    else headerGeneric.push(entry);
+  }
+  const xRobotsTag = xRobotsTagRaw ? { content: String(xRobotsTagRaw).slice(0, 200),
+    directives: [...headerGeneric, ...headerBot.flatMap((b) => b.directives)] } : null;
+  const generic = [...metaRobots.filter((t) => t.name === "robots").flatMap((t) => t.directives),
+    ...headerGeneric];
+  const botSpecific = [...metaRobots.filter((t) => t.name !== "robots")
+    .map((t) => ({ bot: t.name, directives: t.directives,
+      noindex: t.directives.includes("noindex") || t.directives.includes("none") })),
+    ...headerBot];
+  const noindex = generic.includes("noindex") || generic.includes("none");
+  const nofollow = generic.includes("nofollow") || generic.includes("none");
+  const issues = [], fixes = [];
+  if (noindex) { issues.push("noindex directive present (meta robots and/or X-Robots-Tag) — search engines should not index this page; verify intentional");
+    fixes.push('If this page should rank, remove "noindex"/"none" from the meta robots tag and any X-Robots-Tag response header; keep it only for intentionally private/thin pages.'); }
+  if (nofollow && !noindex) { issues.push("nofollow directive present — crawlers should not follow links on this page; verify intentional");
+    fixes.push('Remove "nofollow" from meta robots / X-Robots-Tag unless link-following must be blocked.'); }
+  for (const b of botSpecific) if (b.noindex && !noindex) {
+    issues.push(`${b.bot}-specific noindex — page is excluded for ${b.bot} only; verify intentional`);
+    fixes.push(`Remove the ${b.bot} meta noindex if this page should index in that engine.`); }
+  if ((generic.includes("index") && noindex) || (generic.includes("follow") && nofollow)) {
+    issues.push("conflicting robots directives (index/noindex or follow/nofollow together) — the most restrictive wins");
+    fixes.push("Keep one consistent robots directive set; remove the conflicting index/follow tokens."); }
+  const dupes = metaRobots.filter((t) => t.name === "robots").length;
+  if (dupes > 1) { issues.push(`${dupes} meta name="robots" tags — directives combine, most restrictive wins`);
+    fixes.push('Keep exactly one <meta name="robots"> tag per page.'); }
+  return { present: metaRobots.length > 0 || Boolean(xRobotsTag),
+    verdict: noindex ? "noindex" : (botSpecific.some((b) => b.noindex) ? "bot_specific_noindex" : "indexable_by_meta"),
+    indexableByMeta: !noindex, noindex, nofollow,
+    directives: [...new Set(generic)], metaRobots, xRobotsTag, botSpecific,
+    issues, fixes,
+    notChecked: ["robots.txt crawl blocking (separate /check/robots check)",
+      "JS-injected meta robots (static HTML only)",
+      "canonical target indexability (target page not fetched)",
+      "search-engine index status (no Search Console/Bing data)"] };
+}
+
 export function analyzeHtml(html, finalUrl, status, ms, headers) {
   const get = (re) => (html.match(re)?.[1] ?? "").trim();
   const title = get(/<title[^>]*>([^<]*)<\/title>/i);
@@ -506,6 +570,7 @@ export function analyzeHtml(html, finalUrl, status, ms, headers) {
   const canonical=canonicalHreflang.canonical.present;
   const og=/property=["']og:(title|image)["']/i.test(html);
   const structuredData=analyzeStructuredData(html);
+  const indexability=analyzeIndexability(html, headers);
   const jsonld=structuredData.validBlocks>0&&structuredData.types.length>0;
   const h2s=[...html.matchAll(/<h2[\s>]/gi)].length;
   const links=[...html.matchAll(/<a\b[^>]*href=/gi)].length;
@@ -526,12 +591,12 @@ export function analyzeHtml(html, finalUrl, status, ms, headers) {
   const passed = checks.filter((c) => c.pass).length;
   return {
     url: finalUrl, status, fetchMs: ms, htmlBytes: Buffer.byteLength(html),
-    title, accessibility: a11y, canonicalHreflang, structuredData, score: Math.round((passed / checks.length) * 100),
+    title, accessibility: a11y, canonicalHreflang, structuredData, indexability, score: Math.round((passed / checks.length) * 100),
     passed: `${passed}/${checks.length}`, checks, scoring: scoringEvidence(checks),
     fixes: checks.filter((c) => !c.pass).map((c) => c.id),
     fixDetails: fixDetailsFor(checks),
     quickFixes: fixDetailsFor(checks).map((f) => ({ fix: f.fix, id: f.id })),
-    markdown: `# Website audit: ${finalUrl}\n\nScore ${Math.round((passed / checks.length) * 100)}/100 (${passed}/${checks.length} checks passed).\n\n## Accessibility (WCAG static subset ${a11y.score}/100)\n${a11y.checks.map((c) => `- ${c.pass ? "PASS" : "FAIL"} ${c.id} (${c.wcag}): ${c.detail}`).join("\n")}\nStatic contrast estimate (declared CSS colours only, NOT rendered): ${a11y.contrastStatic.pairsChecked ? `${a11y.contrastStatic.pairsChecked} pair(s), ${a11y.contrastStatic.failingAaNormal} below AA normal 4.5:1, worst ${a11y.contrastStatic.worstRatio}:1` : "no static pairs found — contrast unknown, not a pass"}.\n\nNot checked (needs rendered page): ${a11y.notChecked.join("; ")}.\n\n## Fixes\n${fixDetailsFor(checks).map((f) => `- ${f.fix}`).join("\n") || "- None"}\n`,
+    markdown: `# Website audit: ${finalUrl}\n\nScore ${Math.round((passed / checks.length) * 100)}/100 (${passed}/${checks.length} checks passed).\n\n## Accessibility (WCAG static subset ${a11y.score}/100)\n${a11y.checks.map((c) => `- ${c.pass ? "PASS" : "FAIL"} ${c.id} (${c.wcag}): ${c.detail}`).join("\n")}\nStatic contrast estimate (declared CSS colours only, NOT rendered): ${a11y.contrastStatic.pairsChecked ? `${a11y.contrastStatic.pairsChecked} pair(s), ${a11y.contrastStatic.failingAaNormal} below AA normal 4.5:1, worst ${a11y.contrastStatic.worstRatio}:1` : "no static pairs found — contrast unknown, not a pass"}.\n\nNot checked (needs rendered page): ${a11y.notChecked.join("; ")}.\nIndexability: ${indexability.verdict}${indexability.issues.length ? ` — ${indexability.issues.join("; ")}` : " (no noindex/nofollow meta or X-Robots-Tag seen)"}.\n\n## Fixes\n${[...fixDetailsFor(checks).map((f) => f.fix), ...indexability.fixes].map((f) => `- ${f}`).join("\n") || "- None"}\n`,
   };
 }
 
@@ -660,8 +725,9 @@ export async function auditUrl(raw) {
     ...(agentFileDetails.sitemap.present ? agentFileDetails.sitemap.fixes.map((fx)=>({id:"sitemap_depth",fix:fx,evidence:agentFileDetails.sitemap.issues.join("; ")})) : []),
     ...(agentFileDetails.securityTxt.present ? agentFileDetails.securityTxt.fixes.map((fx)=>({id:"security_txt_depth",fix:fx,evidence:agentFileDetails.securityTxt.issues.join("; ")})) : []),
     ...page.canonicalHreflang.fixes.filter((fx)=>!page.fixDetails.some((d)=>d.fix===fx)).map((fx)=>({id:"canonical_hreflang",fix:fx,evidence:page.canonicalHreflang.issues.join("; ")})),
-    ...page.structuredData.fixes.filter((fx)=>!page.fixDetails.some((d)=>d.fix===fx)).map((fx)=>({id:"structured_data",fix:fx,evidence:page.structuredData.issues.join("; ")}))];
-  const markdown=`# Website audit: ${f.finalUrl}\n\nScore ${score}/100 (grade ${grade}) — page ${page.score}, headers ${headers.score} (${headers.grade}), agent files ${agentFileScore}.\nCanonical: ${page.canonicalHreflang.canonical.resolvedUrl || "missing"} (self-referencing=${page.canonicalHreflang.canonical.selfReferencing}); hreflang: ${page.canonicalHreflang.hreflang.count} alternate(s), x-default=${page.canonicalHreflang.hreflang.xDefault}. Issues: ${page.canonicalHreflang.issues.join("; ") || "none"}.\nJSON-LD: ${page.structuredData.validBlocks}/${page.structuredData.blockCount} block(s) valid, types=${page.structuredData.types.join(",") || "none"}. Issues: ${page.structuredData.issues.join("; ") || "none"}.\n\n## Quick fixes\n${quickFixes.slice(0,12).map(q=>`- ${q.fix}`).join("\n")||"- None"}\n`;
+    ...page.structuredData.fixes.filter((fx)=>!page.fixDetails.some((d)=>d.fix===fx)).map((fx)=>({id:"structured_data",fix:fx,evidence:page.structuredData.issues.join("; ")})),
+    ...page.indexability.fixes.map((fx)=>({id:"indexability",fix:fx,evidence:page.indexability.issues.join("; ")}))];
+  const markdown=`# Website audit: ${f.finalUrl}\n\nScore ${score}/100 (grade ${grade}) — page ${page.score}, headers ${headers.score} (${headers.grade}), agent files ${agentFileScore}.\nCanonical: ${page.canonicalHreflang.canonical.resolvedUrl || "missing"} (self-referencing=${page.canonicalHreflang.canonical.selfReferencing}); hreflang: ${page.canonicalHreflang.hreflang.count} alternate(s), x-default=${page.canonicalHreflang.hreflang.xDefault}. Issues: ${page.canonicalHreflang.issues.join("; ") || "none"}.\nJSON-LD: ${page.structuredData.validBlocks}/${page.structuredData.blockCount} block(s) valid, types=${page.structuredData.types.join(",") || "none"}. Issues: ${page.structuredData.issues.join("; ") || "none"}.\nIndexability: ${page.indexability.verdict}. Issues: ${page.indexability.issues.join("; ") || "none"}.\n\n## Quick fixes\n${quickFixes.slice(0,12).map(q=>`- ${q.fix}`).join("\n")||"- None"}\n`;
   return { ...page, score, grade, pageScore:page.score, headers, agentFiles, agentFileDetails, agentFileScore,
     scoring: weightedScoring("weighted composite: round(pageScore*0.6 + headersScore*0.25 + agentFileScore*0.15); pageScore/headersScore are equal-weight check scores (see page.scoring/headers.scoring), agentFileScore = round(presentAgentFiles/7*100)",
       { pageScore: page.score, pageWeight: 0.6, headersScore: headers.score, headersWeight: 0.25,
@@ -673,8 +739,8 @@ export async function auditUrl(raw) {
 
 // --- Cheap single checks ($0.002 routes) ---
 
-export function analyzeMeta(html, finalUrl, status) {
-  const base = analyzeHtml(html, finalUrl, status, 0, {});
+export function analyzeMeta(html, finalUrl, status, headers = {}) {
+  const base = analyzeHtml(html, finalUrl, status, 0, headers);
   const og = (prop) => new RegExp(`<meta[^>]+property=["']og:${prop}["'][^>]+content=["'][^"']+["']`, "i").test(html) ||
     new RegExp(`<meta[^>]+content=["'][^"']+["'][^>]+property=["']og:${prop}["']`, "i").test(html);
   const checks = [
@@ -686,7 +752,7 @@ export function analyzeMeta(html, finalUrl, status) {
     { id: "html_lang", pass: /<html[^>]+lang=["'][a-z-]+["']/i.test(html), detail: html.match(/<html[^>]+lang=["']([a-z-]+)["']/i)?.[1] || "missing lang attribute" },
   ];
   const passed = checks.filter((c) => c.pass).length;
-  return { check: "meta", url: finalUrl, status, title: base.title, canonicalHreflang: base.canonicalHreflang, structuredData: base.structuredData,
+  return { check: "meta", url: finalUrl, status, title: base.title, canonicalHreflang: base.canonicalHreflang, structuredData: base.structuredData, indexability: base.indexability,
     score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
     checks, scoring: scoringEvidence(checks),
     fixes: checks.filter((c) => !c.pass).map((c) => c.id), fixDetails: fixDetailsFor(checks) };
@@ -896,7 +962,7 @@ export async function checkUrl(kind, raw, opts = {}) {
   if (kind === "headers") { const f=await fetchCapped(u); return analyzeHeaders(f.headers,f.finalUrl,f.status); }
   if (kind === "meta") {
     const f = await fetchCapped(u);
-    return analyzeMeta(f.text, f.finalUrl, f.status);
+    return analyzeMeta(f.text, f.finalUrl, f.status, f.headers);
   }
   const file = kind === "llms" ? "/llms.txt" : "/robots.txt";
   const target = await assertPublicUrl(new URL(file, u.origin).href);
