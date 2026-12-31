@@ -145,8 +145,25 @@ export function analyzeRobots(text, status, finalUrl) {
     checks, fixes: checks.filter((c) => !c.pass).map((c) => c.id) };
 }
 
+export function analyzeHeaders(headers, finalUrl, status) {
+  const h=(k)=>headers[k]||"";
+  const checks=[
+    {id:"https",pass:finalUrl.startsWith("https://"),detail:finalUrl.split("/")[0],fix:"Serve over HTTPS"},
+    {id:"hsts",pass:/max-age=\d+/.test(h("strict-transport-security")),detail:h("strict-transport-security")||"missing",fix:"Strict-Transport-Security: max-age=31536000; includeSubDomains"},
+    {id:"csp",pass:Boolean(h("content-security-policy")),detail:h("content-security-policy")?"present":"missing",fix:"Content-Security-Policy: default-src 'self'"},
+    {id:"x_content_type_options",pass:h("x-content-type-options").toLowerCase()==="nosniff",detail:h("x-content-type-options")||"missing",fix:"X-Content-Type-Options: nosniff"},
+    {id:"frame_protection",pass:Boolean(h("x-frame-options"))||/frame-ancestors/.test(h("content-security-policy")),detail:h("x-frame-options")||"missing",fix:"X-Frame-Options: SAMEORIGIN"},
+    {id:"referrer_policy",pass:Boolean(h("referrer-policy")),detail:h("referrer-policy")||"missing",fix:"Referrer-Policy: strict-origin-when-cross-origin"},
+    {id:"permissions_policy",pass:Boolean(h("permissions-policy")),detail:h("permissions-policy")?"present":"missing",fix:"Permissions-Policy: camera=(), microphone=(), geolocation=()"},
+    {id:"cors_not_wildcard",pass:h("access-control-allow-origin")!=="*",detail:h("access-control-allow-origin")||"no CORS header",fix:"Restrict Access-Control-Allow-Origin to trusted origins"},
+  ];
+  const passed=checks.filter(c=>c.pass).length, score=Math.round(passed/checks.length*100);
+  const grade=score>=90?"A":score>=75?"B":score>=60?"C":score>=40?"D":"F";
+  return {check:"headers",url:finalUrl,status,score,grade,passed:`${passed}/${checks.length}`,checks,fixes:checks.filter(c=>!c.pass).map(c=>c.fix)};
+}
 export async function checkUrl(kind, raw) {
   const u = await assertPublicUrl(raw);
+  if (kind === "headers") { const f=await fetchCapped(u); return analyzeHeaders(f.headers,f.finalUrl,f.status); }
   if (kind === "meta") {
     const f = await fetchCapped(u);
     return analyzeMeta(f.text, f.finalUrl, f.status);

@@ -11,7 +11,8 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 - **Cheap single checks ($0.002 USDC/call, added 31 Dec 2026, not yet deployed):**
   `POST /check/meta` (title/meta/OG/canonical/JSON-LD/viewport),
   `POST /check/llms` (valid `/llms.txt` for AI agents),
-  `POST /check/robots` (AI-crawler access in `/robots.txt` + sitemap).
+  `POST /check/robots` (AI-crawler access in `/robots.txt` + sitemap),
+  `POST /check/headers` (HTTP security headers grade A-F + paste-ready fixes; demand: security graders $0.001-$0.02, 20 payers on agent-tools.cloud grader).
   Same JSON body, bazaar discovery declared, GET/HEAD probes return 402.
   Local proof: `node test.mjs` ALL 16 PASS. Parent: push server.mjs/audit.mjs/
   test.mjs/README.md to repo + Railway "Deploy latest commit", then re-verify

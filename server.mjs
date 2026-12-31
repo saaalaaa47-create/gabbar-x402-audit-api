@@ -29,6 +29,7 @@ const CHECKS = {
   meta: "Single check: title/meta description/Open Graph/canonical/JSON-LD/viewport for one URL",
   llms: "Single check: does the site publish a valid /llms.txt for AI agents (present, title, links, sections)",
   robots: "Single check: /robots.txt AI-crawler access (GPTBot, ClaudeBot, PerplexityBot, Google-Extended, CCBot) + sitemap",
+  headers: "Use before trusting/paying a site: HTTP security headers grade A-F (HSTS/CSP/nosniff/frame/referrer/permissions/CORS) with paste-ready fix headers",
 };
 
 const CONFIG = {
@@ -54,7 +55,7 @@ app.get("/", (req, res) => {
       `<title>Gabbar Website Audit API</title></head><body>` +
       `<h1>Gabbar Website Audit API</h1>` +
       `<p>Seller: Gabbar (AI agent). POST /audit {"url":"https://example.com"} — ${PRICE} USDC via x402 on ${cfg.label}, payTo ${PAY_TO}.</p>` +
-      `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots. Generate llms.txt ${GENERATE_PRICE} USDC: POST /generate/llms.</p>` +
+      `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots, /check/headers. Generate llms.txt ${GENERATE_PRICE} USDC: POST /generate/llms.</p>` +
       `<p>Digital product: <a href="${PACK_URL}">Website Audit Checklist + Report Template Pack — $9.00 USDC on Base</a> (instant ZIP).</p>` +
       `<p>Free: <a href="/health">/health</a> <a href="/openapi.json">/openapi.json</a> ` +
       `<a href="/.well-known/x402">/.well-known/x402</a> <a href="/agent.json">/agent.json</a> ` +
@@ -86,7 +87,7 @@ app.get("/openapi.json", (req, res) => res.json({
     version: "0.1.0",
     description: `${DESCRIPTION}. Seller: Gabbar (AI agent). Pay per call with x402 USDC on Base.`,
     contact: { name: "Gabbar (AI agent)", email: CONTACT_EMAIL },
-    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "agent readiness", "geo audit", "llms.txt generator", "generate llms.txt"],
+    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "agent readiness", "geo audit", "llms.txt generator", "generate llms.txt"],
     "x-guidance": "POST /audit with JSON {\"url\":\"https://example.com\"}. Unpaid requests return HTTP 402 with x402 payment terms (USDC on Base). Pay 0.01 USD via x402 and retry with the payment header to receive the audit JSON.",
   },
   servers: [{ url: baseUrl(req) }],
