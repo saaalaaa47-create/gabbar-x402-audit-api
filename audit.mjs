@@ -337,3 +337,93 @@ export async function generateLlms(raw) {
     install: "Save llmsTxt as /llms.txt at site root (text/plain, UTF-8).",
     llmsTxt, generatedScore: analyzeLlms(llmsTxt, 200, `${u.origin}/llms.txt`).score };
 }
+
+// --- Pre-pay verdict bundle ($0.005): x402 terms + payTo on-chain activity ---
+// Demand: address-safety $0.005 (true402), wallet screen $0.003 (Nightshift),
+// BlockSec light screening $0.20. One call answers: should I pay this endpoint?
+const BASE_RPCS = ["https://mainnet.base.org","https://base.drpc.org","https://base-rpc.publicnode.com"];
+const USDC_BASE = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+async function rpc(method, params) {
+  for (const u of BASE_RPCS) {
+    try {
+      const r = await fetch(u, { method:"POST", signal: AbortSignal.timeout(6000),
+        headers:{"content-type":"application/json"},
+        body: JSON.stringify({jsonrpc:"2.0",id:1,method,params}) });
+      const j = await r.json();
+      if (j && j.result !== undefined) return j.result;
+    } catch { /* next rpc */ }
+  }
+  return null;
+}
+export function scorePrepay(x402, wallet) {
+  const reasons = [];
+  let score = x402.score * 0.6;
+  if (!x402.is402) reasons.push("endpoint did not return 402 terms");
+  if (wallet) {
+    if (wallet.txCount > 100) { score += 20; reasons.push(`payTo active: ${wallet.txCount} txs`); }
+    else if (wallet.txCount > 0) { score += 10; reasons.push(`payTo has ${wallet.txCount} txs`); }
+    else reasons.push("payTo has 0 outgoing txs (fresh or receive-only)");
+    if (wallet.usdc > 0) { score += 10; reasons.push(`payTo holds ${wallet.usdc} USDC`); }
+    if (wallet.isContract) { score += 5; reasons.push("payTo is a contract"); }
+    if (wallet.eth > 0) score += 5;
+  } else reasons.push("payTo on-chain lookup unavailable");
+  score = Math.min(100, Math.round(score));
+  const verdict = !x402.is402 ? "AVOID — not a verifiable x402 endpoint"
+    : score >= 75 ? "PAY — terms valid, payTo active on Base"
+    : score >= 50 ? "CAUTION — terms ok, payTo history thin; pay small first"
+    : "AVOID — terms/history too weak";
+  return { score, verdict, reasons };
+}
+export async function prepayUrl(raw, method = "POST") {
+  const x402 = await probeX402(raw, method);
+  let wallet = null;
+  const payTo = x402.terms?.payTo;
+  if (payTo && /^0x[0-9a-f]{40}$/i.test(payTo) && x402.terms.network === "eip155:8453") {
+    const pad = payTo.slice(2).toLowerCase().padStart(64, "0");
+    const [bal, nonce, code, usdcRaw] = await Promise.all([
+      rpc("eth_getBalance",[payTo,"latest"]),
+      rpc("eth_getTransactionCount",[payTo,"latest"]),
+      rpc("eth_getCode",[payTo,"latest"]),
+      rpc("eth_call",[{to:USDC_BASE,data:"0x70a08231"+pad},"latest"]),
+    ]);
+    if (bal !== null || nonce !== null) wallet = {
+      address: payTo, chain: "Base (eip155:8453)",
+      eth: bal ? Number(BigInt(bal)) / 1e18 : 0,
+      usdc: usdcRaw && usdcRaw !== "0x" ? Number(BigInt(usdcRaw)) / 1e6 : 0,
+      txCount: nonce ? Number(BigInt(nonce)) : 0,
+      isContract: Boolean(code && code !== "0x"),
+    };
+  }
+  const s = scorePrepay(x402, wallet);
+  return { check:"prepay", url: x402.url, priceUsd: x402.terms?.priceUsd ?? null,
+    ...s, terms: x402.terms, payToWallet: wallet,
+    x402Checks: x402.checks, warnings: x402.warnings,
+    note: "Unpaid probe only — no payment sent to target. Verdict is evidence, not a guarantee." };
+}
+
+// --- URL safety / trust verdict ($0.005 route, lane2 31 Dec 2026) ---
+// Demand: "check website is safe before paying" / "url safety check" top
+// Bazaar results $0.002-$0.01 with PAY/DON'T PAY verdict language; agent
+// readiness $0.0018-$0.02. Richer variant = agent-ready bundle + weighted
+// security headers + explicit trust verdict + reasons. No payment sent to
+// target, public URL only, SSRF guard inherited from agentReadyUrl.
+export function combineTrustVerdict(agentReady) {
+  const p = agentReady.parts;
+  const score = Math.round((p.headers.score * 2 + p.meta.score + p.llms.score + p.robots.score) / 5);
+  const grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : score >= 40 ? "D" : "F";
+  const verdict = score >= 75 ? "TRUST: safe to cite/pay with normal care"
+    : score >= 50 ? "CAUTION: verify manually before paying or citing"
+    : "DO_NOT_TRUST_YET: weak security/agent signals, do not pay yet";
+  const reasons = [
+    `security headers ${p.headers.score}/100 (grade ${p.headers.grade || "?"})`,
+    `meta/identity ${p.meta.score}/100`, `llms.txt ${p.llms.score}/100`,
+    `robots AI-crawler access ${p.robots.score}/100`,
+  ];
+  return { check: "trust-verdict", url: agentReady.url, score, grade, verdict,
+    payVerdict: score >= 75 ? "PAY_OK" : score >= 50 ? "VERIFY_FIRST" : "DO_NOT_PAY_YET",
+    reasons, parts: p, fixes: agentReady.fixes,
+    note: "Signal check only, not a guarantee of safety or legitimacy." };
+}
+export async function trustVerdictUrl(raw) {
+  return combineTrustVerdict(await agentReadyUrl(raw));
+}

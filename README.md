@@ -42,6 +42,14 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
   root, Railway Deploy latest commit, verify live POST /check/agent-ready
   unpaid -> 402 amount=4000, then true402 re-register + Entangle resubmit
   (expect tool_count 9, paid_count 8).
+- **NEW pre-pay verdict (31 Dec 2026 demand-rich round, staged):**
+  `POST /check/prepay {"url":"https://..."}` — **$0.005 USDC/call**, one call
+  probes target x402 402 terms + payTo wallet activity on Base (tx count,
+  USDC/ETH, contract) -> PAY/CAUTION/AVOID score+reasons, never pays target.
+  Demand: true402 address-safety $0.005, Nightshift wallet screen $0.003,
+  BlockSec light screening $0.20. ALL 45 TESTS PASS; live sample own /audit
+  score 85 PAY. Parent deploy staged 4 files, verify 402 amount=5000,
+  true402/Entangle resubmit (expect tool_count 10, paid_count 9).
 - **Digital product ($9.00 USDC on Base, instant ZIP):** Website Audit
   Checklist + Report Template Pack (72-check checklist MD+CSV, report template,
   labelled example, 8 client messages, 25 prompts, license) —
@@ -164,3 +172,36 @@ Parent steps:
   credits cost money — switch to CDP facilitator (needs CDP account/API key) or buy
   credits only from earned USDC, never Neyoo money.
 - Crypto income India: 30% VDA tax + 1% TDS on conversion; Neyoo decides conversion.
+
+## v3 (31 Dec 2026 lane2)
+- NEW POST /check/trust-verdict $0.005 — URL safety check before you pay:
+  trust verdict TRUST/CAUTION/DO_NOT_TRUST_YET + PAY_OK/VERIFY_FIRST/
+  DO_NOT_PAY_YET, headers weighted double, reasons+fixes. Signal only.
+- Exact-phrase-first descriptions all routes (website audit / security
+  headers check / agent readiness check / x402 endpoint check / url safety).
+- 9 paid routes total. ALL 45 TESTS PASS, no payment sent.
+- Deploy: upload 4 files GitHub root -> Railway Deploy -> verify
+  /check/trust-verdict 402 amount 5000, /sample, /pricing -> resubmit
+  true402 (tool_count 10) + Entangle (paid 9).
+
+## v4 SUPERSET (31 Dec 2026 merge review — staged, NOT deployed)
+Merge of deploy-staged (prepay) + deploy-staged-v3 (trust-verdict) +
+deploy-staged-v2 (sample/pricing), 3-way with v2 as ancestor.
+- 10 paid routes: /audit $0.01; /check/meta|llms|robots|headers|x402
+  $0.002; /check/agent-ready $0.004; /check/prepay $0.005
+  PAY/CAUTION/AVOID; /check/trust-verdict $0.005
+  TRUST/CAUTION/DO_NOT_TRUST_YET + PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET;
+  /generate/llms $0.005. Free: /health /sample /pricing /openapi.json
+  /agent.json /llms.txt /.well-known/x402(+service.json).
+- Demand keywords union (prepay/wallet-safety/address-safety + url
+  safety/website trust/vet x402 seller/ai visibility/pre-payment) in
+  OpenAPI x-keywords; capabilities union in true402 manifest.
+- Fixed v3 HSTS fix-string typo 31535000 -> 31536000.
+- ALL 48 TESTS PASS (testnet+mainnet 402 amount=5000 both new routes,
+  manifest/intents/endpoints/pricing = 10, tools = 11 incl health),
+  no payment sent, $0 spent.
+- Parent deploy: upload these 4 files to GitHub root -> Railway Deploy
+  latest -> verify /check/prepay + /check/trust-verdict 402 amount
+  5000, /sample, /pricing -> resubmit true402 (expect tool_count 11)
+  + Entangle (expect paid_count 10). Do NOT deploy v2/v3/prepay
+  staged separately — v4 supersedes all three.
