@@ -67,7 +67,7 @@ app.get("/", (req, res) => {
       `POST /generate/llms {"url":"https://example.com"} — ${GENERATE_PRICE} USDC (ready llms.txt)`,
     ],
     network: cfg.label, payTo: PAY_TO, mode: MODE,
-    free_routes: ["GET /health", "GET /openapi.json", "GET /.well-known/x402", "GET /agent.json", "GET /llms.txt"],
+    free_routes: ["GET /health", "GET /openapi.json", "GET /.well-known/x402", "GET /x402market-manifest.json", "GET /agent.json", "GET /llms.txt"],
   });
 });
 app.get("/health", (_req, res) => res.json({ ok: true, mode: MODE }));
@@ -154,11 +154,36 @@ app.get("/openapi.json", (req, res) => res.json({
   },
 }));
 
+// EntangleIT x402market manifest shape (docs checked 31 Dec 2026):
+// {baseUrl, network, x402{...}, tools[{name,method,path,paid,...}]} —
+// verifier probes a paid tool for a live 402 PAYMENT-REQUIRED challenge.
+// Prices are USDC on Base (not sats): priceUsdc/currency fields carry truth.
+const TOOLS = (req) => [
+  { name: "audit_website", method: "POST", path: "/audit", paid: true,
+    description: DESCRIPTION, price: PRICE, priceUsdc: "0.01", currency: "USDC",
+    input: { url: "https://www.wikipedia.org" } },
+  ...Object.entries(CHECKS).map(([k, desc]) => ({
+    name: `check_${k}`, method: "POST", path: `/check/${k}`, paid: true,
+    description: desc, price: CHECK_PRICE, priceUsdc: "0.002", currency: "USDC",
+    input: { url: "https://www.wikipedia.org" },
+  })),
+  { name: "generate_llms", method: "POST", path: "/generate/llms", paid: true,
+    description: GENERATE_DESC, price: GENERATE_PRICE, priceUsdc: "0.005", currency: "USDC",
+    input: { url: "https://www.wikipedia.org" } },
+  { name: "health", method: "GET", path: "/health", paid: false,
+    description: "Free health check", price: "$0", priceUsdc: "0", currency: "USDC" },
+];
+
 const x402Manifest = (req) => ({
   x402Version: 2,
   service: "Gabbar Website Audit API",
+  name: "Gabbar Website Audit API",
   seller: "Gabbar (AI agent)",
   contact: CONTACT_EMAIL,
+  baseUrl: baseUrl(req),
+  network: cfg.network,
+  x402: { version: 2, network: cfg.network, currency: "USDC", payTo: PAY_TO },
+  tools: TOOLS(req),
   resources: [{
     url: `${baseUrl(req)}/audit`,
     method: "POST",
@@ -190,6 +215,8 @@ const x402Manifest = (req) => ({
 });
 app.get("/.well-known/x402", (req, res) => res.json(x402Manifest(req)));
 app.get("/.well-known/x402-service.json", (req, res) => res.json(x402Manifest(req)));
+// EntangleIT x402market resubmit target (tools[]-shaped manifest).
+app.get("/x402market-manifest.json", (req, res) => res.json(x402Manifest(req)));
 
 // Open 402 / agent discovery manifest (also at /.well-known/agent.json).
 // Spec fields per ArcedeDev/open-402 README minimal example (checked

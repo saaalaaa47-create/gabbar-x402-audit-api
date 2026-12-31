@@ -161,6 +161,24 @@ async function challenge(mode, port) {
        ["generate_llms", "/generate/llms", "POST", 0.005, "USDC"]]);
     assert.ok(agent.endpoints?.length === 5 && agent.payTo, "prior agent.json fields kept (superset)");
     ok(`${mode}: agent.json Open 402 spec fields (version/origin/display_name/payout_address/payments/intents) + superset`);
+    // EntangleIT x402market tools[] manifest (round 7 patch)
+    for (const path of ["/x402market-manifest.json", "/.well-known/x402"]) {
+      const m = await (await fetch(`http://localhost:${port}${path}`)).json();
+      assert.equal(m.baseUrl, `http://localhost:${port}`, `${path} baseUrl`);
+      assert.equal(m.network, mode === "mainnet" ? "eip155:8453" : "eip155:84532", `${path} network`);
+      assert.equal(m.x402.payTo.toLowerCase(), PAY_TO.toLowerCase(), `${path} x402.payTo`);
+      assert.ok(Array.isArray(m.tools) && m.tools.length === 6, `${path} tools[] 5 paid + health`);
+      for (const t of m.tools) assert.ok(t.name && t.method && t.path, `${path} tool ${t.name} has name/method/path`);
+      const paid = m.tools.filter((t) => t.paid);
+      assert.equal(paid.length, 5, `${path} 5 paid tools`);
+      assert.deepEqual(paid.map((t) => [t.name, t.method, t.path, t.priceUsdc]),
+        [["audit_website", "POST", "/audit", "0.01"],
+         ["check_meta", "POST", "/check/meta", "0.002"],
+         ["check_llms", "POST", "/check/llms", "0.002"],
+         ["check_robots", "POST", "/check/robots", "0.002"],
+         ["generate_llms", "POST", "/generate/llms", "0.005"]]);
+    }
+    ok(`${mode}: x402market manifest tools[] (name/method/path/paid/priceUsdc) at /x402market-manifest.json + /.well-known/x402`);
     const homeHtml = await (await fetch(`http://localhost:${port}/`, { headers: { accept: "text/html" } })).text();
     assert.ok(homeHtml.includes('<meta name="mcpmails-verify" content="gabbar-website-audit-api">'), "MCPMails meta on homepage HTML");
     const homeJson = await (await fetch(`http://localhost:${port}/`)).json();
