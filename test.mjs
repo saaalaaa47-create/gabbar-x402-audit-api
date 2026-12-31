@@ -5,8 +5,10 @@
 // 3) same 402 check in mainnet config (PayAI facilitator, Base eip155:8453) —
 //    challenge only, no payment sent.
 import { spawn } from "node:child_process";
+import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
+  PackageResult, GenerateResult, ErrorBody, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
 import assert from "node:assert";
-import { analyzeHtml, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety } from "./audit.mjs";
+import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety } from "./audit.mjs";
 
 const PAY_TO = "0x18422236484b899438833c60aE719E6C0E14Dd50";
 let n = 0;
@@ -16,7 +18,7 @@ const ok = (name) => console.log(`PASS ${++n}. ${name}`);
 const good = analyzeHtml(
   `<html lang="en"><head><meta charset="utf-8"><title>A Very Good Website Title Here</title>
    <meta name="description" content="${"x".repeat(80)}"><meta name="viewport" content="width=device-width"><meta property="og:title" content="T"><link rel="canonical" href="https://example.com/"><script type="application/ld+json">{}</script></head>
-   <body><h1>Hi</h1><h2>Section</h2><a href="/a">A</a><a href="/b">B</a><a href="/c">C</a><img src="a.png" alt="a"></body></html>`,
+   <body><h1>Hi</h1><h2>Section</h2><a href="/a">Alpha page</a><a href="/b">Beta page</a><a href="/c">Gamma page</a><img src="a.png" alt=""><form><label>Email <input type="email"></label></form><button>Send</button></body></html>`,
   "https://example.com/", 200, 300, { "content-encoding": "gzip" });
 assert.equal(good.score, 100, JSON.stringify(good.checks));
 ok(`audit fixture good site scores 100 (${good.passed})`);
@@ -80,7 +82,7 @@ assert.ok(bundle.fixes.every((f) => /^(meta|llms|robots|headers): /.test(f)), JS
 ok(`check/agent-ready bundle combiner: score ${bundle.score} grade ${bundle.grade}, 4 parts, prefixed fixes`);
 const trust = combineTrustVerdict(bundle);
 assert.equal(trust.check, "trust-verdict"); assert.ok(["PAY_OK","VERIFY_FIRST","DO_NOT_PAY_YET"].includes(trust.payVerdict));
-assert.ok(trust.reasons.length === 4 && trust.note.includes("not a guarantee"));
+assert.ok(trust.reasons.length >= 5 && trust.note.includes("not a guarantee") && trust.phishing.status === "unknown" && trust.score <= 74, "no safety arg = UNKNOWN capped, never SAFE");
 ok(`check/trust-verdict combiner: score ${trust.score} ${trust.verdict} ${trust.payVerdict}`);
 
 const gen = composeLlmsTxt({ title: "Example Docs", summary: "Example summary", origin: "https://example.com",
@@ -126,7 +128,7 @@ assert.equal(robots2.aiCrawlers.GPTBot, "blocked", "robots consecutive UA group 
 assert.equal(robots2.aiCrawlers.ClaudeBot, "blocked", "robots shared group rules");
 assert.equal(robots2.checks.find((c) => c.id === "ai_crawlers_allowed").pass, false, "robots any-blocked fails ai check");
 assert.equal(analyzeRobots("User-agent: *\nDisallow: /\nAllow: /\nSitemap: https://example.com/sitemap.xml\n", 200, "https://example.com/robots.txt").aiCrawlers.GPTBot, "allowed", "robots Allow wins tie at root");
-assert.equal(good.checks.length, 17, "audit page checks = 17");
+assert.equal(good.checks.length, 20, "audit page checks = 20");
 assert.ok(Array.isArray(good.quickFixes) && good.markdown.includes("Score 100/100"), "audit quickFixes+markdown");
 assert.equal(hdrs.checks.length, 12, "headers checks = 12");
 assert.equal(analyzeHeaders({ "strict-transport-security": "max-age=0" }, "https://example.com/", 200).checks.find((c) => c.id === "hsts").pass, false, "HSTS max-age=0 fails");
@@ -139,7 +141,178 @@ assert.ok(pkgNoOsv.flags.includes("osv_unavailable") && !pkgNoOsv.reasons.some((
 const pkgNoVer = scorePackageSafety({ exists: true, ecosystem: "npm", name: "express", version: "9.9.9", latestVersion: "5.0.0", versionNotFound: true, typosquat: null });
 assert.equal(pkgNoVer.score, 0); assert.equal(pkgNoVer.verdict, "DO_NOT_INSTALL");
 assert.equal(xbad.terms.priceUsd, null, "unknown asset priceUsd is null, not assumed USDC");
-ok("v6 regressions: llms gated/spec, robots groups, 17/12 checks, HSTS0, pypi regex, OSV-failure cap, version-not-found, unknown-asset price");
+ok("v6 regressions: llms gated/spec, robots groups, 20/12 checks, HSTS0, pypi regex, OSV-failure cap, version-not-found, unknown-asset price");
+
+// v7: phishing blocklist (injected fixtures, no network) + WCAG static
+const fakeList = { blacklist: new Set(["evil.example", "sub.bad.example"]),
+  whitelist: new Set(["bad.example"]), entries: 198096, version: 2, fetchedAt: Date.now() };
+const phListed = await checkPhishingHosts(["login.evil.example", "sub.bad.example", "other.bad.example", "example.com"], { list: fakeList });
+assert.equal(phListed.status, "listed");
+assert.deepEqual(phListed.listed.map((x) => x.host), ["login.evil.example", "sub.bad.example"],
+  "subdomain of entry listed; specific entry beats whitelist parent; whitelist parent shields sibling");
+const phClean = await checkPhishingHosts(["example.com"], { list: fakeList });
+assert.equal(phClean.status, "not_listed"); assert.ok(phClean.meaning.includes("NOT proof"));
+resetPhishingBlocklistCache();
+const phDown = await checkPhishingHosts(["example.com"], { fetchImpl: async () => { throw new Error("down"); } });
+assert.equal(phDown.status, "unknown"); assert.ok(phDown.error.includes("UNKNOWN, not safe"));
+ok("v7 phishing match: subdomain+specific-vs-whitelist, not_listed!=safe, fetch-fail=unknown");
+// cache: one fetch serves repeat calls within TTL; failure after expiry -> stale, labelled
+resetPhishingBlocklistCache();
+let phFetches = 0;
+const cfgBody = JSON.stringify({ version: 2, whitelist: [], blacklist: Array.from({ length: 1500 }, (_, i) => `bad${i}.example`) });
+const fakeFetch = async () => { phFetches++; return { ok: true, status: 200, text: async () => cfgBody }; };
+await loadPhishingBlocklist({ fetchImpl: fakeFetch });
+await loadPhishingBlocklist({ fetchImpl: fakeFetch });
+assert.equal(phFetches, 1, "blocklist cached within TTL");
+const stale = await loadPhishingBlocklist({ fetchImpl: async () => { throw new Error("down"); }, now: Date.now() + 7 * 60 * 60 * 1000 });
+assert.equal(stale.stale, true); assert.ok(stale.refreshError.includes("down"));
+resetPhishingBlocklistCache();
+await assert.rejects(() => loadPhishingBlocklist({ fetchImpl: async () => ({ ok: false, status: 503, text: async () => "" }) }), /503/);
+resetPhishingBlocklistCache();
+ok("v7 phishing cache: TTL hit=1 fetch, expired+fetch-fail=stale labelled, cold 503 rejects");
+// listed host short-circuits before DNS/fetch (host would not resolve)
+const blocked = await trustVerdictUrl("https://login.evil.example/", { list: fakeList });
+assert.equal(blocked.safetyVerdict, "BLOCK"); assert.equal(blocked.score, 0); assert.equal(blocked.riskScore, 100);
+assert.equal(blocked.payVerdict, "DO_NOT_PAY_YET"); assert.equal(blocked.parts, null);
+assert.ok(blocked.reasons.some((r) => r.includes("not fetched")));
+ok("v7 trust: listed host BLOCK/0, never fetched");
+// combiner: listed overrides good signals; unknown caps; redirects penalised+reported
+const trustListed = combineTrustVerdict(bundle, { phishing: phListed, redirectChain: [], redirectHops: 0, requestedUrl: "https://login.evil.example/" });
+assert.equal(trustListed.score, 0); assert.equal(trustListed.safetyVerdict, "BLOCK");
+const trustUnknown = combineTrustVerdict(bundle, { phishing: phDown, redirectChain: [], redirectHops: 0 });
+assert.ok(trustUnknown.score <= 74 && trustUnknown.payVerdict !== "PAY_OK" && trustUnknown.safetyVerdict === "CAUTION");
+const chain = [{ from: "http://a.example/", status: 301, to: "https://a.example/" },
+  { from: "https://a.example/", status: 302, to: "https://b.example/" }];
+const trustRedir = combineTrustVerdict({ ...bundle, url: "https://b.example/" },
+  { phishing: phClean, redirectChain: chain, redirectHops: 2, requestedUrl: "http://a.example/", crossHostRedirect: true });
+assert.equal(trustRedir.redirects.hops, 2); assert.equal(trustRedir.redirects.crossHost, true);
+assert.ok(trustRedir.reasons.some((r) => r.includes("2 redirect hops")) && trustRedir.reasons.some((r) => r.includes("cross-host")));
+assert.ok(trustRedir.safetyVerdict !== "SAFE" && !JSON.stringify(trustRedir).includes('"SAFE"'), "never SAFE verdict");
+ok("v7 trust combiner: listed=0/BLOCK, unknown capped CAUTION, redirect hops+cross-host reported, never SAFE");
+// WCAG static: good/bad fixtures, placeholder is not a label, empty alt ok
+assert.equal(good.accessibility.passed, "6/6"); assert.equal(good.accessibility.score, 100);
+assert.ok(good.accessibility.notChecked.some((x) => x.includes("1.4.3 Contrast")), "contrast notChecked");
+assert.ok(good.markdown.includes("WCAG static subset") && good.markdown.includes("Not checked"));
+const a11yBad = analyzeAccessibility(`<html lang="!!"><body><h1></h1><h3>Skip</h3><img src="x.png"><a href="/x">click here</a><a href="/y"></a><input placeholder="Email"><select aria-label="Country"></select><textarea></textarea><button></button></body></html>`);
+assert.equal(a11yBad.passed, "0/6", JSON.stringify(a11yBad.checks));
+assert.ok(a11yBad.checks.find((c) => c.id === "form_labels").detail.includes("placeholder-only"));
+assert.ok(a11yBad.checks.find((c) => c.id === "heading_order").detail.includes("h1>h3"));
+const a11yOk = analyzeAccessibility(`<html lang="en-IN"><body><h1>T</h1><h2>S</h2><img src="x.png" alt=""><label for="e">Email</label><input id="e"><input type="hidden"><input type="submit" value="Go"><a href="/x"><img src="i.png" alt="Home"></a><button aria-label="Menu"></button></body></html>`);
+assert.equal(a11yOk.passed, "6/6", JSON.stringify(a11yOk.checks));
+// redirect chain integration: mocked fetch, validator identity (SSRF guard itself tested above)
+{
+  const realFetch = globalThis.fetch; let call = 0;
+  globalThis.fetch = async () => {
+    call++;
+    if (call === 1) return new Response(null, { status: 301, headers: { location: "https://a.example/" } });
+    if (call === 2) return new Response(null, { status: 302, headers: { location: "https://b.example/final" } });
+    return new Response("<html>ok</html>", { status: 200, headers: { "content-type": "text/html" } });
+  };
+  try {
+    const f = await _fetchCappedForTests(new URL("http://a.example/"), async (href) => new URL(href));
+    assert.equal(f.redirectHops, 2); assert.equal(f.finalUrl, "https://b.example/final");
+    assert.deepEqual(f.redirectChain.map((h) => h.status), [301, 302]);
+  } finally { globalThis.fetch = realFetch; }
+}
+ok("v7 redirect chain: 301->302->200 hops=2 chain+finalUrl recorded");
+ok("v7 WCAG static: 6 checks, placeholder!=label, empty-alt decorative ok, heading skip/empty, vague links, contrast notChecked");
+
+
+
+// Lane-B merge: output/input schemas vs real analyzer shapes.
+// Minimal JSON-Schema validator (subset our schemas use) — no new dep;
+// ajv is only a transitive dep and must not be required by tests.
+function schemaErrors(schema, value, path = "$") {
+  const errs = [];
+  if (schema.anyOf) {
+    if (!schema.anyOf.some((sub) => schemaErrors(sub, value, path).length === 0))
+      errs.push(`${path}: matches no anyOf branch`);
+    return errs;
+  }
+  if ("const" in schema && value !== schema.const) errs.push(`${path}: !== const ${JSON.stringify(schema.const)}`);
+  if (schema.enum && !schema.enum.includes(value)) errs.push(`${path}: ${JSON.stringify(value)} not in enum`);
+  const types = schema.type ? [].concat(schema.type) : null;
+  const typeOf = (v) => v === null ? "null" : Array.isArray(v) ? "array"
+    : Number.isInteger(v) ? "integer" : typeof v;
+  if (types && !types.some((t) => t === typeOf(value) || (t === "number" && typeOf(value) === "integer"))) {
+    errs.push(`${path}: type ${typeOf(value)} not in ${types}`);
+    return errs;
+  }
+  if (typeof value === "string") {
+    if (schema.pattern && !new RegExp(schema.pattern).test(value)) errs.push(`${path}: pattern ${schema.pattern}`);
+    if (schema.minLength != null && value.length < schema.minLength) errs.push(`${path}: too short`);
+    if (schema.maxLength != null && value.length > schema.maxLength) errs.push(`${path}: too long`);
+  }
+  if (typeof value === "number") {
+    if (schema.minimum != null && value < schema.minimum) errs.push(`${path}: < minimum`);
+    if (schema.maximum != null && value > schema.maximum) errs.push(`${path}: > maximum`);
+  }
+  if (Array.isArray(value) && schema.items)
+    value.forEach((v, i) => errs.push(...schemaErrors(schema.items, v, `${path}[${i}]`)));
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    for (const k of schema.required || [])
+      if (!(k in value)) errs.push(`${path}: missing required ${k}`);
+    for (const [k, v] of Object.entries(value)) {
+      if (schema.properties?.[k]) errs.push(...schemaErrors(schema.properties[k], v, `${path}.${k}`));
+      else if (schema.additionalProperties === false) errs.push(`${path}: additional property ${k}`);
+      else if (schema.additionalProperties && typeof schema.additionalProperties === "object")
+        errs.push(...schemaErrors(schema.additionalProperties, v, `${path}.${k}`));
+    }
+  }
+  return errs;
+}
+const assertSchema = (schema, value, label) => {
+  const errs = schemaErrors(schema, value);
+  assert.deepEqual(errs, [], `${label}: ${errs.join("; ")}`);
+};
+assertSchema(CheckResult, meta, "meta vs CheckResult");
+assertSchema(CheckResult, llms, "llms vs CheckResult");
+assertSchema(CheckResult, robots, "robots vs CheckResult");
+assertSchema(CheckResult, analyzeRobots("", 0, "https://example.com/robots.txt"), "robots absent (aiCrawlers=no robots.txt)");
+assertSchema(CheckResult, hdrs, "headers vs CheckResult");
+assertSchema(X402Result, xp, "x402 vs X402Result");
+assertSchema(AgentReadyResult, bundle, "agent-ready vs AgentReadyResult");
+assertSchema(TrustResult, trust, "trust unknown vs TrustResult");
+assertSchema(TrustResult, blocked, "trust listed (parts null) vs TrustResult");
+assertSchema(TrustResult, trustListed, "trust listed combiner vs TrustResult");
+assertSchema(AuditResult, { ...good, grade: "A", pageScore: good.score, agentFileScore: 57,
+  headers: hdrs, agentFiles: { llmsTxt: { present: true, status: 200, bytes: 420 } },
+  truncated: false, note: "static only" }, "audit composite vs AuditResult");
+assertSchema(PrepayResult, { check: "prepay", url: xp.url, priceUsd: 0.002, ...pp,
+  terms: xp.terms, payToWallet: { address: PAY_TO, chain: "Base (eip155:8453)", eth: 0.01,
+    usdc: 12.5, txCount: 500, isContract: false },
+  x402Checks: xp.checks, warnings: xp.warnings, note: "unpaid probe" }, "prepay vs PrepayResult");
+assertSchema(PrepayResult, { check: "prepay", url: "https://example.com/", priceUsd: null, ...pp2,
+  terms: null, payToWallet: null, x402Checks: [], warnings: [], note: "unpaid probe" },
+  "prepay non-402 (null terms/wallet) vs PrepayResult");
+assertSchema(PackageResult, { check: "package-safety", ecosystem: "npm", name: "express",
+  version: "5.3.0", latestVersion: "5.3.0", exists: true, ...pkgGood, typosquat: null, vulns: [],
+  facts: { deprecated: null, yanked: false,
+    installScripts: [{ name: "postinstall", command: "node x.js" }], sdistOnly: false,
+    publishedAt: "2020-01-01T00:00:00Z", createdAt: "2010-01-01T00:00:00Z",
+    weeklyDownloads: 1000000, maintainers: 5, license: "MIT",
+    repository: "https://github.com/expressjs/express", osvOk: true },
+  sources: ["https://registry.npmjs.org/express"], note: "metadata only" }, "package vs PackageResult");
+assertSchema(GenerateResult, { generate: "llms.txt", url: "https://example.com/", title: "Example",
+  pagesUsed: 2, sitemapUrls: 0, sitemapPresent: false, robotsPresent: true, existingScore: null,
+  existingPresent: false, install: "Save llmsTxt as /llms.txt", llmsTxt: gen, generatedScore: 100 },
+  "generate (existingScore null) vs GenerateResult");
+assertSchema(wrap("result", CheckResult), { ok: true, result: meta }, "wrap envelope");
+assertSchema(ErrorBody, { ok: false, code: "invalid_input", error: "url is required",
+  retryable: false, requestId: "abc", hint: 'body must be {"url":"https://..."}' }, "ErrorBody");
+assert.ok(schemaErrors(ErrorBody, { ok: false, error: "old shape" }).length > 0, "old error shape rejected by ErrorBody");
+ok("schemas: all 11-route result shapes validate vs real analyzer fixtures (incl parts-null, null terms, installScripts objects)");
+// input schemas: accept documented, reject undocumented/invalid
+assertSchema(UrlInput, { url: "https://example.com" }, "UrlInput ok");
+assert.ok(schemaErrors(UrlInput, { url: "ftp://example.com" }).length > 0, "UrlInput rejects ftp");
+assert.ok(schemaErrors(UrlInput, {}).length > 0, "UrlInput requires url");
+assertSchema(UrlMethodInput, { url: "https://example.com", method: "GET" }, "UrlMethodInput ok");
+assert.ok(schemaErrors(UrlMethodInput, { url: "https://example.com", method: "DELETE" }).length > 0,
+  "UrlMethodInput rejects DELETE");
+assertSchema(PackageInput, { ecosystem: "pypi", name: "requests", version: "2.32.0" }, "PackageInput ok");
+assert.ok(schemaErrors(PackageInput, { ecosystem: "gem", name: "rails" }).length > 0,
+  "PackageInput rejects gem");
+ok("schemas: input schemas accept documented bodies, reject ftp/DELETE/gem/missing-url");
 
 // 2+3) server 402 challenges
 async function challenge(mode, port) {
@@ -404,6 +577,11 @@ async function challenge(mode, port) {
       sample.audit_example.audit.quickFixes && sample.audit_example.audit.markdown, "sample audit composite shape");
     assert.ok(sample.agent_ready_example.result.parts.meta.checks, "sample agent-ready parts are full objects");
     assert.ok(sample.trust_verdict_example.result.note.includes("not a guarantee"), "sample trust note");
+    assert.equal(sample.trust_verdict_example.result.phishing.status, "not_listed", "sample trust phishing shape");
+    assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
+    assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
+    assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
+    assert.ok((tt.resource?.description || "").includes("phishing"), "trust 402 description names phishing check");
     assert.ok(sample.package_safety_example.result.facts && sample.package_safety_example.result.sources.length === 3, "sample package facts+sources");
     assert.ok(pricing.paid.every((x) => x.input && x.amountAtomic && x.priceUsdc && x.currency === "USDC"), "pricing input+atomic+currency per route");
     assert.equal(pricing.paid.find((x) => x.path === "/audit").amountAtomic, "10000", "pricing audit atomic");
@@ -421,10 +599,117 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.2.0", "openapi version");
+    assert.equal(openapi.info.version, "0.3.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
+
+    // Lane-B merge: OpenAPI components/refs, manifest schemas, sample vs schema
+    const comp = openapi.components?.schemas || {};
+    for (const k of ["Error", "Audit", "Check", "X402Check", "AgentReady", "Trust", "Prepay",
+      "PackageSafety", "GenerateLlms", "UrlInput", "UrlMethodInput", "PackageInput"])
+      assert.ok(comp[k], `openapi component ${k}`);
+    assert.equal(openapi.paths["/audit"].post.responses["200"].content["application/json"].schema.$ref,
+      "#/components/schemas/Audit", "openapi audit 200 schema ref");
+    assert.equal(openapi.paths["/check/x402"].post.responses["200"].content["application/json"].schema.$ref,
+      "#/components/schemas/X402Check", "openapi x402 200 schema ref");
+    assert.equal(openapi.paths["/check/meta"].post.responses["200"].content["application/json"].schema.$ref,
+      "#/components/schemas/Check", "openapi meta 200 schema ref");
+    assert.ok(openapi.paths["/check/x402"].post.requestBody.content["application/json"].schema
+      .properties.method, "openapi x402 input documents method");
+    assert.ok(openapi.paths["/check/prepay"].post.requestBody.content["application/json"].schema
+      .properties.method, "openapi prepay input documents method");
+    assert.ok(openapi.paths["/check/package-safety"].post.requestBody.content["application/json"].schema
+      .properties.package, "openapi package input documents package alias");
+    for (const code of ["400", "405", "422", "502", "504"])
+      assert.equal(openapi.paths["/audit"].post.responses[code].content["application/json"].schema.$ref,
+        "#/components/schemas/Error", `openapi audit ${code} error schema`);
+    assert.ok(openapi.info["x-guidance"].includes("never settled/charged"), "openapi no-charge policy");
+    assert.ok(manifest.resources.every((r) => r.inputSchema && r.outputSchema),
+      "manifest every resource input+output schema");
+    assert.ok(manifest.resources.find((r) => r.url.endsWith("/check/prepay")).inputSchema.properties.method,
+      "manifest prepay input documents method");
+    ok(`${mode}: openapi components+200/error refs+method inputs, manifest input/output schemas`);
+    assertSchema(wrap("audit", AuditResult), sample.audit_example, "sample audit vs schema");
+    for (const k of ["meta", "llms", "robots", "headers"])
+      assertSchema(wrap("result", CheckResult), sample.check_examples[k], `sample ${k} vs schema`);
+    assertSchema(wrap("result", X402Result), sample.check_examples.x402, "sample x402 vs schema");
+    assertSchema(wrap("result", AgentReadyResult), sample.agent_ready_example, "sample agent-ready vs schema");
+    assertSchema(wrap("result", TrustResult), sample.trust_verdict_example, "sample trust vs schema");
+    assertSchema(wrap("result", PrepayResult), sample.prepay_example, "sample prepay vs schema");
+    assertSchema(wrap("result", PackageResult), sample.package_safety_example, "sample package vs schema");
+    assertSchema(wrap("result", GenerateResult), sample.generate_llms_example, "sample generate vs schema");
+    assertSchema(ErrorBody, sample.error_example, "sample error_example vs ErrorBody");
+    assert.ok(sample.output_schemas.endsWith("/openapi.json#/components/schemas"), "sample output_schemas pointer");
+    assert.ok(pricing.output_schemas.endsWith("/openapi.json#/components/schemas"), "pricing output_schemas pointer");
+    assert.ok(pricing.limits.some((l) => l.includes("never settled/charged")), "pricing no-charge policy in limits");
+    ok(`${mode}: /sample every example validates vs declared schema + error shape + schema pointers`);
+    // bazaar discovery: declared output.schema + complete example in the 402
+    const bazaarCheck = async (path, body, label) => {
+      const r = await fetch(`http://localhost:${port}${path}`, { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal(r.status, 402, `${label} unpaid 402`);
+      const b = (await r.json()).extensions?.bazaar;
+      assert.ok(b?.info?.output?.example, `${label} bazaar output example`);
+      const outSchema = b.schema?.properties?.output?.properties?.example;
+      assert.ok(outSchema?.required?.includes("ok"), `${label} bazaar output.schema declared`);
+      assertSchema(outSchema, b.info.output.example, `${label} bazaar example vs its schema`);
+      assert.ok(b.schema?.properties?.input?.properties?.body?.required?.length,
+        `${label} bazaar input schema`);
+      return b;
+    };
+    await bazaarCheck("/audit", { url: "https://example.com" }, "audit");
+    const bx = await bazaarCheck("/check/x402", { url: "https://example.com/paid" }, "check/x402");
+    assert.ok(bx.schema.properties.input.properties.body.properties.method,
+      "bazaar x402 input documents method");
+    await bazaarCheck("/check/trust-verdict", { url: "https://example.com" }, "trust");
+    await bazaarCheck("/check/package-safety", { ecosystem: "npm", name: "express" }, "package");
+    await bazaarCheck("/generate/llms", { url: "https://example.com" }, "generate");
+    ok(`${mode}: bazaar output.schema+complete example on paid 402s (audit/x402/trust/package/generate)`);
+    // validation-before-payment hybrid + structured errors (probe-compatible)
+    const post = (path, body, headers = {}) => fetch(`http://localhost:${port}${path}`,
+      { method: "POST", headers: { "content-type": "application/json", ...headers },
+        body: typeof body === "string" ? body : JSON.stringify(body) });
+    assert.equal((await post("/audit", {})).status, 402, "empty-body unpaid POST still 402 (probe compat)");
+    assert.equal((await post("/check/package-safety", {})).status, 402, "empty package unpaid still 402");
+    assert.equal((await fetch(`http://localhost:${port}/audit`)).status, 402, "GET probe still 402");
+    assert.equal((await fetch(`http://localhost:${port}/audit`, { method: "HEAD" })).status, 402, "HEAD probe still 402");
+    for (const [path, body, label] of [
+      ["/audit", { url: "ftp://example.com" }, "ftp url"],
+      ["/audit", { url: 123 }, "url not string"],
+      ["/check/meta", { url: "http://127.0.0.1/admin" }, "private IP literal"],
+      ["/check/meta", { url: "http://[::ffff:127.0.0.1]/" }, "mapped IPv6 private"],
+      ["/check/meta", { url: "https://user:pass@example.com/" }, "credential url"],
+      ["/check/meta", { url: "http://localhost:4021/" }, "localhost"],
+      ["/check/x402", { url: "https://example.com", method: "DELETE" }, "method DELETE"],
+      ["/check/package-safety", { ecosystem: "gem", name: "rails" }, "bad ecosystem"],
+      ["/check/package-safety", { ecosystem: "npm", name: "../etc/passwd" }, "invalid package name"],
+      ["/check/package-safety", { ecosystem: "npm", name: 42 }, "package name not string"],
+    ]) {
+      const r = await post(path, body);
+      assert.equal(r.status, 400, `${label}: present-but-invalid unpaid -> 400, got ${r.status}`);
+      const j = await r.json();
+      assertSchema(ErrorBody, j, `${label} structured error`);
+      assert.equal(j.code, "invalid_input", `${label} code`);
+      assert.equal(j.retryable, false, `${label} retryable`);
+      assert.equal(r.headers.get("x-request-id"), j.requestId, `${label} X-Request-Id matches body`);
+    }
+    const dummy = await post("/audit", {}, { "payment-signature": "dummy-not-a-payment" });
+    assert.equal(dummy.status, 400, "payment header + missing url -> 400 before verify (not 402)");
+    assert.equal((await dummy.json()).code, "invalid_input", "dummy-payment 400 code");
+    const dummyPkg = await post("/check/package-safety", {}, { "x-payment": "dummy" });
+    assert.equal(dummyPkg.status, 400, "x-payment header + missing name -> 400 before verify");
+    ok(`${mode}: pre-payment validation hybrid (empty/GET/HEAD=402, invalid=400 structured, payment-header invalid=400 pre-verify)`);
+    const nf = await fetch(`http://localhost:${port}/no-such-route`,
+      { headers: { "x-request-id": "test-req-123" } });
+    const nfJson = await nf.json();
+    assert.equal(nf.status, 404); assert.equal(nfJson.code, "not_found", "404 code");
+    assert.equal(nfJson.requestId, "test-req-123", "404 echoes client X-Request-Id");
+    assert.equal(nf.headers.get("x-request-id"), "test-req-123", "404 X-Request-Id header");
+    assert.ok(nfJson.free_routes?.length && nfJson.sample === "/sample", "404 keeps discovery pointers");
+    const bj = await post("/audit", "{bad");
+    assert.equal(bj.status, 400); assert.equal((await bj.json()).code, "invalid_json", "invalid JSON code");
+    ok(`${mode}: structured 404/invalid_json with code+requestId (client id echoed)`);
     return terms;
   } finally {
     srv.kill("SIGTERM");

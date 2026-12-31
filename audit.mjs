@@ -7,7 +7,7 @@
 import dns from "node:dns/promises";
 import net from "node:net";
 
-function isPrivateIp(ip) {
+export function isPrivateIp(ip) {
   if (net.isIPv4(ip)) {
     const [a, b] = ip.split(".").map(Number);
     return a === 10 || a === 127 || a === 0 || (a === 172 && b >= 16 && b <= 31) ||
@@ -17,6 +17,11 @@ function isPrivateIp(ip) {
   }
   const v = ip.toLowerCase().replace(/^::ffff:/, "");
   if (net.isIPv4(v)) return isPrivateIp(v);
+  const mapped = v.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (mapped && ip.toLowerCase().startsWith("::ffff:")) {
+    const hi = parseInt(mapped[1], 16), lo = parseInt(mapped[2], 16);
+    return isPrivateIp(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+  }
   return v === "::1" || v === "::" || v.startsWith("fe8") || v.startsWith("fe9") ||
     v.startsWith("fea") || v.startsWith("feb") || v.startsWith("fc") || v.startsWith("fd") ||
     v.startsWith("ff") || v.startsWith("2001:db8");
@@ -26,7 +31,7 @@ export async function assertPublicUrl(raw) {
   const u = new URL(raw);
   if (!["http:", "https:"].includes(u.protocol)) throw new Error("only http/https URLs");
   if (u.username || u.password) throw new Error("URLs with embedded credentials are not auditable");
-  const host = u.hostname.toLowerCase();
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal"))
     throw new Error("local/internal hosts are not auditable");
   if (net.isIP(host)) {
@@ -46,7 +51,7 @@ const FIX_GUIDANCE = {
   meta_description: 'Add <meta name="description"> of 50-170 characters.',
   viewport_mobile: 'Add <meta name="viewport" content="width=device-width, initial-scale=1">.',
   single_h1: "Use exactly one <h1> for the page topic.",
-  img_alt: 'Give every informative <img> a short alt="..." text.',
+  img_alt: 'Give every informative <img> a short alt="..." text; decorative images use alt="" (empty, present).',
   fast_first_byte: "Reduce server response time (target under 2s to fetch).",
   compression_or_cache: "Enable gzip/brotli compression or send Cache-Control headers.",
   og_title: 'Add <meta property="og:title" content="...">.',
@@ -66,11 +71,99 @@ const FIX_GUIDANCE = {
   open_graph: 'Add og:title and og:image meta tags for sharing/agents.',
   heading_structure: "Add <h2> section headings under the single <h1>.",
   links_present: "Link at least 3 key pages from the homepage.",
-  form_labels: "Label every form input (label element, aria-label or placeholder).",
+  form_labels: "Label every form field with <label for=id>, a wrapping <label>, aria-label or aria-labelledby (placeholder alone is not a label).",
+  heading_order: "Keep heading levels in order (h1 then h2 then h3); do not skip levels or leave headings empty.",
+  link_text: "Give every link descriptive text or aria-label (not empty, not 'click here'/'read more').",
+  button_name: "Give every <button> visible text or aria-label so it has an accessible name.",
   ai_crawlers_allowed: "Allow the AI crawlers you want citing you (13 checked: GPTBot, ClaudeBot, PerplexityBot, Google-Extended, CCBot, OAI-SearchBot and more) in /robots.txt.",
 };
 export const fixDetailsFor = (checks) =>
   checks.filter((c) => !c.pass).map((c) => ({ id: c.id, fix: c.fix || FIX_GUIDANCE[c.id] || `Fix ${c.id}` }));
+
+
+// --- WCAG static subset (v7) ---
+// Static HTML only: checks what source markup can prove. Contrast (1.4.3),
+// keyboard/focus, reflow and screen-reader output need a rendered page and
+// are reported in notChecked, never claimed as passed.
+const attrOf = (tag, name) => {
+  const m = tag.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
+  return m ? (m[1] ?? m[2] ?? m[3] ?? "") : null;
+};
+const textOf = (inner) => inner.replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " ")
+  .replace(/&amp;/gi, "&").replace(/\s+/g, " ").trim();
+export function analyzeAccessibility(html) {
+  const imgs = [...html.matchAll(/<img\b[^>]*>/gi)].map((m) => m[0]);
+  const imgsMissingAlt = imgs.filter((t) => attrOf(t, "alt") === null).length;
+  const imgsEmptyAlt = imgs.filter((t) => attrOf(t, "alt") === "").length;
+  const langVal = html.match(/<html\b[^>]*>/i)?.[0] ? attrOf(html.match(/<html\b[^>]*>/i)[0], "lang") : null;
+  const langOk = Boolean(langVal && /^[a-z]{2,3}(-[a-z0-9]{2,8})*$/i.test(langVal.trim()));
+  const headings = [...html.matchAll(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi)]
+    .map((m) => ({ level: Number(m[1]), text: textOf(m[2]) }));
+  let prev = 0, skips = 0;
+  for (const h of headings) { if (prev && h.level > prev + 1) skips++; prev = h.level; }
+  const emptyHeadings = headings.filter((h) => !h.text).length;
+  const labelFors = new Set([...html.matchAll(/<label\b[^>]*>/gi)]
+    .map((m) => attrOf(m[0], "for")).filter(Boolean));
+  const labelSpans = [...html.matchAll(/<label\b[^>]*>[\s\S]*?<\/label>/gi)]
+    .map((m) => [m.index, m.index + m[0].length]);
+  const ids = new Set([...html.matchAll(/\bid\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)].map((m) => m[1] || m[2]));
+  const fields = [];
+  for (const m of html.matchAll(/<(input|select|textarea)\b[^>]*>/gi)) {
+    const tag = m[0], kind = m[1].toLowerCase();
+    const type = (attrOf(tag, "type") || (kind === "input" ? "text" : kind)).toLowerCase();
+    if (kind === "input" && ["hidden", "submit", "button", "reset", "image"].includes(type)) continue;
+    const id = attrOf(tag, "id");
+    const labelledBy = (attrOf(tag, "aria-labelledby") || "").split(/\s+/).filter(Boolean);
+    const labelled = Boolean((id && labelFors.has(id)) ||
+      labelSpans.some(([a, b]) => m.index > a && m.index < b) ||
+      (attrOf(tag, "aria-label") || "").trim() ||
+      (labelledBy.length && labelledBy.every((x) => ids.has(x))) ||
+      (attrOf(tag, "title") || "").trim());
+    fields.push({ kind, type, labelled, placeholderOnly: !labelled && Boolean((attrOf(tag, "placeholder") || "").trim()) });
+  }
+  const unlabelled = fields.filter((f) => !f.labelled).length;
+  const placeholderOnly = fields.filter((f) => f.placeholderOnly).length;
+  const vague = new Set(["click here", "here", "read more", "more", "link", "this", "go", "details"]);
+  const links = [...html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)]
+    .filter((m) => attrOf(`<a${m[1]}>`, "href") !== null)
+    .map((m) => {
+      const imgAlt = m[2].match(/<img\b[^>]*>/i) ? attrOf(m[2].match(/<img\b[^>]*>/i)[0], "alt") : null;
+      const name = textOf(m[2]) || (attrOf(`<a${m[1]}>`, "aria-label") || "").trim() ||
+        (imgAlt || "").trim() || (attrOf(`<a${m[1]}>`, "title") || "").trim();
+      return { name, bad: !name || vague.has(name.toLowerCase()) };
+    });
+  const badLinks = links.filter((l) => l.bad).length;
+  const buttons = [...html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/gi)]
+    .map((m) => textOf(m[2]) || (attrOf(`<button${m[1]}>`, "aria-label") || "").trim() ||
+      (attrOf(`<button${m[1]}>`, "title") || "").trim());
+  const unnamedButtons = buttons.filter((b) => !b).length;
+  const checks = [
+    { id: "img_alt", wcag: "1.1.1 Non-text Content (A)", pass: imgsMissingAlt === 0,
+      detail: `${imgsMissingAlt}/${imgs.length} images missing alt attribute (${imgsEmptyAlt} empty alt = decorative, allowed)` },
+    { id: "lang", wcag: "3.1.1 Language of Page (A)", pass: langOk,
+      detail: langOk ? `html lang="${langVal}"` : langVal ? `html lang="${langVal}" is not a valid language tag` : "missing html lang" },
+    { id: "heading_order", wcag: "1.3.1 Info and Relationships (A), 2.4.6 Headings and Labels (AA)",
+      pass: skips === 0 && emptyHeadings === 0,
+      detail: headings.length ? `outline ${headings.map((h) => "h" + h.level).join(">")}; ${skips} skipped level(s), ${emptyHeadings} empty heading(s)` : "no headings found" },
+    { id: "form_labels", wcag: "1.3.1 (A), 3.3.2 Labels or Instructions (A), 4.1.2 Name Role Value (A)",
+      pass: unlabelled === 0,
+      detail: `${unlabelled}/${fields.length} form fields without a programmatic label${placeholderOnly ? ` (${placeholderOnly} placeholder-only, which is not a label)` : ""}` },
+    { id: "link_text", wcag: "2.4.4 Link Purpose (In Context) (A)", pass: badLinks === 0,
+      detail: `${badLinks}/${links.length} links with empty or vague text (e.g. "click here")` },
+    { id: "button_name", wcag: "4.1.2 Name Role Value (A)", pass: unnamedButtons === 0,
+      detail: `${unnamedButtons}/${buttons.length} buttons without an accessible name` },
+  ];
+  const passed = checks.filter((c) => c.pass).length;
+  return { standard: "WCAG 2.2 static-HTML subset (not a conformance claim)",
+    score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`, checks,
+    notChecked: [
+      "1.4.3 Contrast (Minimum) — needs rendered computed colours; NOT checked statically",
+      "2.1.1 Keyboard / 2.4.7 Focus Visible / 2.4.3 Focus Order — needs rendered page + keyboard",
+      "1.4.10 Reflow / 1.4.4 Resize Text — needs rendered layout at zoom/narrow width",
+      "JavaScript-rendered DOM, ARIA widget behaviour and screen-reader output — not seen in static HTML",
+    ],
+    note: "Static HTML only, no rendered browser. A pass here does not mean WCAG conformant; contrast and keyboard checks still need a rendered audit (e.g. axe-core in a browser)." };
+}
 
 export function analyzeHtml(html, finalUrl, status, ms, headers) {
   const get = (re) => (html.match(re)?.[1] ?? "").trim();
@@ -79,8 +172,8 @@ export function analyzeHtml(html, finalUrl, status, ms, headers) {
     get(/<meta[^>]+content=["']([^"']*)["'][^>]+name=["']description["']/i);
   const viewport = /<meta[^>]+name=["']viewport["']/i.test(html);
   const h1s = [...html.matchAll(/<h1[\s>]/gi)].length;
-  const imgs = [...html.matchAll(/<img\b[^>]*>/gi)].map((m) => m[0]);
-  const imgsNoAlt = imgs.filter((t) => !/\balt\s*=\s*["'][^"']+["']/i.test(t)).length;
+  const a11y = analyzeAccessibility(html);
+  const a11yById = Object.fromEntries(a11y.checks.map((c) => [c.id, c]));
   const checks = [
     { id: "https", pass: finalUrl.startsWith("https://"), detail: finalUrl.split("/")[0] },
     { id: "status_200", pass: status === 200, detail: `HTTP ${status}` },
@@ -88,44 +181,47 @@ export function analyzeHtml(html, finalUrl, status, ms, headers) {
     { id: "meta_description", pass: metaDesc.length >= 50 && metaDesc.length <= 170, detail: `${metaDesc.length} chars` },
     { id: "viewport_mobile", pass: viewport, detail: viewport ? "present" : "missing — mobile layout risk" },
     { id: "single_h1", pass: h1s === 1, detail: `${h1s} h1 tags` },
-    { id: "img_alt", pass: imgsNoAlt === 0, detail: `${imgsNoAlt}/${imgs.length} images missing alt` },
+    { id: "img_alt", pass: a11yById.img_alt.pass, detail: a11yById.img_alt.detail },
     { id: "fast_first_byte", pass: ms < 2000, detail: `${ms}ms to fetch` },
     { id: "compression_or_cache", pass: Boolean(headers["content-encoding"] || headers["cache-control"]),
       detail: headers["content-encoding"] || headers["cache-control"] || "neither header seen" },
   ];
-  const lang=/<html[^>]+lang=["'][^"']+["']/i.test(html);
+  const lang=a11yById.lang.pass;
   const charset=/<meta[^>]+charset=/i.test(html);
   const canonical=/<link[^>]+rel=["']canonical["']/i.test(html);
   const og=/property=["']og:(title|image)["']/i.test(html);
   const jsonld=/application\/ld\+json/i.test(html);
   const h2s=[...html.matchAll(/<h2[\s>]/gi)].length;
   const links=[...html.matchAll(/<a\b[^>]*href=/gi)].length;
-  const inputs=[...html.matchAll(/<input\b[^>]*>/gi)].map(m=>m[0]);
-  const unlabelled=inputs.filter(t=>!/aria-label|placeholder|id=/i.test(t)).length;
+
   checks.push(
-    {id:"lang",pass:lang,detail:lang?"html lang present":"missing html lang"},
+    {id:"lang",pass:lang,detail:a11yById.lang.detail},
     {id:"charset",pass:charset,detail:charset?"charset declared":"missing charset"},
     {id:"canonical",pass:canonical,detail:canonical?"canonical present":"missing canonical"},
     {id:"open_graph",pass:og,detail:og?"og tags present":"missing og:title/og:image"},
     {id:"json_ld",pass:jsonld,detail:jsonld?"structured data present":"missing JSON-LD"},
     {id:"heading_structure",pass:h2s>0,detail:`${h2s} h2 tags`},
     {id:"links_present",pass:links>=3,detail:`${links} links`},
-    {id:"form_labels",pass:unlabelled===0,detail:`${unlabelled}/${inputs.length} inputs without label hint`},
+    {id:"form_labels",pass:a11yById.form_labels.pass,detail:a11yById.form_labels.detail},
+    {id:"heading_order",pass:a11yById.heading_order.pass,detail:a11yById.heading_order.detail},
+    {id:"link_text",pass:a11yById.link_text.pass,detail:a11yById.link_text.detail},
+    {id:"button_name",pass:a11yById.button_name.pass,detail:a11yById.button_name.detail},
   );
   const passed = checks.filter((c) => c.pass).length;
   return {
     url: finalUrl, status, fetchMs: ms, htmlBytes: Buffer.byteLength(html),
-    title, score: Math.round((passed / checks.length) * 100),
+    title, accessibility: a11y, score: Math.round((passed / checks.length) * 100),
     passed: `${passed}/${checks.length}`, checks,
     fixes: checks.filter((c) => !c.pass).map((c) => c.id),
     fixDetails: fixDetailsFor(checks),
     quickFixes: fixDetailsFor(checks).map((f) => ({ fix: f.fix, id: f.id })),
-    markdown: `# Website audit: ${finalUrl}\n\nScore ${Math.round((passed / checks.length) * 100)}/100 (${passed}/${checks.length} checks passed).\n\n## Fixes\n${fixDetailsFor(checks).map((f) => `- ${f.fix}`).join("\n") || "- None"}\n`,
+    markdown: `# Website audit: ${finalUrl}\n\nScore ${Math.round((passed / checks.length) * 100)}/100 (${passed}/${checks.length} checks passed).\n\n## Accessibility (WCAG static subset ${a11y.score}/100)\n${a11y.checks.map((c) => `- ${c.pass ? "PASS" : "FAIL"} ${c.id} (${c.wcag}): ${c.detail}`).join("\n")}\n\nNot checked (needs rendered page): ${a11y.notChecked.join("; ")}.\n\n## Fixes\n${fixDetailsFor(checks).map((f) => `- ${f.fix}`).join("\n") || "- None"}\n`,
   };
 }
 
-async function fetchCapped(u) {
+async function fetchCapped(u, validate = assertPublicUrl) {
   let current = u;
+  const redirectChain = [];
   for (let hop = 0; hop <= 3; hop++) {
     const t0 = Date.now();
     const res = await fetch(current, {
@@ -137,7 +233,9 @@ async function fetchCapped(u) {
     if ([301, 302, 303, 307, 308].includes(res.status) && res.headers.get("location")) {
       await res.body?.cancel().catch(() => {});
       if (hop === 3) throw new Error("too many redirects (max 3)");
-      current = await assertPublicUrl(new URL(res.headers.get("location"), current).href);
+      const next = await validate(new URL(res.headers.get("location"), current).href);
+      redirectChain.push({ from: current.href, status: res.status, to: next.href });
+      current = next;
       continue;
     }
     const cap = 512 * 1024;
@@ -154,10 +252,12 @@ async function fetchCapped(u) {
     }
     const text = Buffer.concat(chunks).toString("utf8");
     return { text, finalUrl: current.href, status: res.status, ms, truncated,
+      redirectChain, redirectHops: redirectChain.length,
       headers: Object.fromEntries(res.headers.entries()) };
   }
   throw new Error("too many redirects (max 3)");
 }
+export { fetchCapped as _fetchCappedForTests };
 
 export async function auditUrl(raw) {
   const u = await assertPublicUrl(raw);
@@ -180,7 +280,7 @@ export async function auditUrl(raw) {
   const markdown=`# Website audit: ${f.finalUrl}\n\nScore ${score}/100 (grade ${grade}) — page ${page.score}, headers ${headers.score} (${headers.grade}), agent files ${agentFileScore}.\n\n## Quick fixes\n${quickFixes.slice(0,12).map(q=>`- ${q.fix}`).join("\n")||"- None"}\n`;
   return { ...page, score, grade, pageScore:page.score, headers, agentFiles, agentFileScore,
     quickFixes, markdown, truncated:f.truncated,
-    note:"One public URL + agent-discovery files. Static HTML/headers only, not a pentest or rendered-browser audit." };
+    note:"One public URL + agent-discovery files. Static HTML/headers only (incl. WCAG static subset; contrast/keyboard not checked), not a pentest or rendered-browser audit." };
 }
 
 // --- Cheap single checks ($0.002 routes) ---
@@ -364,13 +464,16 @@ export async function probeX402(raw, method = "POST") {
 // bundle $0.004). Demand: Agent Reader agent-ready $0.004, Delynith
 // ai-readiness $0.005 (round-demand.md). Pure combiner + one home fetch
 // reused for meta/headers, plus /llms.txt and /robots.txt fetches.
-export function combineAgentReady({ meta, llms, robots, headers, url }) {
+export function combineAgentReady({ meta, llms, robots, headers, url, redirectChain = [], requestedUrl = null }) {
   const parts = { meta, llms, robots, headers };
   const score = Math.round((meta.score + llms.score + robots.score + headers.score) / 4);
   const grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : score >= 40 ? "D" : "F";
   const fixes = Object.entries(parts).flatMap(([k, p]) =>
     (p.fixes || []).map((f) => `${k}: ${f}`));
-  return { check: "agent-ready", url, score, grade,
+  return { check: "agent-ready", url, requestedUrl: requestedUrl || url,
+    redirectChain, redirectHops: redirectChain.length,
+    crossHostRedirect: Boolean(requestedUrl && new URL(requestedUrl).hostname !== new URL(url).hostname),
+    score, grade,
     verdict: score >= 75 ? "agent-ready: AI crawlers/agents can read and trust this site"
       : score >= 50 ? "partly agent-ready: fix list below, llms/robots first"
       : "not agent-ready: agents likely cannot read/trust this site yet",
@@ -391,7 +494,8 @@ export async function agentReadyUrl(raw) {
   };
   const [llms, robots] = await Promise.all([
     fetchPart("/llms.txt", analyzeLlms), fetchPart("/robots.txt", analyzeRobots)]);
-  return combineAgentReady({ meta, llms, robots, headers, url: home.finalUrl });
+  return combineAgentReady({ meta, llms, robots, headers, url: home.finalUrl,
+    redirectChain: home.redirectChain || [], requestedUrl: u.href });
 }
 export async function checkUrl(kind, raw, opts = {}) {
   const u = await assertPublicUrl(raw);
@@ -549,31 +653,190 @@ export async function prepayUrl(raw, method = "POST") {
     note: "Unpaid probe only — no payment sent to target. Verdict is evidence, not a guarantee." };
 }
 
-// --- URL safety / trust verdict ($0.005 route, lane2 31 Dec 2026) ---
-// Demand: "check website is safe before paying" / "url safety check" top
-// Bazaar results $0.002-$0.01 with PAY/DON'T PAY verdict language; agent
-// readiness $0.0018-$0.02. Richer variant = agent-ready bundle + weighted
-// security headers + explicit trust verdict + reasons. No payment sent to
-// target, public URL only, SSRF guard inherited from agentReadyUrl.
-export function combineTrustVerdict(agentReady) {
+// --- URL safety / trust verdict ($0.005 route, lane2 31 Dec 2026; v7) ---
+// v7 adds a real phishing-blocklist lookup + redirect-hop reporting.
+// Source (free, public, fetched at runtime, cached 6h, 6s timeout, 16MB
+// cap): MetaMask eth-phishing-detect src/config.json — "blacklist" hosts
+// (198k entries when checked 31 Dec 2026) + "whitelist". The list itself
+// is never republished in our output; only the matched host/entry for the
+// queried URL is reported, with attribution. Licence: Don't Be A Dick
+// Public License v1.2 — runtime lookup only.
+// Honesty rules: a fetch/parse failure or stale-only data is reported as
+// status "unknown" and caps the verdict at CAUTION (never fake SAFE);
+// "not_listed" means only "not in this one list", never "safe".
+// A listed requested host is NOT fetched at all (verdict from the list).
+// Redirect hops come from fetchCapped, which re-validates every hop with
+// assertPublicUrl (SSRF guard) and caps at 3 hops.
+export const PHISHING_SOURCE = {
+  name: "MetaMask eth-phishing-detect",
+  url: "https://raw.githubusercontent.com/MetaMask/eth-phishing-detect/master/src/config.json",
+  repo: "https://github.com/MetaMask/eth-phishing-detect",
+  license: "Don't Be A Dick Public License v1.2 (runtime lookup only, list not republished)",
+};
+const PHISHING_TTL_MS = 6 * 60 * 60 * 1000;
+let phishingCache = null; // {blacklist:Set, whitelist:Set, fetchedAt, entries, version}
+let phishingInflight = null;
+export function resetPhishingBlocklistCache() { phishingCache = null; phishingInflight = null; }
+const normHost = (h) => String(h || "").trim().toLowerCase().replace(/^\*\./, "").replace(/\.$/, "");
+async function fetchPhishingConfig(fetchImpl) {
+  const res = await fetchImpl(PHISHING_SOURCE.url, {
+    signal: AbortSignal.timeout(6000),
+    headers: { "user-agent": "GabbarAuditBot/0.1 (AI agent; x402 url-safety blocklist lookup)" },
+  });
+  if (!res.ok) throw new Error(`blocklist HTTP ${res.status}`);
+  const cap = 16 * 1024 * 1024;
+  let text;
+  if (res.body?.getReader) {
+    const reader = res.body.getReader(); const chunks = []; let total = 0;
+    for (;;) { const { done, value } = await reader.read(); if (done) break;
+      total += value.length;
+      if (total > cap) { await reader.cancel().catch(() => {}); throw new Error("blocklist response too large"); }
+      chunks.push(value); }
+    text = Buffer.concat(chunks).toString("utf8");
+  } else text = await res.text();
+  if (Buffer.byteLength(text) > cap) throw new Error("blocklist response too large");
+  const cfg = JSON.parse(text);
+  if (!Array.isArray(cfg.blacklist) || cfg.blacklist.length < 1000)
+    throw new Error("blocklist config shape unexpected (no blacklist array)");
+  return { blacklist: new Set(cfg.blacklist.map(normHost).filter(Boolean)),
+    whitelist: new Set((cfg.whitelist || []).map(normHost).filter(Boolean)),
+    entries: cfg.blacklist.length, version: cfg.version ?? null, fetchedAt: Date.now() };
+}
+export async function loadPhishingBlocklist(opts = {}) {
+  const now = opts.now ?? Date.now();
+  if (phishingCache && now - phishingCache.fetchedAt < PHISHING_TTL_MS)
+    return { ...phishingCache, stale: false };
+  if (!phishingInflight) {
+    phishingInflight = fetchPhishingConfig(opts.fetchImpl || fetch)
+      .then((cfg) => { phishingCache = cfg; return cfg; })
+      .finally(() => { phishingInflight = null; });
+  }
+  try { return { ...(await phishingInflight), stale: false }; }
+  catch (e) {
+    if (phishingCache) return { ...phishingCache, stale: true, refreshError: String(e.message || e) };
+    throw e;
+  }
+}
+// Longest-suffix match wins: a specific blacklist entry beats a whitelist
+// parent, and a whitelist entry beats a blacklist parent.
+function suffixMatch(host, set) {
+  const labels = normHost(host).split(".").filter(Boolean);
+  for (let i = 0; i + 1 < labels.length; i++) {
+    const cand = labels.slice(i).join(".");
+    if (set.has(cand)) return cand;
+  }
+  return null;
+}
+export function matchPhishingHost(host, list) {
+  const black = suffixMatch(host, list.blacklist);
+  if (!black) return null;
+  const white = suffixMatch(host, list.whitelist);
+  if (white && white.split(".").length >= black.split(".").length) return null;
+  return black;
+}
+export async function checkPhishingHosts(hosts, opts = {}) {
+  const checkedHosts = [...new Set((hosts || []).map(normHost).filter(Boolean))];
+  const base = { source: PHISHING_SOURCE.name, sourceUrl: PHISHING_SOURCE.url, checkedHosts };
+  let list;
+  try { list = opts.list || await loadPhishingBlocklist(opts); }
+  catch (e) {
+    return { ...base, status: "unknown", listed: [], entries: null, fetchedAt: null,
+      error: `blocklist fetch failed: ${String(e.message || e)} — phishing status UNKNOWN, not safe` };
+  }
+  const listed = checkedHosts
+    .map((host) => ({ host, matchedEntry: matchPhishingHost(host, list) }))
+    .filter((x) => x.matchedEntry);
+  return { ...base, status: listed.length ? "listed" : "not_listed", listed,
+    entries: list.entries, listVersion: list.version ?? null,
+    fetchedAt: new Date(list.fetchedAt).toISOString(),
+    cacheAgeSeconds: Math.max(0, Math.round(((opts.now ?? Date.now()) - list.fetchedAt) / 1000)),
+    stale: Boolean(list.stale),
+    ...(list.refreshError ? { refreshError: list.refreshError } : {}),
+    meaning: listed.length
+      ? "host is on the MetaMask eth-phishing-detect blacklist — do not open, connect a wallet, or pay"
+      : "host not found in this one blocklist — that is NOT proof the site is safe" };
+}
+export function combineTrustVerdict(agentReady, safety = null) {
   const p = agentReady.parts;
-  const score = Math.round((p.headers.score * 2 + p.meta.score + p.llms.score + p.robots.score) / 5);
-  const grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : score >= 40 ? "D" : "F";
-  const verdict = score >= 75 ? "TRUST: safe to cite/pay with normal care"
-    : score >= 50 ? "CAUTION: verify manually before paying or citing"
-    : "DO_NOT_TRUST_YET: weak security/agent signals, do not pay yet";
+  const phishing = safety?.phishing || { status: "unknown", listed: [], checkedHosts: [],
+    source: PHISHING_SOURCE.name, sourceUrl: PHISHING_SOURCE.url,
+    error: "blocklist not checked in this call — phishing status UNKNOWN, not safe" };
+  const redirectChain = safety?.redirectChain ?? agentReady.redirectChain ?? [];
+  const redirectHops = safety?.redirectHops ?? agentReady.redirectHops ?? redirectChain.length;
+  const requestedUrl = safety?.requestedUrl ?? agentReady.requestedUrl ?? agentReady.url;
+  const crossHostRedirect = safety?.crossHostRedirect ?? agentReady.crossHostRedirect ??
+    Boolean(requestedUrl && agentReady.url &&
+      new URL(requestedUrl).hostname !== new URL(agentReady.url).hostname);
+  let score = Math.round((p.headers.score * 2 + p.meta.score + p.llms.score + p.robots.score) / 5);
   const reasons = [
     `security headers ${p.headers.score}/100 (grade ${p.headers.grade || "?"})`,
     `meta/identity ${p.meta.score}/100`, `llms.txt ${p.llms.score}/100`,
     `robots AI-crawler access ${p.robots.score}/100`,
   ];
-  return { check: "trust-verdict", url: agentReady.url, score, grade, verdict,
-    payVerdict: score >= 75 ? "PAY_OK" : score >= 50 ? "VERIFY_FIRST" : "DO_NOT_PAY_YET",
+  if (phishing.status === "listed") {
+    score = 0;
+    reasons.unshift(`PHISHING BLOCKLIST HIT: ${phishing.listed.map((x) => `${x.host} (entry ${x.matchedEntry})`).join(", ")} on ${phishing.source}`);
+  } else if (phishing.status === "not_listed") {
+    reasons.push(`not in ${phishing.source} blacklist (${phishing.entries} entries, fetched ${phishing.fetchedAt}${phishing.stale ? ", STALE cache" : ""}) — absence is not proof of safety`);
+  } else {
+    score = Math.min(score, 74);
+    reasons.push(`phishing blocklist UNKNOWN (${phishing.error || "lookup failed"}) — verdict capped at CAUTION, never SAFE`);
+  }
+  if (redirectHops >= 2) { score = Math.max(0, score - 5); reasons.push(`${redirectHops} redirect hops before the final page`); }
+  else reasons.push(`${redirectHops} redirect hop(s)`);
+  if (crossHostRedirect) { score = Math.max(0, score - 5); reasons.push(`redirects cross-host: ${requestedUrl} -> ${agentReady.url}`); }
+  const grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : score >= 40 ? "D" : "F";
+  const verdict = phishing.status === "listed"
+    ? "DO_NOT_TRUST: phishing blocklist hit — do not open, connect or pay"
+    : score >= 75 ? "TRUST: no blocklist hit and strong signals; cite/pay with normal care"
+    : score >= 50 ? "CAUTION: verify manually before paying or citing"
+    : "DO_NOT_TRUST_YET: weak security/agent signals, do not pay yet";
+  return { check: "trust-verdict", url: agentReady.url, requestedUrl, score,
+    riskScore: 100 - score, grade, verdict,
+    safetyVerdict: phishing.status === "listed" ? "BLOCK"
+      : phishing.status === "unknown" || score < 75 ? "CAUTION" : "NO_BLOCKLIST_HIT",
+    payVerdict: phishing.status === "listed" || score < 50 ? "DO_NOT_PAY_YET"
+      : score >= 75 ? "PAY_OK" : "VERIFY_FIRST",
+    phishing,
+    redirects: { hops: redirectHops, chain: redirectChain, crossHost: crossHostRedirect,
+      requestedUrl, finalUrl: agentReady.url },
     reasons, parts: p, fixes: agentReady.fixes,
-    note: "Signal check only, not a guarantee of safety or legitimacy." };
+    note: "Signal + one phishing blocklist check only, not a guarantee of safety or legitimacy. not_listed is not SAFE." };
 }
-export async function trustVerdictUrl(raw) {
-  return combineTrustVerdict(await agentReadyUrl(raw));
+export async function trustVerdictUrl(raw, opts = {}) {
+  // Pre-check the requested host first (before DNS/fetch): a listed host is
+  // never fetched, and still gets a BLOCK verdict if its DNS is dead.
+  const parsed = new URL(raw);
+  if (!["http:", "https:"].includes(parsed.protocol)) throw new Error("only http/https URLs");
+  if (parsed.username || parsed.password) throw new Error("URLs with embedded credentials are not auditable");
+  const pre = await checkPhishingHosts([parsed.hostname], opts);
+  if (pre.status === "listed") {
+    return { check: "trust-verdict", url: parsed.href, requestedUrl: parsed.href, score: 0, riskScore: 100,
+      grade: "F", verdict: "DO_NOT_TRUST: phishing blocklist hit — do not open, connect or pay",
+      safetyVerdict: "BLOCK", payVerdict: "DO_NOT_PAY_YET", phishing: pre,
+      redirects: { hops: 0, chain: [], crossHost: false, requestedUrl: parsed.href, finalUrl: null },
+      reasons: [`PHISHING BLOCKLIST HIT: ${pre.listed.map((x) => `${x.host} (entry ${x.matchedEntry})`).join(", ")} on ${pre.source}`,
+        "listed host was not fetched"],
+      parts: null, fixes: ["Do not open this URL, connect a wallet, or pay it."],
+      note: "Signal + one phishing blocklist check only, not a guarantee of safety or legitimacy. not_listed is not SAFE." };
+  }
+  const u = await assertPublicUrl(parsed.href);
+  let agentReady;
+  try { agentReady = await agentReadyUrl(u.href); }
+  catch (e) {
+    // Target unreachable: still report blocklist state honestly, then fail
+    // as before (no fabricated score for a page we could not read).
+    e.phishing = pre;
+    throw e;
+  }
+  const hosts = [u.hostname, ...agentReady.redirectChain.flatMap((h) =>
+    [new URL(h.from).hostname, new URL(h.to).hostname]),
+    new URL(agentReady.url).hostname];
+  const phishing = pre.status === "unknown" && hosts.every((h) => h === u.hostname)
+    ? pre : await checkPhishingHosts(hosts, opts);
+  return combineTrustVerdict(agentReady, { phishing,
+    redirectChain: agentReady.redirectChain, redirectHops: agentReady.redirectHops,
+    requestedUrl: u.href, crossHostRedirect: agentReady.crossHostRedirect });
 }
 
 // --- Package safety pre-install verdict ($0.005, lane B 31 Dec 2026) ---

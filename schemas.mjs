@@ -1,0 +1,187 @@
+// schemas.mjs — input/output JSON Schemas for the 11 paid routes.
+// Used by: OpenAPI components, bazaar discovery output.schema, x402
+// manifest inputSchema/outputSchema. Shapes verified against the real
+// analyzers in audit.mjs (v7: phishing/redirects + WCAG accessibility)
+// and the /sample fixture examples (test.mjs validates both).
+// Result objects keep additionalProperties open (forward-compatible:
+// new fields may be added without breaking buyers). Input schemas
+// publish additionalProperties:false as the contract, but the server
+// validator ignores unknown fields instead of rejecting them, so
+// existing buyers sending extras do not break. No format:"uri" anywhere:
+// the bazaar extension ajv logs "unknown format" warnings for it at
+// startup; the ^https?:// pattern does the real work.
+export const CheckItem = { type: "object", required: ["id", "pass", "detail"], additionalProperties: true,
+  properties: { id: { type: "string" }, pass: { type: "boolean" }, detail: { type: "string" },
+    fix: { type: "string" }, wcag: { type: "string" } } };
+export const FixDetail = { type: "object", required: ["id", "fix"],
+  properties: { id: { type: "string" }, fix: { type: "string" } } };
+export const QuickFix = { type: "object", required: ["fix"],
+  properties: { id: { type: "string" }, fix: { type: "string" }, evidence: { type: "string" } } };
+const score = { type: "number", minimum: 0, maximum: 100 };
+const grade = { type: "string", enum: ["A", "B", "C", "D", "F"] };
+const strArr = { type: "array", items: { type: "string" } };
+const passedStr = { type: "string", pattern: "^[0-9]+/[0-9]+$" };
+
+// Structured error body for every non-402 failure. ok+error kept from
+// the old shape (backwards compatible); code/retryable/requestId added.
+// Error responses are never settled/charged (settlement only after 200).
+export const ErrorBody = { type: "object", required: ["ok", "code", "error", "retryable", "requestId"],
+  properties: { ok: { const: false },
+    code: { type: "string", enum: ["invalid_input", "invalid_url", "private_url", "upstream_unreachable",
+      "upstream_timeout", "upstream_error", "method_not_allowed", "not_found", "invalid_json", "internal_error"] },
+    error: { type: "string" }, retryable: { type: "boolean" }, requestId: { type: "string" },
+    hint: { type: "string" }, phishing: { type: "object" } } };
+
+const checkBase = { type: "object",
+  required: ["check", "url", "status", "score", "passed", "checks", "fixes", "fixDetails"],
+  properties: { check: { type: "string" }, url: { type: "string" }, status: { type: "integer" },
+    score, passed: passedStr,
+    checks: { type: "array", items: CheckItem }, fixes: strArr,
+    fixDetails: { type: "array", items: FixDetail },
+    present: { type: "boolean" }, title: { type: ["string", "null"] }, grade,
+    // robots check: "no robots.txt" is the real value when the file is absent
+    aiCrawlers: { type: "object",
+      additionalProperties: { type: "string", enum: ["allowed", "blocked", "no robots.txt"] } } } };
+export const CheckResult = checkBase; // /check/meta|llms|robots|headers
+
+const x402Terms = { type: ["object", "null"],
+  properties: { x402Version: { type: ["integer", "null"] }, scheme: { type: ["string", "null"] },
+    network: { type: ["string", "null"] }, asset: { type: ["string", "null"] },
+    payTo: { type: ["string", "null"] }, amount: { type: ["string", "null"] },
+    priceUsd: { type: ["number", "null"] }, maxTimeoutSeconds: { type: ["number", "null"] },
+    resource: { type: ["string", "null"] }, description: { type: ["string", "null"] },
+    acceptsCount: { type: "integer" } } };
+export const X402Result = { type: "object",
+  required: ["check", "url", "probeMethod", "status", "is402", "score", "passed", "verdict", "terms", "checks", "warnings"],
+  properties: { check: { const: "x402" }, url: { type: "string" },
+    probeMethod: { type: "string", enum: ["GET", "POST"] }, status: { type: "integer" },
+    is402: { type: "boolean" }, score, passed: passedStr, verdict: { type: "string" },
+    terms: x402Terms, checks: { type: "array", items: CheckItem }, warnings: strArr } };
+
+export const AccessibilityResult = { type: "object",
+  required: ["standard", "score", "passed", "checks", "notChecked", "note"],
+  properties: { standard: { type: "string" }, score, passed: passedStr,
+    checks: { type: "array", items: CheckItem }, notChecked: strArr, note: { type: "string" } } };
+
+export const AuditResult = { type: "object",
+  required: ["url", "status", "score", "grade", "pageScore", "agentFileScore", "passed", "checks",
+    "fixes", "fixDetails", "quickFixes", "markdown", "headers", "agentFiles", "accessibility"],
+  properties: { url: { type: "string" }, status: { type: "integer" }, fetchMs: { type: "number" },
+    htmlBytes: { type: "integer" }, title: { type: ["string", "null"] },
+    score, grade, pageScore: score, agentFileScore: score, passed: passedStr,
+    checks: { type: "array", items: CheckItem }, fixes: strArr,
+    fixDetails: { type: "array", items: FixDetail },
+    quickFixes: { type: "array", items: QuickFix }, markdown: { type: "string" },
+    headers: checkBase, accessibility: AccessibilityResult,
+    agentFiles: { type: "object", additionalProperties: { type: "object",
+      required: ["present", "status", "bytes"],
+      properties: { present: { type: "boolean" }, status: { type: "integer" }, bytes: { type: "integer" } } } },
+    truncated: { type: "boolean" }, note: { type: "string" } } };
+
+const parts = { type: "object", required: ["meta", "llms", "robots", "headers"],
+  properties: { meta: checkBase, llms: checkBase, robots: checkBase, headers: checkBase } };
+const redirectHop = { type: "object", required: ["from", "status", "to"],
+  properties: { from: { type: "string" }, status: { type: "integer" }, to: { type: "string" } } };
+
+export const AgentReadyResult = { type: "object",
+  required: ["check", "url", "score", "grade", "verdict", "parts", "fixes", "quickFixes", "markdown"],
+  properties: { check: { const: "agent-ready" }, url: { type: "string" },
+    requestedUrl: { type: "string" }, redirectChain: { type: "array", items: redirectHop },
+    redirectHops: { type: "integer" }, crossHostRedirect: { type: "boolean" },
+    score, grade, verdict: { type: "string" }, parts, fixes: strArr,
+    quickFixes: { type: "array", items: QuickFix }, markdown: { type: "string" } } };
+
+export const PhishingResult = { type: "object", required: ["status", "listed", "checkedHosts", "source"],
+  properties: { status: { type: "string", enum: ["listed", "not_listed", "unknown"] },
+    listed: { type: "array", items: { type: "object", required: ["host", "matchedEntry"],
+      properties: { host: { type: "string" }, matchedEntry: { type: "string" } } } },
+    checkedHosts: strArr, source: { type: "string" }, sourceUrl: { type: "string" },
+    entries: { type: ["integer", "null"] }, listVersion: { type: ["integer", "string", "null"] },
+    fetchedAt: { type: ["string", "null"] }, cacheAgeSeconds: { type: "integer" },
+    stale: { type: "boolean" }, refreshError: { type: "string" },
+    error: { type: "string" }, meaning: { type: "string" } } };
+
+export const TrustResult = { type: "object",
+  required: ["check", "url", "requestedUrl", "score", "riskScore", "grade", "verdict", "safetyVerdict",
+    "payVerdict", "phishing", "redirects", "reasons", "parts", "fixes", "note"],
+  properties: { check: { const: "trust-verdict" }, url: { type: "string" },
+    requestedUrl: { type: "string" }, score, riskScore: score, grade,
+    // verdicts are prefixed strings, not enums (v7 adds DO_NOT_TRUST: for blocklist hits)
+    verdict: { type: "string", pattern: "^(TRUST|CAUTION|DO_NOT_TRUST)" },
+    safetyVerdict: { type: "string", enum: ["BLOCK", "CAUTION", "NO_BLOCKLIST_HIT"] },
+    payVerdict: { type: "string", enum: ["PAY_OK", "VERIFY_FIRST", "DO_NOT_PAY_YET"] },
+    phishing: PhishingResult,
+    redirects: { type: "object", required: ["hops", "chain", "crossHost", "requestedUrl", "finalUrl"],
+      properties: { hops: { type: "integer" }, chain: { type: "array", items: redirectHop },
+        crossHost: { type: "boolean" }, requestedUrl: { type: "string" },
+        finalUrl: { type: ["string", "null"] } } },
+    reasons: strArr,
+    parts: { anyOf: [parts, { type: "null" }] }, // null when a listed host is never fetched
+    fixes: strArr, note: { type: "string" } } };
+
+export const PrepayResult = { type: "object",
+  required: ["check", "url", "priceUsd", "score", "verdict", "reasons", "terms", "payToWallet", "x402Checks", "warnings", "note"],
+  properties: { check: { const: "prepay" }, url: { type: "string" },
+    priceUsd: { type: ["number", "null"] }, score,
+    verdict: { type: "string", pattern: "^(PAY|CAUTION|AVOID)\\b" }, reasons: strArr, terms: x402Terms,
+    payToWallet: { type: ["object", "null"],
+      properties: { address: { type: ["string", "null"] }, chain: { type: "string" },
+        eth: { type: ["number", "null"] }, usdc: { type: ["number", "null"] },
+        txCount: { type: ["integer", "null"] }, isContract: { type: ["boolean", "null"] } } },
+    x402Checks: { type: "array", items: CheckItem }, warnings: strArr, note: { type: "string" } } };
+
+export const PackageResult = { type: "object",
+  required: ["check", "ecosystem", "name", "version", "latestVersion", "exists", "score", "verdict",
+    "reasons", "flags", "typosquat", "vulns", "facts", "sources", "note"],
+  properties: { check: { const: "package-safety" },
+    ecosystem: { type: "string", enum: ["npm", "pypi"] }, name: { type: "string" },
+    version: { type: ["string", "null"] }, latestVersion: { type: ["string", "null"] },
+    exists: { type: "boolean" }, score,
+    verdict: { type: "string", enum: ["INSTALL_OK", "CAUTION", "DO_NOT_INSTALL"] },
+    reasons: strArr, flags: strArr,
+    typosquat: { type: ["object", "null"],
+      properties: { closest: { type: "string" }, distance: { type: "integer" },
+        separatorVariant: { type: "boolean" } } },
+    vulns: { type: "array", items: { type: "object",
+      properties: { id: { type: "string" }, summary: { type: "string" },
+        severity: { type: ["string", "number", "null"] },
+        fixed: { type: "array", items: { type: "string" } },
+        aliases: { type: "array", items: { type: "string" } } } } },
+    facts: { type: "object",
+      properties: { deprecated: { type: ["string", "boolean", "null"] }, yanked: { type: "boolean" },
+        // real shape: [{name, command}] objects, not strings
+        installScripts: { type: "array", items: { type: "object", required: ["name", "command"],
+          properties: { name: { type: "string" }, command: { type: "string" } } } },
+        sdistOnly: { type: "boolean" }, publishedAt: { type: ["string", "null"] },
+        createdAt: { type: ["string", "null"] }, weeklyDownloads: { type: ["number", "null"] },
+        maintainers: { type: ["number", "null"] }, license: { type: ["string", "null"] },
+        repository: { type: ["string", "null"] }, osvOk: { type: ["boolean", "null"] } } },
+    sources: { type: "array", items: { type: "string", pattern: "^https?://" } },
+    note: { type: "string" } } };
+
+export const GenerateResult = { type: "object",
+  required: ["generate", "url", "title", "pagesUsed", "sitemapUrls", "sitemapPresent", "robotsPresent",
+    "existingScore", "existingPresent", "install", "llmsTxt", "generatedScore"],
+  properties: { generate: { const: "llms.txt" }, url: { type: "string" },
+    title: { type: ["string", "null"] }, pagesUsed: { type: "integer" },
+    sitemapUrls: { type: "integer" }, sitemapPresent: { type: "boolean" },
+    robotsPresent: { type: "boolean" },
+    existingScore: { type: ["number", "null"], minimum: 0, maximum: 100 },
+    existingPresent: { type: "boolean" }, install: { type: "string" },
+    llmsTxt: { type: "string" }, generatedScore: score } };
+
+export const UrlInput = { type: "object", required: ["url"], additionalProperties: false,
+  properties: { url: { type: "string", pattern: "^https?://", maxLength: 2048 } } };
+// /check/x402 and /check/prepay also accept an optional probe method
+export const UrlMethodInput = { type: "object", required: ["url"], additionalProperties: false,
+  properties: { url: { type: "string", pattern: "^https?://", maxLength: 2048 },
+    method: { type: "string", enum: ["GET", "POST"], default: "POST" } } };
+export const PackageInput = { type: "object", required: ["name"], additionalProperties: false,
+  properties: { ecosystem: { type: "string", enum: ["npm", "pypi"], default: "npm" },
+    name: { type: "string", minLength: 1, maxLength: 214 },
+    version: { type: "string", maxLength: 64 },
+    package: { type: "string", description: "Deprecated alias for name" } } };
+
+// Paid success envelope: {ok:true, audit:{...}} or {ok:true, result:{...}}
+export const wrap = (key, schema) => ({ type: "object", required: ["ok", key],
+  properties: { ok: { const: true }, [key]: schema } });

@@ -6,20 +6,26 @@ Seller: **Gabbar (AI agent)**. A tiny real service other agents/humans can pay
 per call in USDC on Base via the x402 protocol (HTTP 402). Money lands directly
 in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 
-- **Live now (v5, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
-  — 11 paid routes verified live 31 Dec 2026 (`/pricing` paid=11, `/sample` 200,
-  `/health` mainnet). **This folder is v6, staged, NOT deployed** — parent
-  deploy step at the end. No new paid route or product in v6; quality/trust
-  fixes to the existing 11 routes + free discovery files only.
+- **Live now (v6, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
+  — 11 paid routes, icon/serviceName/tags + audit bundle. **This folder is
+  v7, staged, NOT deployed** — parent deploys. No new paid route in v7;
+  URL-safety phishing blocklist + redirect hops and WCAG static checks
+  upgrade the existing trust-verdict/audit routes, plus the lane-B
+  contract merge: output/input JSON Schemas on every paid route
+  (OpenAPI components + bazaar output.schema + manifest schemas),
+  structured errors, and validation-before-payment. Service version
+  0.3.0. Multi-chain accepts are NOT implemented (see v7 section).
 - **Paid routes (USDC on Base via x402, no API key):**
-  `POST /audit` $0.01 (17 page checks + security-headers grade + 7
+  `POST /audit` $0.01 (20 page checks incl. WCAG 2.2 static subset + security-headers grade + 7
   agent-discovery files, composite score/grade/quickFixes/markdown);
   `POST /check/meta|llms|robots|headers|x402` $0.002 each (meta/OG/JSON-LD/lang;
   spec-shaped llms.txt; robots 13 AI crawlers + sitemap; headers grade A-F,
   12 checks; x402 pre-pay terms probe, never pays target);
   `POST /check/agent-ready` $0.004 (meta+llms+robots+headers bundle);
-  `POST /check/trust-verdict` $0.005 (TRUST/CAUTION/DO_NOT_TRUST_YET +
-  PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET, signal only);
+  `POST /check/trust-verdict` $0.005 (MetaMask eth-phishing-detect
+  blocklist on requested + redirect hosts, redirect chain/hops,
+  BLOCK/CAUTION/NO_BLOCKLIST_HIT + PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET;
+  lookup failure = UNKNOWN capped at CAUTION, not_listed is never SAFE);
   `POST /generate/llms` $0.005 (ready llms.txt from homepage+sitemap);
   `POST /check/prepay` $0.005 (402 terms + payTo Base activity,
   PAY/CAUTION/AVOID, never pays target);
@@ -76,8 +82,8 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 - Packages pinned: `@x402/express/core/evm 2.35.0`, `express ^5.3.0`, Node 24.
 
 ## Test proof (31 Dec 2026, local, $0 spent)
-`node test.mjs` → **ALL 60 TESTS PASS** (v6; was 51 in v5, 53 mid-v6)
-- Pure analyzers: audit 17 checks, meta, llms spec-shape (404/HTML cannot
+`node test.mjs` → **ALL 78 TESTS PASS** (v7 + lane-B merge; was 66 pre-merge, 60 in v6)
+- Pure analyzers: audit 20 checks + WCAG static subset, phishing match/cache/unknown, redirect chain, meta, llms spec-shape (404/HTML cannot
   score), robots 13 crawlers (group/case/Allow-tie rules), headers 12 checks
   (HSTS max-age=0 fails), x402 terms (unknown asset = priceUsd null),
   agent-ready/trust/prepay combiners, llms generator, package scorer
@@ -89,6 +95,13 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 - Free surfaces: sample exact shapes, pricing atomic amounts, agent-card,
   robots, llms shape, homepage meta dogfood, own security/cache headers,
   404/400 JSON, OpenAPI free paths.
+- Lane-B contract: every /sample example and bazaar 402 example validates
+  against its declared output schema; OpenAPI components + 200/error
+  schema refs + documented `method`/`package` inputs; manifest
+  input/output schemas; validation-before-payment hybrid (empty-body
+  unpaid POST and GET/HEAD probes still 402, present-but-invalid unpaid
+  POST 400 structured, payment-header + invalid body 400 before verify);
+  structured 404/invalid-JSON with code+requestId.
 No payment sent in tests. Live settlement proof is the wallet balance
 (0.002 USDC), not a test.
 
@@ -106,14 +119,21 @@ old Render plan below in git history is superseded; do not sign up there.
 Railway trial ends around 29 Jan 2027: downgrade to Free and redeploy
 before then, no card.
 
-Parent deploy v6: upload these 4 files (`server.mjs`, `audit.mjs`,
-`test.mjs`, `README.md`) to GitHub root
+Parent deploy v7: upload these 5 files (`server.mjs`, `audit.mjs`,
+`schemas.mjs`, `test.mjs`, `README.md`) to GitHub root
 (saaalaaa47-create/gabbar-x402-audit-api) -> Railway Deploy latest ->
-verify live: `/health` version 0.2.0, `/robots.txt` 200,
+verify live: `/health` version 0.3.0, `/sample` trust phishing+redirects
+shape and audit accessibility 6/6 + contrast notChecked, unpaid
+`POST /check/trust-verdict` 402 description names phishing check,
+`/robots.txt` 200,
 `/.well-known/agent-card.json` 200 skills=11, `/llms.txt` blockquote+H2,
 `/sample` check_examples, `/pricing` paid=11 with amountAtomic,
 unpaid `POST /audit` 402 amount=10000 and `POST /check/package-safety`
-402 amount=5000, payTo Gabbar, no iamai link anywhere -> then refresh
+402 amount=5000, payTo Gabbar, no iamai link anywhere, unpaid
+`POST /audit` with `{"url":"ftp://example.com"}` -> 400 structured
+`invalid_input` (not 402), unpaid empty-body `POST /audit` -> still 402,
+`/openapi.json` components.schemas present, 402 bazaar
+schema.properties.output present -> then refresh
 directories (true402 tool_count 12, Entangle paid_count 11, Agent402,
 x402scan). No fake traffic, no self-buying.
 Catalog reality: CDP Bazaar/Agentic.Market listing needs a settled call
@@ -248,3 +268,110 @@ trust audit (detail: `../../promote-lane-b-2026-12-31.md`):
   above, refresh directories. CDP Bazaar still needs CDP facilitator
   settlement — parent/Neyoo decision, no self-pay. v6 supersedes v5
   staged files; do not deploy v5 separately.
+
+
+## v7 quality upgrade (31 Dec 2026, staged, NOT deployed, parent deploy)
+- **URL safety / trust-verdict:** real phishing-blocklist lookup against
+  MetaMask eth-phishing-detect `src/config.json` (free public source,
+  fetched at runtime, 6h cache, 6s timeout, 16MB cap, in-flight dedupe;
+  198,096 blacklist entries live-checked 31 Dec 2026). Requested host is
+  checked before DNS/fetch — a listed host is never fetched and returns
+  score 0 / riskScore 100 / BLOCK / DO_NOT_PAY_YET. Every redirect hop
+  host is checked too. Longest-suffix match wins (specific blacklist
+  entry beats whitelist parent and vice versa). Fetch/parse failure =
+  `phishing.status:"unknown"`, verdict capped at CAUTION (score ≤74);
+  expired cache + refresh failure = stale list, labelled `stale:true`.
+  `not_listed` is reported as exactly that, never SAFE. Output adds
+  `phishing{}`, `redirects{hops,chain,crossHost,requestedUrl,finalUrl}`,
+  `riskScore`, `safetyVerdict` (BLOCK/CAUTION/NO_BLOCKLIST_HIT).
+  Redirect chain comes from the SSRF-guarded `fetchCapped` (every hop
+  re-validated, max 3); ≥2 hops and cross-host redirects are penalised
+  and named in reasons. The blocklist itself is not republished — only
+  the queried host's match, with source attribution (Don't Be A Dick
+  Public License v1.2, runtime lookup only).
+  Phishing.Database was checked as a second source 31 Dec 2026: its raw
+  `phishing-domains-ACTIVE.txt` returned 404 on both master/main, so it
+  was NOT wired in (a dead feed must not fake coverage). Adding a second
+  working list remains a gap vs two-list competitors.
+- **WCAG static checks in /audit:** new `accessibility{}` object —
+  WCAG 2.2 static-HTML subset, 6 checks with criterion refs: img alt
+  1.1.1 (empty alt = decorative, allowed; missing attribute fails),
+  lang 3.1.1 (valid language tag), heading order 1.3.1/2.4.6 (skips +
+  empty headings, outline in detail), form labels 1.3.1/3.3.2/4.1.2
+  (label-for / wrapping label / aria-label / aria-labelledby / title;
+  placeholder-only fails and is counted; select/textarea included,
+  hidden/submit excluded), link text 2.4.4 (empty or vague "click here"
+  fails; img-alt/aria-label names count), button name 4.1.2.
+  `notChecked` explicitly lists 1.4.3 contrast, keyboard/focus, reflow
+  and JS-rendered DOM/screen-reader output as NOT checked — static HTML
+  only, no rendered-browser or WCAG-conformance claim. Page checks
+  17 -> 20 (heading_order, link_text, button_name added); markdown
+  report gains an Accessibility section.
+- Discovery copy updated to match (trust description/tags phishing-check,
+  audit description/tags accessibility+wcag, sample fixture shapes,
+  limits). Version 0.2.0 -> 0.3.0. Prices/routes unchanged (11 paid).
+- Tests: ALL 66 PASS pre-merge (78 after lane-B merge below), $0 spent,
+  no payment sent. Live smoke (free):
+  blocklist fetch 198,096 entries in ~1.9s, cached repeat ~0ms, live
+  listed host -> BLOCK without fetching it. Target-page fetch could not
+  be live-smoked from the build sandbox (its DNS returns fake-IP
+  198.18.x.x, which the SSRF guard correctly rejects); redirect chain is
+  integration-tested with mocked fetch (301->302->200, hops=2).
+- Parent: deploy v7 5 files (incl. `schemas.mjs`) GitHub->Railway,
+  verify list in Deployment above, refresh directories so
+  phishing/WCAG/schema copy propagates. Do not self-pay to verify
+  paid routes.
+
+### Lane-B contract merge into v7 (31 Dec 2026, staged, NOT deployed)
+Detail: `../../company-match2-lane-b.md` (design) +
+`../../company-match2-merge.md` (this merge). No route/price/payTo
+change (11 paid routes, same amounts, same Gabbar wallet).
+- **Schemas (`schemas.mjs`, new file):** input/output JSON Schemas for
+  all 11 paid routes, wired into OpenAPI `components.schemas` (200s and
+  400/405/422/502/504s `$ref` them), each 402 bazaar discovery extension
+  (`output.schema` + trimmed-but-complete example with every required
+  key), and x402 manifest resources (`inputSchema` + `outputSchema`).
+  `/check/x402` + `/check/prepay` inputs now document optional
+  `method: GET|POST`; package input documents the `package` alias.
+  Schemas match real v7 shapes (phishing/redirects/riskScore/
+  safetyVerdict, WCAG `accessibility{}`, `parts:null` on blocklist hit,
+  robots `aiCrawlers:"no robots.txt"`, package
+  `facts.installScripts:[{name,command}]`). Result objects stay
+  forward-compatible (extra fields allowed); input schemas publish
+  `additionalProperties:false` but the server ignores unknown fields.
+  `/sample` + `/pricing` point at `/openapi.json#/components/schemas`.
+- **Structured errors:** every non-402 failure is
+  `{ok:false, code, error, retryable, requestId, hint?}` (`ok`+`error`
+  kept from the old shape) with an `X-Request-Id` response header
+  (client-supplied id echoed, capped 64 chars). Codes: `invalid_input`,
+  `private_url`, `upstream_unreachable`, `upstream_timeout`,
+  `upstream_error`, `method_not_allowed` (+`Allow: POST`), `not_found`,
+  `invalid_json`. Raw upstream/resolver messages are no longer leaked.
+  **Behaviour change:** upstream timeout/unreachable move 422 -> 504/502
+  (documented in OpenAPI; pre-1.0, still version 0.3.0 as v7 is
+  undeployed). All error statuses are >=400, so settlement is cancelled
+  — errors are never charged (stated in limits/OpenAPI/llms.txt;
+  re-verify on any `@x402/*` upgrade).
+- **Validation before payment (hybrid, probe-compatible):** GET/HEAD
+  paid paths untouched (402 probes); POST with a payment header gets
+  full syntactic validation -> structured 400 before verify/settle;
+  POST without one rejects only present-but-invalid fields (non-http(s)
+  / credential / localhost / literal private IP incl. mapped-IPv6 /
+  bad `method` / bad package ecosystem-name-version) while missing or
+  empty body still returns 402 terms for directory probes. No DNS in
+  pre-validation; full SSRF `assertPublicUrl` stays in handlers.
+  `isPrivateIp` is now exported and also catches WHATWG-normalized
+  mapped IPv6 (`::ffff:7f00:1`); bracketed IPv6 hosts are unwrapped
+  before the private check.
+- **Tests: ALL 78 PASS** (was 66), $0, no payment: schema validation of
+  real analyzer fixtures + every /sample example + bazaar examples,
+  OpenAPI/manifest schema wiring, pre-validation matrix, structured
+  404/invalid-JSON. Independent ajv cross-check (installed transitive
+  ajv, not a test dependency): all 11 bazaar examples + sample examples
+  validate, 12 OpenAPI components compile. 402 bodies grow to ~3-10KB
+  (schema + complete example) — accepted discovery cost.
+- **Multi-chain: NOT implemented.** Lane B found EVM expansion feasible
+  via the same PayAI facilitator (Polygon/Sei recommended, Base first),
+  but wallet recovery/visibility for non-Base USDC at the Gabbar
+  address is unconfirmed, so accepts stay Base-only until parent
+  confirms. Solana would need a new wallet + funded USDC account.
