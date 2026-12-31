@@ -9,7 +9,7 @@ import http from "node:http";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
   PackageResult, GenerateResult, ErrorBody, Receipt, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
 import assert from "node:assert";
-import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, analyzeDomainAuth, checkDomainAuth, analyzeSitemap, analyzeSecurityTxt, analyzeCanonicalHreflang, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, analyzeStaticContrast, contrastRatio, parseCssColor, extractTlsChain, LOOKALIKE_BRANDS, LOOKALIKE_BRAND_COUNT, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety, scoringEvidence, gradeFor } from "./audit.mjs";
+import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, analyzeDomainAuth, checkDomainAuth, analyzeSitemap, analyzeSecurityTxt, analyzeCanonicalHreflang, analyzeStructuredData, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, analyzeStaticContrast, contrastRatio, parseCssColor, extractTlsChain, LOOKALIKE_BRANDS, LOOKALIKE_BRAND_COUNT, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety, scoringEvidence, gradeFor } from "./audit.mjs";
 
 const PAY_TO = "0x18422236484b899438833c60aE719E6C0E14Dd50";
 let n = 0;
@@ -18,7 +18,7 @@ const ok = (name) => console.log(`PASS ${++n}. ${name}`);
 // 1) audit logic
 const good = analyzeHtml(
   `<html lang="en"><head><meta charset="utf-8"><title>A Very Good Website Title Here</title>
-   <meta name="description" content="${"x".repeat(80)}"><meta name="viewport" content="width=device-width"><meta property="og:title" content="T"><link rel="canonical" href="https://example.com/"><script type="application/ld+json">{}</script></head>
+   <meta name="description" content="${"x".repeat(80)}"><meta name="viewport" content="width=device-width"><meta property="og:title" content="T"><link rel="canonical" href="https://example.com/"><script type="application/ld+json">{\"@context\":\"https://schema.org\",\"@type\":\"WebSite\",\"name\":\"Example\",\"url\":\"https://example.com/\"}</script></head>
    <body><h1>Hi</h1><h2>Section</h2><a href="/a">Alpha page</a><a href="/b">Beta page</a><a href="/c">Gamma page</a><img src="a.png" alt=""><form><label>Email <input type="email"></label></form><button>Send</button></body></html>`,
   "https://example.com/", 200, 300, { "content-encoding": "gzip" });
 assert.equal(good.score, 100, JSON.stringify(good.checks));
@@ -38,7 +38,7 @@ const meta = analyzeMeta(
   `<html lang="en"><head><title>A Very Good Website Title Here</title><meta name="description" content="${"x".repeat(80)}">
    <meta name="viewport" content="width=device-width"><meta property="og:title" content="T">
    <meta property="og:image" content="https://example.com/i.png"><link rel="canonical" href="https://example.com/">
-   <script type="application/ld+json">{}</script></head><body><h1>Hi</h1></body></html>`,
+   <script type="application/ld+json">{\"@context\":\"https://schema.org\",\"@type\":\"WebSite\",\"name\":\"Example\",\"url\":\"https://example.com/\"}</script></head><body><h1>Hi</h1></body></html>`,
   "https://example.com/", 200);
 assert.equal(meta.score, 100, JSON.stringify(meta.checks));
 ok(`check/meta fixture scores 100 (${meta.passed})`);
@@ -415,6 +415,27 @@ assert.equal(chCross.canonical.crossHost, true);
 assert.ok(chCross.issues.some((i) => i.includes("different host") && i.includes("verify")));
 assert.equal(good.canonicalHreflang.canonical.selfReferencing, true, "analyzeHtml carries canonicalHreflang, score unchanged");
 ok("v13 canonical+hreflang: self/x-default clean, multi+relative+invalid+duplicate flagged, absent hreflang ok, cross-host verify");
+// v14 JSON-LD validity: {} / broken JSON no longer pass; graph types, absent honest
+const sdGood = analyzeStructuredData(`<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"Example","url":"https://example.com/"},{"@type":["Organization","LocalBusiness"],"name":"Example"}]}</script>`);
+assert.equal(sdGood.validBlocks, 1); assert.equal(sdGood.hasGraph, true);
+assert.deepEqual(sdGood.types, ["WebSite", "Organization", "LocalBusiness"]);
+assert.equal(sdGood.schemaOrgContext, true); assert.equal(sdGood.issues.length, 0, sdGood.issues.join(";"));
+assert.ok(sdGood.notChecked.some((x) => x.includes("rich-result")), "rich results honestly notChecked");
+const sdEmpty = analyzeStructuredData(`<script type="application/ld+json">{}</script>`);
+assert.equal(sdEmpty.validBlocks, 1); assert.equal(sdEmpty.types.length, 0);
+assert.ok(sdEmpty.issues.some((i) => i.includes("no @type")), "{} flagged, not a pass");
+const sdBroken = analyzeStructuredData(`<script type='application/ld+json'>{"@type":"WebSite",}</script><script type="application/ld+json"></script>`);
+assert.equal(sdBroken.invalidBlocks, 1); assert.equal(sdBroken.emptyBlocks, 1);
+assert.ok(sdBroken.issues.some((i) => i.includes("invalid JSON")) && sdBroken.fixes.length >= 2);
+const sdNone = analyzeStructuredData(`<html><body>hi</body></html>`);
+assert.equal(sdNone.present, false);
+assert.ok(sdNone.issues[0].includes("no JSON-LD block in static HTML"), "absent worded precisely, never no-structured-data claim");
+const sdVocab = analyzeStructuredData(`<script type="application/ld+json">{"@context":"https://example.org/vocab","@type":"Thing"}</script>`);
+assert.ok(sdVocab.issues.some((i) => i.includes("not schema.org") && i.includes("verify")));
+const metaEmptyLd = analyzeMeta(`<html lang="en"><head><title>A Very Good Website Title Here</title><script type="application/ld+json">{}</script></head><body><h1>Hi</h1></body></html>`, "https://example.com/", 200);
+assert.equal(metaEmptyLd.checks.find((c) => c.id === "json_ld").pass, false, "meta {} JSON-LD fails json_ld (false pass closed)");
+assert.equal(good.structuredData.types[0], "WebSite", "analyzeHtml carries structuredData, score unchanged");
+ok("v14 JSON-LD: graph types+schema.org clean, {}/broken/empty flagged never pass, absent precise, non-schema verify");
 
 // WCAG static: good/bad fixtures, placeholder is not a label, empty alt ok
 assert.equal(good.accessibility.passed, "6/6"); assert.equal(good.accessibility.score, 100);
@@ -634,7 +655,7 @@ assertSchema(GenerateResult, { generate: "llms.txt", url: "https://example.com/"
 const fixtureReceipt = { report_id: "11111111-1111-4111-8111-111111111111",
   route: "POST /check/meta", method: "POST", price: "$0.002", priceUsdc: "0.002",
   amountAtomic: "2000", currency: "USDC", network: "Base mainnet", networkId: "eip155:8453",
-  payTo: PAY_TO, serviceVersion: "0.9.0", issuedAt: "2026-12-31T00:00:00.000Z",
+  payTo: PAY_TO, serviceVersion: "0.10.0", issuedAt: "2026-12-31T00:00:00.000Z",
   requestId: "fixture", input: { url: "https://example.com" }, sample: true,
   note: "Report reference; settlement proof is the x402 payment-response header." };
 assertSchema(Receipt, fixtureReceipt, "Receipt fixture");
@@ -927,7 +948,7 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
-    assert.equal(sample.version, "0.9.0", "sample version 0.9.0");
+    assert.equal(sample.version, "0.10.0", "sample version 0.10.0");
     assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
       "sample contrastStatic not rendered");
     assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
@@ -957,7 +978,7 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.9.0", "openapi version");
+    assert.equal(openapi.info.version, "0.10.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
@@ -1073,7 +1094,7 @@ async function challenge(mode, port) {
     assert.equal(st.status, 200, "status 200");
     assert.equal(st.headers.get("cache-control"), "no-store", "status never cached");
     const stJson = await st.json();
-    assert.equal(stJson.version, "0.9.0", "status version");
+    assert.equal(stJson.version, "0.10.0", "status version");
     assert.equal(stJson.paidRoutes, 11, "status paidRoutes 11 (no new paid route)");
     assert.equal(stJson.payTo.toLowerCase(), PAY_TO.toLowerCase(), "status payTo unchanged");
     assert.ok(Number.isInteger(stJson.uptimeSeconds) && stJson.uptimeSeconds >= 0, "status process uptime");
@@ -1118,7 +1139,7 @@ async function challenge(mode, port) {
     const healthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(healthRes.headers.get("cache-control"), "no-store", "health never cached");
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.version, "0.9.0", "health version 0.9.0");
+    assert.equal(healthJson.version, "0.10.0", "health version 0.10.0");
     assert.ok(Number.isInteger(healthJson.uptimeSeconds), "health uptimeSeconds");
     ok(`${mode}: v10 cache policy (SWR+ETag 304 discovery, no-store health/status/402, Vary Accept) + rate-limit headers`);
     // OpenAPI examples + free paths + sample scoring shapes
@@ -1230,7 +1251,7 @@ async function challenge(mode, port) {
       assert.equal(ex.receipt.payTo.toLowerCase(), PAY_TO.toLowerCase(), `v11 sample ${route} receipt.payTo`);
       assert.equal(ex.receipt.networkId, mode === "mainnet" ? "eip155:8453" : "eip155:84532",
         `v11 sample ${route} receipt.networkId`);
-      assert.equal(ex.receipt.serviceVersion, "0.9.0", `v11 sample ${route} receipt.serviceVersion`);
+      assert.equal(ex.receipt.serviceVersion, "0.10.0", `v11 sample ${route} receipt.serviceVersion`);
       assert.equal(ex.receipt.sample, true, `v11 sample ${route} receipt labelled sample`);
       assert.ok(!Number.isNaN(Date.parse(ex.receipt.issuedAt)), `v11 sample ${route} receipt.issuedAt`);
       assert.ok(ex.receipt.input && typeof ex.receipt.input === "object", `v11 sample ${route} receipt.input`);
@@ -1293,7 +1314,10 @@ async function challenge(mode, port) {
     assert.equal(sample.audit_example.audit.canonicalHreflang.hreflang.xDefault, true, "v13 sample canonicalHreflang");
     assert.equal(sample.check_examples.meta.result.canonicalHreflang.canonical.selfReferencing, true, "v13 sample meta canonicalHreflang");
     assert.equal(sample.audit_example.audit.canonicalHreflang.issues.length, 0, "v13 sample fixture clean");
-    ok(`${mode}: v12 MCP discovery (manifest/tools/list, tools/call payment-required no free exec) + sample domainAuth/agentFileDetails/canonicalHreflang`);
+    assert.deepEqual(sample.audit_example.audit.structuredData.types, ["WebSite", "Organization"], "v14 sample structuredData types");
+    assert.equal(sample.check_examples.meta.result.structuredData.issues.length, 0, "v14 sample meta structuredData clean");
+    assert.equal(sample.audit_example.audit.structuredData.validBlocks, 1, "v14 sample JSON-LD valid");
+    ok(`${mode}: v12 MCP discovery (manifest/tools/list, tools/call payment-required no free exec) + sample domainAuth/agentFileDetails/canonicalHreflang/structuredData`);
     return terms;
   } finally {
     srv.kill("SIGTERM");

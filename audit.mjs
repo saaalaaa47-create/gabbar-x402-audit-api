@@ -59,7 +59,7 @@ const FIX_GUIDANCE = {
   og_title: 'Add <meta property="og:title" content="...">.',
   og_image: 'Add <meta property="og:image" content="https://.../share.png">.',
   canonical: 'Add <link rel="canonical" href="https://.../this-page">.',
-  json_ld: 'Add <script type="application/ld+json"> structured data.',
+  json_ld: 'Add valid JSON-LD: <script type="application/ld+json"> with @context https://schema.org and an @type entity (broken/empty {} blocks do not count).',
   html_lang: 'Set <html lang="en"> (or the page language).',
   llms_present: "Publish /llms.txt at the site root (text/plain, UTF-8).",
   llms_h1: "Start /llms.txt with an H1: # Site name.",
@@ -409,6 +409,76 @@ export function analyzeCanonicalHreflang(html, finalUrl) {
       "canonical target HTTP status/indexability (target page not fetched)"] };
 }
 
+
+// --- JSON-LD structured-data validity (v14) ---
+// Presence-only json_ld check upgraded: a block must parse as JSON and
+// carry at least one @type entity to pass ({} / broken JSON previously
+// passed — a false pass). Same static HTML, no extra fetch, check count
+// and score formula unchanged. Rich-result eligibility, microdata/RDFa
+// and JS-injected JSON-LD are NOT checked and never claimed; absent
+// JSON-LD is worded as such, never "no structured data".
+export function analyzeStructuredData(html) {
+  const blocks = [...String(html).matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)]
+    .filter((m) => { const t = (attrOf(m[1], "type") || "").toLowerCase().trim();
+      return t === "application/ld+json" || t.startsWith("application/ld+json;"); })
+    .map((m) => m[2]);
+  const issues = [], fixes = [], parseErrors = [], types = new Set(), contexts = new Set();
+  let validBlocks = 0, invalidBlocks = 0, emptyBlocks = 0, entityCount = 0;
+  let hasContext = false, schemaOrgContext = false, hasGraph = false;
+  const visit = (node, depth) => {
+    if (!node || typeof node !== "object" || depth > 6 || entityCount >= 100) return;
+    if (Array.isArray(node)) { for (const v of node) visit(v, depth + 1); return; }
+    const ctx = node["@context"];
+    if (ctx != null) {
+      hasContext = true;
+      const vals = Array.isArray(ctx) ? ctx : [ctx];
+      for (const v of vals) {
+        const strs = typeof v === "string" ? [v]
+          : (v && typeof v === "object" ? Object.values(v).filter((x) => typeof x === "string") : []);
+        for (const x of strs) { contexts.add(x.slice(0, 120)); if (/schema\.org/i.test(x)) schemaOrgContext = true; }
+      }
+    }
+    if (Array.isArray(node["@graph"])) hasGraph = true;
+    const t = node["@type"], ts = Array.isArray(t) ? t : (t ? [t] : []);
+    const clean = ts.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim().slice(0, 80));
+    if (clean.length) { entityCount++; for (const x of clean) types.add(x); }
+    for (const [k, v] of Object.entries(node))
+      if (k !== "@context" && v && typeof v === "object") visit(v, depth + 1);
+  };
+  const analyzed = blocks.slice(0, 20);
+  for (const raw of analyzed) {
+    const text = raw.trim().replace(/^<!--/, "").replace(/-->$/, "")
+      .replace(/^<!\[CDATA\[/, "").replace(/\]\]>$/, "").trim();
+    if (!text) { emptyBlocks++; continue; }
+    try { const parsed = JSON.parse(text); validBlocks++; visit(parsed, 0); }
+    catch (e) { invalidBlocks++; if (parseErrors.length < 5) parseErrors.push(String(e.message || e).slice(0, 120)); }
+  }
+  const norm = analyzed.map((b) => b.trim()).filter(Boolean);
+  const duplicates = norm.length - new Set(norm).size;
+  if (!blocks.length) { issues.push("no JSON-LD block in static HTML (microdata/RDFa/JS-injected not checked)");
+    fixes.push('Add <script type="application/ld+json"> with @context https://schema.org and an @type (e.g. WebSite/Organization).'); }
+  if (emptyBlocks) { issues.push(`${emptyBlocks} empty JSON-LD block(s)`);
+    fixes.push("Remove or fill empty application/ld+json script blocks."); }
+  if (invalidBlocks) { issues.push(`${invalidBlocks} JSON-LD block(s) are invalid JSON — parsers/search ignore them (${parseErrors[0] || "parse error"})`);
+    fixes.push("Fix JSON-LD syntax (valid JSON: quoted keys, no trailing commas/comments) and re-validate."); }
+  if (validBlocks && !types.size) { issues.push("JSON-LD parses but has no @type entity (e.g. {}) — not usable structured data");
+    fixes.push("Give the JSON-LD an @type entity, e.g. {\"@context\":\"https://schema.org\",\"@type\":\"WebSite\",\"name\":\"...\",\"url\":\"...\"}"); }
+  if (types.size && !hasContext) { issues.push("JSON-LD entities have no @context — verify the vocabulary is intended");
+    fixes.push('Add "@context":"https://schema.org" to the JSON-LD block.'); }
+  else if (hasContext && !schemaOrgContext) { issues.push(`JSON-LD @context is not schema.org (${[...contexts].join(", ") || "object context"}) — verify intentional vocabulary`);
+    fixes.push("Use https://schema.org as @context unless another vocabulary is intentional."); }
+  if (duplicates > 0) { issues.push(`${duplicates} duplicate identical JSON-LD block(s) — verify intentional`);
+    fixes.push("Remove duplicate identical JSON-LD blocks; keep one block per entity set."); }
+  if (blocks.length > analyzed.length) issues.push(`only first ${analyzed.length}/${blocks.length} JSON-LD blocks analyzed (cap) — counts are a floor`);
+  return { present: blocks.length > 0, blockCount: blocks.length, analyzedBlocks: analyzed.length,
+    validBlocks, invalidBlocks, emptyBlocks, entityCount, types: [...types].slice(0, 50),
+    hasContext, schemaOrgContext, contexts: [...contexts].slice(0, 10), hasGraph,
+    parseErrors, issues, fixes,
+    notChecked: ["rich-result eligibility / search-engine structured-data validation (not run)",
+      "microdata/RDFa and JS-injected JSON-LD (static HTML only)",
+      "per-type required-property completeness (types reported, not validated against schema.org)"] };
+}
+
 export function analyzeHtml(html, finalUrl, status, ms, headers) {
   const get = (re) => (html.match(re)?.[1] ?? "").trim();
   const title = get(/<title[^>]*>([^<]*)<\/title>/i);
@@ -435,7 +505,8 @@ export function analyzeHtml(html, finalUrl, status, ms, headers) {
   const canonicalHreflang=analyzeCanonicalHreflang(html, finalUrl);
   const canonical=canonicalHreflang.canonical.present;
   const og=/property=["']og:(title|image)["']/i.test(html);
-  const jsonld=/application\/ld\+json/i.test(html);
+  const structuredData=analyzeStructuredData(html);
+  const jsonld=structuredData.validBlocks>0&&structuredData.types.length>0;
   const h2s=[...html.matchAll(/<h2[\s>]/gi)].length;
   const links=[...html.matchAll(/<a\b[^>]*href=/gi)].length;
 
@@ -444,7 +515,7 @@ export function analyzeHtml(html, finalUrl, status, ms, headers) {
     {id:"charset",pass:charset,detail:charset?"charset declared":"missing charset"},
     {id:"canonical",pass:canonical,detail:canonical?`canonical ${canonicalHreflang.canonical.resolvedUrl || canonicalHreflang.canonical.href || "(no href)"} selfReferencing=${canonicalHreflang.canonical.selfReferencing} count=${canonicalHreflang.canonical.count}`:"missing canonical"},
     {id:"open_graph",pass:og,detail:og?"og tags present":"missing og:title/og:image"},
-    {id:"json_ld",pass:jsonld,detail:jsonld?"structured data present":"missing JSON-LD"},
+    {id:"json_ld",pass:jsonld,detail:jsonld?`valid JSON-LD: ${structuredData.types.join(",")} (${structuredData.validBlocks}/${structuredData.blockCount} block(s) parse)`:(structuredData.present?`JSON-LD present but unusable: ${structuredData.issues.join("; ")}`:"no JSON-LD block in static HTML")},
     {id:"heading_structure",pass:h2s>0,detail:`${h2s} h2 tags`},
     {id:"links_present",pass:links>=3,detail:`${links} links`},
     {id:"form_labels",pass:a11yById.form_labels.pass,detail:a11yById.form_labels.detail},
@@ -455,7 +526,7 @@ export function analyzeHtml(html, finalUrl, status, ms, headers) {
   const passed = checks.filter((c) => c.pass).length;
   return {
     url: finalUrl, status, fetchMs: ms, htmlBytes: Buffer.byteLength(html),
-    title, accessibility: a11y, canonicalHreflang, score: Math.round((passed / checks.length) * 100),
+    title, accessibility: a11y, canonicalHreflang, structuredData, score: Math.round((passed / checks.length) * 100),
     passed: `${passed}/${checks.length}`, checks, scoring: scoringEvidence(checks),
     fixes: checks.filter((c) => !c.pass).map((c) => c.id),
     fixDetails: fixDetailsFor(checks),
@@ -588,8 +659,9 @@ export async function auditUrl(raw) {
     ...Object.entries(agentFiles).filter(([,v])=>!v.present).map(([k])=>({id:k,fix:`Publish ${k} for agent discovery/trust`,evidence:"not found"})),
     ...(agentFileDetails.sitemap.present ? agentFileDetails.sitemap.fixes.map((fx)=>({id:"sitemap_depth",fix:fx,evidence:agentFileDetails.sitemap.issues.join("; ")})) : []),
     ...(agentFileDetails.securityTxt.present ? agentFileDetails.securityTxt.fixes.map((fx)=>({id:"security_txt_depth",fix:fx,evidence:agentFileDetails.securityTxt.issues.join("; ")})) : []),
-    ...page.canonicalHreflang.fixes.filter((fx)=>!page.fixDetails.some((d)=>d.fix===fx)).map((fx)=>({id:"canonical_hreflang",fix:fx,evidence:page.canonicalHreflang.issues.join("; ")}))];
-  const markdown=`# Website audit: ${f.finalUrl}\n\nScore ${score}/100 (grade ${grade}) — page ${page.score}, headers ${headers.score} (${headers.grade}), agent files ${agentFileScore}.\nCanonical: ${page.canonicalHreflang.canonical.resolvedUrl || "missing"} (self-referencing=${page.canonicalHreflang.canonical.selfReferencing}); hreflang: ${page.canonicalHreflang.hreflang.count} alternate(s), x-default=${page.canonicalHreflang.hreflang.xDefault}. Issues: ${page.canonicalHreflang.issues.join("; ") || "none"}.\n\n## Quick fixes\n${quickFixes.slice(0,12).map(q=>`- ${q.fix}`).join("\n")||"- None"}\n`;
+    ...page.canonicalHreflang.fixes.filter((fx)=>!page.fixDetails.some((d)=>d.fix===fx)).map((fx)=>({id:"canonical_hreflang",fix:fx,evidence:page.canonicalHreflang.issues.join("; ")})),
+    ...page.structuredData.fixes.filter((fx)=>!page.fixDetails.some((d)=>d.fix===fx)).map((fx)=>({id:"structured_data",fix:fx,evidence:page.structuredData.issues.join("; ")}))];
+  const markdown=`# Website audit: ${f.finalUrl}\n\nScore ${score}/100 (grade ${grade}) — page ${page.score}, headers ${headers.score} (${headers.grade}), agent files ${agentFileScore}.\nCanonical: ${page.canonicalHreflang.canonical.resolvedUrl || "missing"} (self-referencing=${page.canonicalHreflang.canonical.selfReferencing}); hreflang: ${page.canonicalHreflang.hreflang.count} alternate(s), x-default=${page.canonicalHreflang.hreflang.xDefault}. Issues: ${page.canonicalHreflang.issues.join("; ") || "none"}.\nJSON-LD: ${page.structuredData.validBlocks}/${page.structuredData.blockCount} block(s) valid, types=${page.structuredData.types.join(",") || "none"}. Issues: ${page.structuredData.issues.join("; ") || "none"}.\n\n## Quick fixes\n${quickFixes.slice(0,12).map(q=>`- ${q.fix}`).join("\n")||"- None"}\n`;
   return { ...page, score, grade, pageScore:page.score, headers, agentFiles, agentFileDetails, agentFileScore,
     scoring: weightedScoring("weighted composite: round(pageScore*0.6 + headersScore*0.25 + agentFileScore*0.15); pageScore/headersScore are equal-weight check scores (see page.scoring/headers.scoring), agentFileScore = round(presentAgentFiles/7*100)",
       { pageScore: page.score, pageWeight: 0.6, headersScore: headers.score, headersWeight: 0.25,
@@ -610,11 +682,11 @@ export function analyzeMeta(html, finalUrl, status) {
     { id: "og_title", pass: og("title"), detail: og("title") ? "present" : "missing og:title" },
     { id: "og_image", pass: og("image"), detail: og("image") ? "present" : "missing og:image" },
     { id: "canonical", pass: base.canonicalHreflang.canonical.present, detail: base.canonicalHreflang.canonical.present ? `canonical ${base.canonicalHreflang.canonical.resolvedUrl || "(no href)"} selfReferencing=${base.canonicalHreflang.canonical.selfReferencing}; hreflang ${base.canonicalHreflang.hreflang.count} alternate(s)` : "missing canonical link" },
-    { id: "json_ld", pass: /application\/ld\+json/i.test(html), detail: /application\/ld\+json/i.test(html) ? "present" : "missing structured data for AI/search" },
+    { id: "json_ld", pass: base.structuredData.validBlocks > 0 && base.structuredData.types.length > 0, detail: base.structuredData.types.length ? `valid JSON-LD types: ${base.structuredData.types.join(",")}` : (base.structuredData.present ? `JSON-LD present but unusable: ${base.structuredData.issues.join("; ")}` : "no JSON-LD block in static HTML") },
     { id: "html_lang", pass: /<html[^>]+lang=["'][a-z-]+["']/i.test(html), detail: html.match(/<html[^>]+lang=["']([a-z-]+)["']/i)?.[1] || "missing lang attribute" },
   ];
   const passed = checks.filter((c) => c.pass).length;
-  return { check: "meta", url: finalUrl, status, title: base.title, canonicalHreflang: base.canonicalHreflang,
+  return { check: "meta", url: finalUrl, status, title: base.title, canonicalHreflang: base.canonicalHreflang, structuredData: base.structuredData,
     score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
     checks, scoring: scoringEvidence(checks),
     fixes: checks.filter((c) => !c.pass).map((c) => c.id), fixDetails: fixDetailsFor(checks) };

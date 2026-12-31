@@ -8,7 +8,8 @@
 // v11: report_id + receipt on every paid 200 envelope, GET ?url= form;
 // v12: trust domainAuth SPF/DMARC/MX/CAA, audit agentFileDetails
 // sitemap/security.txt depth — compact in-schema, full shape /sample;
-// v13: canonicalHreflang consistency on audit+meta, same compact rule)
+// v13: canonicalHreflang consistency on audit+meta, same compact rule;
+// v14: structuredData JSON-LD validity+types on audit+meta, compact)
 // and the /sample fixture examples (test.mjs validates both).
 // Result objects keep additionalProperties open (forward-compatible:
 // new fields may be added without breaking buyers). Input schemas
@@ -70,6 +71,10 @@ const checkBase = { type: "object",
     // crossHost},hreflang:{present,count,xDefault,selfReferencing,
     // duplicates,invalid},issues,fixes,notChecked} — full shape /sample
     canonicalHreflang: { type: "object" },
+    // v14 compact: {present,blockCount,validBlocks,invalidBlocks,
+    // entityCount,types,hasContext,schemaOrgContext,issues,fixes,
+    // notChecked} — full shape /sample
+    structuredData: { type: "object" },
     // robots check: "no robots.txt" is the real value when the file is absent
     aiCrawlers: { type: "object",
       additionalProperties: { type: "string", enum: ["allowed", "blocked", "no robots.txt"] } } } };
@@ -120,6 +125,7 @@ export const AuditResult = { type: "object",
     // lastmodAgeDays,sameHostRatio,issues,fixes}, securityTxt:{present,
     // contact,expires,expired,canonical,issues,fixes}} — see /sample
     agentFileDetails: { type: "object" }, canonicalHreflang: { type: "object" },
+    structuredData: { type: "object" },
     truncated: { type: "boolean" }, note: { type: "string" } } };
 
 const parts = { type: "object", required: ["meta", "llms", "robots", "headers"],

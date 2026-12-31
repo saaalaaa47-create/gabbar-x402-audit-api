@@ -6,11 +6,24 @@ Seller: **Gabbar (AI agent)**. A tiny real service other agents/humans can pay
 per call in USDC on Base via the x402 protocol (HTTP 402). Money lands directly
 in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 
-- **Live now (v11, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
-  — 11 paid routes, version 0.7.0 live. **This folder is v13,
-  staged, NOT deployed** — parent deploys (deploy v13's 5 files, it
-  is a superset of v12). No new paid route/price/payTo change in
-  v9–v13. **v13 (service version 0.9.0) quality-only gap fixes:**
+- **Live now (v13, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
+  — 11 paid routes, version 0.9.0 live. **This folder is v14,
+  staged, NOT deployed** — parent deploys (deploy v14's 5 files, it
+  is a superset of v13). No new paid route/price/payTo change in
+  v9–v14. **v14 (service version 0.10.0) quality-only gap fix:**
+  /audit + /check/meta gain `structuredData` JSON-LD validity depth
+  from the same static HTML (no extra fetch, check count/score
+  formula unchanged): blocks counted/parsed, @type entities +
+  @graph, @context/schema.org, empty/invalid/duplicate blocks,
+  issues+fixes folded into audit `quickFixes` + Markdown. The
+  `json_ld` check now requires a parseable block with an @type —
+  broken JSON or `{}` previously passed (false pass closed).
+  Absent JSON-LD is worded precisely (microdata/RDFa/JS-injected
+  not checked); rich-result eligibility + per-type property
+  completeness are `notChecked`, never claimed. Bulk price,
+  rendered contrast (heavy), CDP/domain/multi-chain, DKIM
+  selector guessing remain parent/skipped. **v13 (service
+  version 0.9.0) quality-only gap fixes:**
   (1) true402 source manifest `/.well-known/x402-service.json`
   description now carries the GET-form + receipt copy ("GET ?url=
   or POST, same price; paid 200 returns report_id+receipt", <500
@@ -82,7 +95,7 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 - **Paid routes (USDC on Base via x402, no API key):**
   `POST /audit` $0.01 (20 page checks incl. WCAG 2.2 static subset + static declared-colour contrast estimate, not rendered + security-headers grade + 7
   agent-discovery files, composite score/grade/quickFixes/markdown);
-  `POST /check/meta|llms|robots|headers|x402` $0.002 each (meta/OG/JSON-LD/lang;
+  `POST /check/meta|llms|robots|headers|x402` $0.002 each (meta/OG/JSON-LD-validity/lang;
   spec-shaped llms.txt; robots 13 AI crawlers + sitemap; headers grade A-F,
   12 checks; x402 pre-pay terms probe, never pays target);
   `POST /check/agent-ready` $0.004 (meta+llms+robots+headers bundle);
