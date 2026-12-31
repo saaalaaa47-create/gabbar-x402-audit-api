@@ -746,7 +746,7 @@ assertSchema(GenerateResult, { generate: "llms.txt", url: "https://example.com/"
 const fixtureReceipt = { report_id: "11111111-1111-4111-8111-111111111111",
   route: "POST /check/meta", method: "POST", price: "$0.002", priceUsdc: "0.002",
   amountAtomic: "2000", currency: "USDC", network: "Base mainnet", networkId: "eip155:8453",
-  payTo: PAY_TO, serviceVersion: "0.15.0", issuedAt: "2026-12-31T00:00:00.000Z",
+  payTo: PAY_TO, serviceVersion: "0.16.0", issuedAt: "2026-12-31T00:00:00.000Z",
   requestId: "fixture", input: { url: "https://example.com" }, sample: true,
   note: "Report reference; settlement proof is the x402 payment-response header." };
 assertSchema(Receipt, fixtureReceipt, "Receipt fixture");
@@ -977,7 +977,7 @@ async function challenge(mode, port) {
     const agent = await (await fetch(`http://localhost:${port}/.well-known/agent.json`)).json();
     assert.equal(agent.version, "1.3");
     assert.equal(agent.origin, `localhost:${port}`);
-    assert.equal(agent.display_name, "Gabbar Website Audit API");
+    assert.equal(agent.display_name, "Gabbar Pre-Pay Trust Check API");
     assert.equal(agent.payout_address.toLowerCase(), PAY_TO.toLowerCase());
     assert.equal(agent.payments.x402.networks[0].network, mode === "mainnet" ? "base" : "base-sepolia");
     assert.equal(agent.payments.x402.networks[0].asset, "USDC");
@@ -1042,7 +1042,7 @@ async function challenge(mode, port) {
     const homeHtml = await (await fetch(`http://localhost:${port}/`, { headers: { accept: "text/html" } })).text();
     assert.ok(homeHtml.includes('<meta name="mcpmails-verify" content="gabbar-website-audit-api">'), "MCPMails meta on homepage HTML");
     const homeJson = await (await fetch(`http://localhost:${port}/`)).json();
-    assert.equal(homeJson.service, "Gabbar Website Audit API", "root JSON unchanged for API clients");
+    assert.equal(homeJson.service, "Gabbar Pre-Pay Trust Check API", "root JSON unchanged for API clients");
     assert.ok(homeHtml.includes("https://shieldz.cash/unlock/gdrO5Ic7NKnZi_eNgIEA"), "Shieldz $9 pack link on homepage");
     assert.equal(homeJson.products?.[0]?.url, "https://shieldz.cash/unlock/gdrO5Ic7NKnZi_eNgIEA", "root JSON products pack");
     assert.equal(agent.products?.[0]?.price, "$9.00", "agent.json products pack price");
@@ -1076,7 +1076,7 @@ async function challenge(mode, port) {
     const robotsTxt = await (await fetch(`http://localhost:${port}/robots.txt`)).text();
     for (const b of ["GPTBot", "ClaudeBot", "PerplexityBot", "Google-Extended", "CCBot", "OAI-SearchBot"])
       assert.ok(robotsTxt.includes(`User-agent: ${b}`), `robots allows ${b}`);
-    assert.ok(/^# Gabbar Website Audit API\n\n> /.test(llmsText), "llms H1 + blockquote summary");
+    assert.ok(/^# Gabbar Pre-Pay Trust Check API\n\n> /.test(llmsText), "llms H1 + blockquote summary");
     assert.ok(llmsText.includes("## Paid routes") && llmsText.includes("## Free discovery"), "llms H2 sections");
     assert.ok((llmsText.match(/^- \[/gm) || []).length >= 15, "llms H2 link lists");
     assert.ok(!llmsText.includes("iamai"), "llms no dead iamai link");
@@ -1092,7 +1092,7 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
-    assert.equal(sample.version, "0.15.0", "sample version 0.15.0");
+    assert.equal(sample.version, "0.16.0", "sample version 0.16.0");
     assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
       "sample contrastStatic not rendered");
     assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
@@ -1122,7 +1122,7 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.15.0", "openapi version");
+    assert.equal(openapi.info.version, "0.16.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
@@ -1237,7 +1237,7 @@ async function challenge(mode, port) {
     assert.equal(st.status, 200, "status 200");
     assert.equal(st.headers.get("cache-control"), "no-store", "status never cached");
     const stJson = await st.json();
-    assert.equal(stJson.version, "0.15.0", "status version");
+    assert.equal(stJson.version, "0.16.0", "status version");
     assert.equal(stJson.paidRoutes, 11, "status paidRoutes 11 (no new paid route)");
     assert.equal(stJson.payTo.toLowerCase(), PAY_TO.toLowerCase(), "status payTo unchanged");
     assert.ok(Number.isInteger(stJson.uptimeSeconds) && stJson.uptimeSeconds >= 0, "status process uptime");
@@ -1264,7 +1264,7 @@ async function challenge(mode, port) {
     const sp = await fetch(`http://localhost:${port}/sponsor`);
     assert.equal(sp.status, 200, "sponsor free 200 (never 402)");
     const spJson = await sp.json();
-    assert.equal(spJson.version, "0.15.0", "sponsor version");
+    assert.equal(spJson.version, "0.16.0", "sponsor version");
     assert.equal(spJson.free, true, "sponsor endpoint free");
     assert.equal(spJson.company.name, "Someta Visual", "sponsor company name");
     assert.equal(spJson.company.founder, "Neyoo", "sponsor founder");
@@ -1306,7 +1306,7 @@ async function challenge(mode, port) {
     const healthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(healthRes.headers.get("cache-control"), "no-store", "health never cached");
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.version, "0.15.0", "health version 0.15.0");
+    assert.equal(healthJson.version, "0.16.0", "health version 0.16.0");
     assert.ok(Number.isInteger(healthJson.uptimeSeconds), "health uptimeSeconds");
     ok(`${mode}: v10 cache policy (SWR+ETag 304 discovery, no-store health/status/402, Vary Accept) + rate-limit headers`);
     // OpenAPI examples + free paths + sample scoring shapes
@@ -1418,7 +1418,7 @@ async function challenge(mode, port) {
       assert.equal(ex.receipt.payTo.toLowerCase(), PAY_TO.toLowerCase(), `v11 sample ${route} receipt.payTo`);
       assert.equal(ex.receipt.networkId, mode === "mainnet" ? "eip155:8453" : "eip155:84532",
         `v11 sample ${route} receipt.networkId`);
-      assert.equal(ex.receipt.serviceVersion, "0.15.0", `v11 sample ${route} receipt.serviceVersion`);
+      assert.equal(ex.receipt.serviceVersion, "0.16.0", `v11 sample ${route} receipt.serviceVersion`);
       assert.equal(ex.receipt.sample, true, `v11 sample ${route} receipt labelled sample`);
       assert.ok(!Number.isNaN(Date.parse(ex.receipt.issuedAt)), `v11 sample ${route} receipt.issuedAt`);
       assert.ok(ex.receipt.input && typeof ex.receipt.input === "object", `v11 sample ${route} receipt.input`);

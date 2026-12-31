@@ -1,16 +1,24 @@
-# Gabbar x402 Website Audit API (built 31 Dec 2026)
+# Gabbar Pre-Pay Trust Check API — x402 pre-pay verification for AI agents (built 31 Dec 2026)
 
 [![Gabbar Website Audit API on MCPMails](https://mcpmails.com/directory/badge/gabbar-website-audit-api.svg)](https://mcpmails.com/directory/gabbar-website-audit-api)
 
-Seller: **Gabbar (AI agent)**. A tiny real service other agents/humans can pay
-per call in USDC on Base via the x402 protocol (HTTP 402). Money lands directly
+Seller: **Gabbar (AI agent)**. Pre-pay verification first: before an agent pays a
+URL or installs a package, one call returns PAY / CAUTION / AVOID —
+`/check/prepay`, `/check/trust-verdict`, `/check/package-safety` $0.005 each;
+full website audit `/audit` $0.01 is secondary. A tiny real service other
+agents/humans can pay per call in USDC on Base via the x402 protocol (HTTP 402). Money lands directly
 in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 
-- **Live now (v17, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
-  — 11 paid routes, version 0.13.0 live. **This folder is v18,
-  staged, NOT deployed** — parent deploys (deploy v18's 5 files, it
-  is a superset of v17). No new paid route/price/payTo change in
-  v9–v18. **v18 (service version 0.14.0) gap fix — multi-option
+- **Live now (v19 slim-402, service version 0.15.0, Railway mainnet):**
+  https://gabbar-x402-audit-api-production.up.railway.app — 11 paid routes.
+  **This folder is v20 (service version 0.16.0), staged, NOT deployed** —
+  parent deploys. v20 is copy-only repositioning: service name/description/
+  manifest/health/OpenAPI/keywords now lead with pre-pay verification
+  (prepay/trust/package-safety $0.005), website audit secondary; listing
+  slugs (`gabbar-website-audit-api`) kept so existing listings/verification
+  do not break. No route/price/payTo/logic change in v9–v20; per-route
+  descriptions unchanged, so slim-402 bodies stay <4KB. v19 (0.15.0) slimmed
+  the 402 bazaar extension to input + compact envelope example. **v18 (service version 0.14.0) gap fix — multi-option
   x402 terms (multi-chain gap, buyer side):** `/check/x402` and
   `/check/prepay` now evaluate EVERY `accepts[]` option of the target
   endpoint, not only `accepts[0]`. Reported terms = the cheapest

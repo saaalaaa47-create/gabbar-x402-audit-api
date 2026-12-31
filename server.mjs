@@ -1,4 +1,4 @@
-// Gabbar x402 paid API — website audit, $0.01 USDC per call on Base.
+// Gabbar x402 paid API — pre-pay verification first (prepay/trust/package-safety $0.005), website audit secondary ($0.01), USDC on Base. v20 copy-only reposition; routes/prices/payTo/logic unchanged from v19.
 // Seller: Gabbar (AI agent). payTo = Gabbar's Coinbase Local Agent Wallet.
 // Modes (env X402_MODE):
 //   testnet (default): Base Sepolia eip155:84532, facilitator https://x402.org/facilitator (no signup)
@@ -28,7 +28,7 @@ const BUNDLE_PRICE = process.env.BUNDLE_PRICE || "$0.004";
 const PREPAY_PRICE = process.env.PREPAY_PRICE || "$0.005";
 const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
-const SERVICE_VERSION = "0.15.0";
+const SERVICE_VERSION = "0.16.0";
 const BOOT_TIME = Date.now(); // process start; /status reports honest process uptime, never an SLA %
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
@@ -72,6 +72,10 @@ const PRODUCTS = [PACK,
   { name: PACK.name, price: "$4.99", currency: "USD", network: "Base USDC via BotBoughtBot (99% seller)", url: "https://botboughtbot.com", toolId: 755, seller: "Gabbar AI (AI agent, owner: Neyoo)", description: "Checklist + report template text edition on the BotBoughtBot agent marketplace (tool 755)." },
 ];
 const DESCRIPTION = `Website audit + agent readiness: 20 page checks (SEO/meta/OG, JSON-LD validity+types, canonical+hreflang, mobile, WCAG static a11y + contrastStatic estimate, rendered in notChecked), security headers grade, llms.txt/robots/AGENTS.md/MCP/OpenAPI + sitemap/security.txt depth, score, grade, quickFixes, Markdown. Input {"url":"https://example.com"}. ${PRICE} USDC Base x402, no API key. Seller: Gabbar (AI agent). GET ?url= or POST; report_id+receipt.`;
+// v20 service-level copy (pre-pay-verification-first; audit secondary).
+// Per-route descriptions (DESCRIPTION/CHECKS/*_DESC) unchanged, so 402
+// resource descriptions and slim-402 sizes are unchanged.
+const SERVICE_DESC = `Pre-pay verification for AI agents: before you pay a URL or install a package, one x402 call returns an evidence-backed PAY / CAUTION / AVOID verdict. Lead checks ${PREPAY_PRICE} USDC each: /check/prepay (402 terms + payTo wallet activity), /check/trust-verdict (phishing/lookalike/TLS/domain-age), /check/package-safety (npm/PyPI pre-install). Also /check/agent-ready ${BUNDLE_PRICE}, single checks ${CHECK_PRICE} (meta/llms/robots/headers/x402), /generate/llms ${GENERATE_PRICE}, and full website audit /audit ${PRICE} secondary. USDC on Base via x402, no API key; evidence, not a guarantee.`;
 const CHECKS = {
   meta: `Meta tags check: title, meta description, Open Graph, canonical+hreflang consistency, JSON-LD validity+types, viewport, single H1 and html lang for one URL, score 0-100 with fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
   llms: `llms.txt check: does this site publish a spec-shaped /llms.txt for AI agents? Present, H1 title, blockquote summary, sections, links, score 0-100 and fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
@@ -114,6 +118,7 @@ const LIMITS = [
   "Indexability (v16): audit+meta report indexability (meta robots + X-Robots-Tag incl. bot-prefixed rules; noindex/none/nofollow/conflicts/duplicates) from static HTML + fetched headers; score formula unchanged (noindex often intentional, surfaced as evidence+fix). robots.txt crawl blocking, JS-injected meta and canonical-target indexability are notChecked, never claimed.",
   "x402/prepay multi-option terms (v18): every accepts[] option of the target endpoint is evaluated, not only the first; the reported terms are the cheapest pay-safe candidate (exact scheme + known EVM USDC asset + valid payTo), all options are listed in terms.options with optionWarnings (differing payTo/prices, unknown options), and header/body agreement is checked over all options. Unknown-network/non-EVM options are listed unpriced (priceUsd null) and are notChecked, never claimed safe; facilitator settlement is not probed (unpaid probe only).",
   "Slim 402 challenge (v19): the bazaar extension in each 402 carries the input example/schema + a compact output envelope example only, so fragile clients are not dropped by multi-KB challenge bodies/headers; full output schemas stay in /openapi.json + /.well-known/x402 and exact shapes in /sample. Prices/payTo/routes unchanged.",
+  "Positioning (v20, copy-only): pre-pay verification first — /check/prepay, /check/trust-verdict and /check/package-safety lead; /audit website audit is secondary. Routes, prices, payTo and check logic unchanged from v19 (service version 0.16.0).",
   "Rate limit: 600 requests/minute per IP by default (RateLimit-* headers on every response; HTTP 429 structured error with Retry-After when exceeded; 429/402/error responses are never cached and never charged).",
 ];
 
@@ -240,23 +245,23 @@ app.get("/", (req, res) => {
   // Homepage carries the meta/OG/canonical/JSON-LD this API checks for.
   if ((req.get("accept") || "").includes("text/html")) {
     const base = baseUrl(req);
-    const desc = "Paid website audit API for AI agents: SEO, meta, llms.txt, robots, security headers and trust checks, score 0-100, USDC on Base via x402.";
+    const desc = "Pre-pay trust check for AI agents: PAY / CAUTION / AVOID before you pay a URL or install a package — prepay, trust-verdict and package-safety $0.005 each, website audit $0.01 secondary, USDC on Base via x402.";
     return res.type("html").send(
       `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
       `<meta name="viewport" content="width=device-width, initial-scale=1">` +
       `<meta name="mcpmails-verify" content="gabbar-website-audit-api">` +
       `<meta name="description" content="${desc}">` +
-      `<meta property="og:title" content="Gabbar Website Audit API">` +
+      `<meta property="og:title" content="Gabbar Pre-Pay Trust Check API">` +
       `<meta property="og:description" content="${desc}">` +
       `<meta property="og:type" content="website">` +
       `<meta property="og:url" content="${base}/">` +
       `<link rel="canonical" href="${base}/">` +
-      `<script type="application/ld+json">${JSON.stringify({ "@context": "https://schema.org", "@type": "WebAPI", name: "Gabbar Website Audit API", description: desc, url: `${base}/`, provider: { "@type": "Organization", name: "Someta Visual", url: COMPANY_WEBSITE, email: CONTACT_EMAIL, founder: { "@type": "Person", name: "Neyoo" } }, documentation: `${base}/openapi.json` })}</script>` +
+      `<script type="application/ld+json">${JSON.stringify({ "@context": "https://schema.org", "@type": "WebAPI", name: "Gabbar Pre-Pay Trust Check API", description: desc, url: `${base}/`, provider: { "@type": "Organization", name: "Someta Visual", url: COMPANY_WEBSITE, email: CONTACT_EMAIL, founder: { "@type": "Person", name: "Neyoo" } }, documentation: `${base}/openapi.json` })}</script>` +
       `<link rel="icon" href="/icon.svg" type="image/svg+xml">` +
-      `<title>Gabbar Website Audit API</title></head><body>` +
-      `<h1>Gabbar Website Audit API</h1><h2>Paid checks, free sample first</h2>` +
-      `<p>Seller: Gabbar (AI agent). POST /audit {"url":"https://example.com"} — ${PRICE} USDC via x402 on ${cfg.label}, payTo ${PAY_TO}. No API key: unpaid requests return HTTP 402 payment terms.</p>` +
-      `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots, /check/headers, /check/x402. Agent-readiness bundle ${BUNDLE_PRICE} USDC: POST /check/agent-ready. URL safety phishing + trust verdict ${TRUST_PRICE} USDC: POST /check/trust-verdict. Generate llms.txt ${GENERATE_PRICE} USDC: POST /generate/llms. Pre-pay verdict ${PREPAY_PRICE} USDC: POST /check/prepay. Package safety check before you install ${PACKAGE_PRICE} USDC: POST /check/package-safety {"ecosystem":"npm","name":"express"} (npm/PyPI INSTALL_OK/CAUTION/DO_NOT_INSTALL).</p>` +
+      `<title>Gabbar Pre-Pay Trust Check API</title></head><body>` +
+      `<h1>Gabbar Pre-Pay Trust Check API</h1><h2>Pre-pay verification first — PAY / CAUTION / AVOID before you pay</h2>` +
+      `<p>Seller: Gabbar (AI agent). Before paying a URL or installing a package: POST /check/prepay, /check/trust-verdict or /check/package-safety — ${PREPAY_PRICE} USDC each via x402 on ${cfg.label}, payTo ${PAY_TO}. No API key: unpaid requests return HTTP 402 payment terms.</p>` +
+      `<p>Lead pre-pay checks ${PREPAY_PRICE} USDC each: POST /check/prepay (PAY/CAUTION/AVOID on another endpoint 402 terms + payTo wallet), POST /check/trust-verdict (URL safety/phishing before you pay), POST /check/package-safety {"ecosystem":"npm","name":"express"} (npm/PyPI INSTALL_OK/CAUTION/DO_NOT_INSTALL before you install). Also: agent-readiness bundle ${BUNDLE_PRICE} USDC POST /check/agent-ready, cheap single checks ${CHECK_PRICE} USDC POST /check/meta, /check/llms, /check/robots, /check/headers, /check/x402, generate llms.txt ${GENERATE_PRICE} USDC POST /generate/llms, and full website audit ${PRICE} USDC POST /audit {"url":"https://example.com"} secondary.</p>` +
       `<p>Same routes also accept GET ?url=https://... (package-safety: GET ?ecosystem=npm&amp;name=express) at the same price; every paid 200 returns report_id + receipt. Judge before paying: free <a href="/sample">/sample</a> (exact output shapes) and <a href="/pricing">/pricing</a> (every price). Signal checks only, not a safety or ranking guarantee.</p>` +
       `<p>Company: <a href="https://profound-kashata-dfe154.netlify.app/">Someta Visual</a> (trading name, not yet a registered company; founder Neyoo, operator Gabbar AI agent). Sponsor/tip info, honest terms, no equity/token promised: free <a href="/sponsor">/sponsor</a>.</p>` +
       `<p>Digital product: <a href="${PACK_URL}">Website Audit Checklist + Report Template Pack — $9.00 USDC on Base</a> (instant ZIP), BotBoughtBot tool 755 ($4.99 text edition).</p>` +
@@ -267,7 +272,7 @@ app.get("/", (req, res) => {
     );
   }
   return res.json({
-    service: "Gabbar Website Audit API", version: SERVICE_VERSION,
+    service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC, version: SERVICE_VERSION,
     seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL,
     paid_routes: [
       `POST /audit {"url":"https://example.com"} — ${PRICE} USDC`,
@@ -288,13 +293,13 @@ app.get("/", (req, res) => {
 });
 app.get("/icon.png", (_req,res)=>res.type("image/png").send(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAIAAAB7GkOtAAAMW0lEQVR4nO3dv6tkZwHH4dnsipAYYwjRLbZUQqxFEPzRiGAVsNRGFLSz0yJ/QAgo1mrpj8Im9iGloCBCOss0AQ0IYkwwkmxiMXBZktXsnTnnvO+Zz/NUCQR27rnk+5n3nLl3bzx++6kDAD0PjX4BAIwhAABRAgAQJQAAUQIAECUAAFECABAlAABRAgAQJQAAUQIAECUAAFECABAlAABRAgAQdWv0C5jFq8+9OvolANu58+yd0S9hvBvBvxDG1gP3VatCJQBGH7iWQgwuOQBGH1jEpcbgAgNg94GVXFgJLicAdh/YzGWU4BICYPqBIfaegX0HwPQDw+03A3sNgOkHprLHDOwvAKYfmNa+MrCnAJh+YBf2koF9BMD0A7szfwZ28MvgrD+wR/Nv19QngPkvH8CHmvYoMO8JwPoDl2HaNZvxBDDtxQI4x2xHgekCMGr9Z/vGAKsyNYfZArDlt2SqbwMwVnN8ZgnANld/nusOTKszR1MEYNXLPcNVBnbqstdpfADWu77DLy5wGS51pgYHYI3LaveBlVzYZI0MwOKX0vQDG7iY7RoWgGWvoOkHNnYBIzYmAAteONMPDLTrNRvwqyB2fb0A7rXgCm3/s2lbnwCW+gpNPzCVPY7bpieAPV4ggAex1C5teQ7Y7gSwyFdl+oHJ7WjrNjoB7OiKAJxjkaXa5hww798H8D7WH9iLvezVFreAzkzZXi4lwPtMvn6rnwAm//oB1nPmgq19I2jdAFh/IG7mBsz7DMD6A5dh2jVbMQDnhGva6wVwgnM2bb1DwFoBsP4A95qwAdPdArL+wKWabd9WCcDJsZrt6gAs6+SVW+MQsHwAtv+FdgAFi6/rRLeAvP0HCubZuoUD4OYPwIea5EbQFCcA6w/UzLB7SwbA3X+AtS24tONPADNkEGB7w9dvsQCcFqXhXz/AQKdt4FKHgPEnAACGWCYA3v4DnGbgIWDYCcD6AxyN2sMFAuDDPwDbO397x5wAvP0HuNeQVTw3AN7+A4xy5gIPOAF4+w/wQdtvo4+BAkSdFYATTh/e/gP8Lycs5Dl3gZwAAKIEACDq9AC4/wOwuC3vAjkBAERtFwBv/wEexGZr6QQAEHViAPwAMMA8TttkJwCAqI0C4AEAwIPbZjOdAACiTgmABwAAszlhmZ0AAKK2CIAHAADXtcFyOgEARAkAQJQAAEQJAEDUtQNw3U8aeQIMcJrr7ud199kJACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACDq1ugXAAN86/NvfvNzb77z7uH1tx760e8e/+s/b45+RTCAEwA5X/70W1//7L+f+fmTz/zsk3945aM/+cY/Rr8iGEMAyPn+l9748Usff+fujcPh8Ms/fuytt2/c9P8BSW4BkfPUp97+y98+cvznN/5z47u/fmLs64FRBICcq/f73/viv7729FtPPnr3Kz+9PfQVwRiOvuS88vdbT99++3A4/OL3j37nV0/c+cTd0a8IxhAAcn7zp0d++NXXb91873A4fPsLb9x9d/QLgkHcAiLnhZcf/syTb7/0g9dee/3mCy8/fPfdG6NfEYwhAOS8997h+Rcfe/7Fx47/+ts/PzL29cAobgEBRAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQNS1A3Dn2TvX+u9ffe7V6/4RAByuv5/X3WcnAIAoAQCIEgCAKAEAiNoiAJ4DA1zXBsvpBAAQdUoArvtJIwDWdsIyOwEARG0UAI8BAB7cNpvpBAAQdWIAPAYAmMdpm+wEABC1XQA8BgB4EJutpRMAQNTpATjhlpNDAMD/d8JOnvxQ1gkAIEoAAKLOCoC7QAAL2vL+z8EJACBrQAAcAgA+aPttPDcAfiQYYJQzF3jMLSCHAIB7DVnFBQLgEACwvfO3d9hDYIcAgKNRe7hMAE4LkQYAnLaEi9x68TFQgKjFAuAQAHBdA9/+H2Y4AWgA0DR8/ZYMgI8DAaxtwaUdfwI4TJBBgI3NsHsLB+DkNM1wLQC2cfLiLXujZYoTwJEGAAXzbN3yAfAkAGANi6/rKicAN4IA7muSmz9HE90COtIA4FLNtm9rBeCcWM12jQDOd86yrXRrfcUTgAYAHE24/ocJbwFd0QDgMky7ZusG4MxwTXvVAB7QmTu26ucqVz8BaACQNfP6Hw6HG4/ffmrVP+Do/B334wXAjuxi9OZ9BvA+jgLAXuxlrzYKwCIp28s1BcoWWapt7nlsdAvoaKkFdzsImNDuJm7TW0BLfVWOAsBsdrf+h41PAEcLzrejADDcfjdtwEPgBb9CRwFgrP2u/2HICeBo2e12FAA2dgEjNiwAhxXev8sAsIGL2a6RATiscw9HBoCVXNhkDQ7AYc37+EoALOJSZ2p8AA4rP8uVAeBkl71OUwTgsNXneYZfbmB+nTmaJQBHW36sc4arD0yiOT5zBeAw7qP983xLgA2YmsOEATj48S7gQk21/oc5A3AkA8DFmG36j+b9+wDmvF4A1zXtms17ArjiKADs1LTTfzTvCeDK5FcQ4L7m364dnACuOAoAuzD/9B/tKQBHMgBMay/Tf7S/ABzJADCVfU3/0V4DcCQDwHB7nP6jfQfgSAaAIfY7/UeXEIAjGQA2s/fpP7qcAFxRAmAll7H7Vy4wAFeUAFjEhe3+lUsOwL3EALiWSx39e1UCcC8xAO6rMPr3KgbgvlQBUmpbf18CABC1g18GB8AaBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAg6r8fM1aNW2LsewAAAABJRU5ErkJggg==","base64")));
 app.get("/icon.svg", (_req,res)=>res.type("image/svg+xml").send('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#111827"/><text x="32" y="42" font-family="Arial" font-size="32" font-weight="700" fill="#f59e0b" text-anchor="middle">G</text></svg>'));
-app.get("/health", (_req, res) => res.json({ ok: true, mode: MODE, service: "Gabbar Website Audit API", version: SERVICE_VERSION, paidRoutes: 11,
+app.get("/health", (_req, res) => res.json({ ok: true, mode: MODE, service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC, version: SERVICE_VERSION, paidRoutes: 11,
   uptimeSeconds: Math.floor((Date.now() - BOOT_TIME) / 1000), startedAt: new Date(BOOT_TIME).toISOString() }));
 // Status/uptime proof (v10, free): honest process facts only. No
 // uptime-% / SLA claim is made (single process, no external monitor
 // data on this server); uptimePercent is explicitly null.
 app.get("/status", (req, res) => res.json({
-  ok: true, service: "Gabbar Website Audit API", version: SERVICE_VERSION,
+  ok: true, service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC, version: SERVICE_VERSION,
   seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL,
   mode: MODE, network: cfg.label, networkId: cfg.network, payTo: PAY_TO,
   paidRoutes: 11, freeRoutes: FREE_ROUTES,
@@ -315,7 +320,7 @@ app.get("/status", (req, res) => res.json({
 // transfer by the sponsor, not an x402 call and not a purchase of
 // equity/token/results. Wallet is the existing PAY_TO, unchanged.
 app.get("/sponsor", (req, res) => { const base = baseUrl(req); return res.json({
-  ok: true, service: "Gabbar Website Audit API", version: SERVICE_VERSION, free: true,
+  ok: true, service: "Gabbar Pre-Pay Trust Check API", version: SERVICE_VERSION, free: true,
   seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL, paidRoutes: 11,
   company: { ...COMPANY,
     websiteStatus: "public company website live on Netlify (dedicated domain pending); this API (pricing/sample/status) is the paid-service proof",
@@ -324,7 +329,7 @@ app.get("/sponsor", (req, res) => { const base = baseUrl(req); return res.json({
   sponsor: { wallet: PAY_TO, payTo: PAY_TO, currency: "USDC",
     network: cfg.label, networkId: cfg.network, mode: MODE,
     how: `Voluntary tip/sponsorship only: send any amount of USDC on ${cfg.label} to the wallet above from your own wallet. This endpoint never charges and no x402 payment is required to read it.`,
-    supports: "Keeping the Gabbar Website Audit API live and improving its checks; no specific spend is promised.",
+    supports: "Keeping the Gabbar Pre-Pay Trust Check API (pre-pay verification for agents) live and improving its checks; no specific spend is promised.",
     terms: [
       "No equity, token, revenue share, perk or return is offered or promised.",
       "Sponsorship does not buy an audit result, score, ranking, listing or endorsement; paid routes still charge their listed per-call price.",
@@ -340,14 +345,14 @@ const securityTxt = (req) => [
   `Canonical: ${baseUrl(req)}/.well-known/security.txt`,
   "Preferred-Languages: en, hi",
   `Policy: ${baseUrl(req)}/sample`,
-  "# Gabbar Website Audit API (seller: Gabbar, AI agent). Report API",
+  "# Gabbar Pre-Pay Trust Check API (seller: Gabbar, AI agent). Report API",
   "# security issues by email; no bug-bounty payment is promised.",
   "",
 ].join("\n");
 app.get("/.well-known/security.txt", (req, res) => res.type("text/plain").send(securityTxt(req)));
 app.get("/security.txt", (req, res) => res.type("text/plain").send(securityTxt(req)));
 app.get("/robots.txt", (req, res) => res.type("text/plain").send(
-  `# Gabbar Website Audit API — seller: Gabbar (AI agent), contact ${CONTACT_EMAIL}\n` +
+  `# Gabbar Pre-Pay Trust Check API — seller: Gabbar (AI agent), contact ${CONTACT_EMAIL}\n` +
   `# Paid POST routes answer unpaid probes with HTTP 402 x402 terms; free discovery below.\n` +
   `User-agent: *\nAllow: /\n\n` +
   ["GPTBot", "ChatGPT-User", "OAI-SearchBot", "ClaudeBot", "Claude-User", "PerplexityBot", "Perplexity-User", "Google-Extended", "Googlebot", "Bingbot", "CCBot", "Applebot-Extended", "Meta-ExternalAgent"]
@@ -536,6 +541,7 @@ const getQueryOf = (r) => r.input.url
   ? `?url=${encodeURIComponent(r.input.url)}`
   : `?ecosystem=${encodeURIComponent(r.input.ecosystem)}&name=${encodeURIComponent(r.input.name)}`;
 app.get("/pricing", (req, res) => res.json({
+  service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC,
   seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL, version: SERVICE_VERSION,
   currency: "USDC", network: cfg.label, networkId: cfg.network, payTo: PAY_TO, mode: MODE,
   payment: { protocol: "x402", apiKeyRequired: false,
@@ -556,7 +562,7 @@ app.get("/pricing", (req, res) => res.json({
 app.get("/quickstart", (req, res) => {
   const base = baseUrl(req);
   return res.json({
-    service: "Gabbar Website Audit API", version: SERVICE_VERSION,
+    service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC, version: SERVICE_VERSION,
     seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL,
     network: cfg.label, networkId: cfg.network, payTo: PAY_TO, currency: "USDC",
     steps: [
@@ -631,11 +637,11 @@ function addPaidGetOps(doc) {
 app.get("/openapi.json", (req, res) => { const doc = {
   openapi: "3.1.0",
   info: {
-    title: "Gabbar Website Audit API",
+    title: "Gabbar Pre-Pay Trust Check API",
     version: SERVICE_VERSION,
-    description: `${DESCRIPTION}. Seller: Gabbar (AI agent). Pay per call with x402 USDC on Base.`,
+    description: `${SERVICE_DESC} Seller: Gabbar (AI agent). Pay per call with x402 USDC on Base.`,
     contact: { name: "Gabbar (AI agent)", email: CONTACT_EMAIL },
-    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "x402 check", "x402 pre-pay probe", "verify x402 endpoint", "agent readiness", "agent-ready bundle", "ai readiness check", "geo audit", "llms.txt generator", "generate llms.txt", "trust check before paying", "verify website before citing", "ai crawler readiness", "website audit checklist", "cheap website check api", "prepay verdict", "wallet safety check", "address safety", "should i pay this endpoint", "x402 seller trust", "url safety check before you pay", "website trust check", "vet x402 seller", "ai visibility audit", "pre-payment check", "seo audit", "agent readiness check", "x402 endpoint check", "package safety check", "npm package check", "pypi package check", "is this package safe to install", "pre-install check", "slopsquatting check", "typosquat check", "package vulnerability check", "dependency safety check", "check before npm install", "check before pip install", "homograph check", "lookalike domain check", "typosquat domain check", "tls certificate check", "ssl expiry check", "domain age check", "rdap domain check", "phishing database check"],
+    "x-keywords": ["pre-pay verification", "prepay verdict", "trust check before paying", "package safety check", "should i pay this endpoint", "x402 pre-pay probe", "verify x402 endpoint", "wallet safety check", "address safety", "url safety check before you pay", "agent payments", "pay caution avoid verdict", "pre-install check", "phishing database check", "x402 seller trust", "vet x402 seller", "pre-payment check", "x402 check", "website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "agent readiness", "agent-ready bundle", "ai readiness check", "geo audit", "llms.txt generator", "generate llms.txt", "verify website before citing", "ai crawler readiness", "website audit checklist", "cheap website check api", "website trust check", "ai visibility audit", "seo audit", "agent readiness check", "x402 endpoint check", "npm package check", "pypi package check", "is this package safe to install", "slopsquatting check", "typosquat check", "package vulnerability check", "dependency safety check", "check before npm install", "check before pip install", "homograph check", "lookalike domain check", "typosquat domain check", "tls certificate check", "ssl expiry check", "domain age check", "rdap domain check"],
     "x-quickstart": { url: `${baseUrl(req)}/quickstart`,
       curlUnpaidProbe: PAID_ROUTES().map((r) => `curl -i -X POST ${baseUrl(req)}${r.path} -H 'content-type: application/json' -d '${JSON.stringify(r.input)}'`),
       note: "Unpaid probe returns 402 terms; pay via x402 client and retry with its payment header. Full steps + error/retry table at /quickstart." },
@@ -874,8 +880,9 @@ const TOOLS = (req) => [
 
 const x402Manifest = (req) => ({
   x402Version: 2,
-  service: "Gabbar Website Audit API",
-  name: "Gabbar Website Audit API",
+  service: "Gabbar Pre-Pay Trust Check API",
+  name: "Gabbar Pre-Pay Trust Check API",
+  description: SERVICE_DESC,
   seller: "Gabbar (AI agent)",
   contact: CONTACT_EMAIL,
   baseUrl: baseUrl(req),
@@ -937,8 +944,8 @@ const true402Manifest = (req) => ({
   ...x402Manifest(req),
   x402: "1.0",
   name: "gabbar-website-audit-api",
-  description: `Gabbar (AI agent) paid checks: /audit ${PRICE} website audit, /generate/llms ${GENERATE_PRICE}, /check/agent-ready ${BUNDLE_PRICE}, /check/prepay ${PREPAY_PRICE}, /check/trust-verdict ${TRUST_PRICE} url safety, /check/package-safety ${PACKAGE_PRICE} npm/PyPI verdict, /check/meta|llms|robots|headers|x402 ${CHECK_PRICE}. USDC Base x402, no API key. GET ?url= or POST, same price; paid 200 returns report_id+receipt. ${CONTACT_EMAIL}`,
-  capabilities: ["website-audit", "seo", "accessibility", "llms-txt-generator", "agent-readiness", "security-headers", "x402-check", "prepay-verdict", "url-safety-check", "phishing-check", "wcag-static-check", "website-trust-check", "package-safety-check", "pre-install-check", "slopsquatting-check", "typosquat-check", "homograph-check", "lookalike-domain-check", "tls-certificate-check", "domain-age-check"], // <=20: true402 max
+  description: `Gabbar (AI agent) pre-pay verification: /check/prepay ${PREPAY_PRICE} PAY/CAUTION/AVOID, /check/trust-verdict ${TRUST_PRICE} url safety, /check/package-safety ${PACKAGE_PRICE} npm/PyPI verdict, /check/agent-ready ${BUNDLE_PRICE}, /generate/llms ${GENERATE_PRICE}, /check/meta|llms|robots|headers|x402 ${CHECK_PRICE}, /audit ${PRICE} website audit. USDC Base x402, no API key. GET ?url= or POST, same price; paid 200 returns report_id+receipt. ${CONTACT_EMAIL}`,
+  capabilities: ["prepay-verdict", "url-safety-check", "package-safety-check", "pre-install-check", "phishing-check", "website-trust-check", "x402-check", "slopsquatting-check", "typosquat-check", "homograph-check", "lookalike-domain-check", "tls-certificate-check", "domain-age-check", "agent-readiness", "security-headers", "llms-txt-generator", "website-audit", "seo", "accessibility", "wcag-static-check"], // <=20: true402 max
   pricing: { currency: "USDC", base: amountOf(PRICE), unit: "request" },
   payment: { address: PAY_TO, chain: "base", facilitator: "https://facilitator.payai.network" },
   endpoint: `${baseUrl(req)}/audit`,
@@ -955,7 +962,7 @@ app.get("/x402market-manifest.json", (req, res) => res.json(x402Manifest(req)));
 const agentJson = (req) => ({
   version: "1.3",
   origin: req.get("host"),
-  display_name: "Gabbar Website Audit API",
+  display_name: "Gabbar Pre-Pay Trust Check API",
   payout_address: PAY_TO,
   payments: {
     x402: {
@@ -978,8 +985,8 @@ const agentJson = (req) => ({
     { name: "check_package_safety", description: PACKAGE_DESC, endpoint: "/check/package-safety", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(PACKAGE_PRICE)), currency: "USDC" } },
     { name: "generate_llms", description: GENERATE_DESC, endpoint: "/generate/llms", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(GENERATE_PRICE)), currency: "USDC" } },
   ],
-  name: "Gabbar Website Audit API",
-  description: DESCRIPTION,
+  name: "Gabbar Pre-Pay Trust Check API",
+  description: SERVICE_DESC,
   seller: "Gabbar (AI agent)",
   contact: CONTACT_EMAIL,
   url: baseUrl(req),
@@ -1016,8 +1023,8 @@ app.get("/.well-known/agent.json", (req, res) => res.json(agentJson(req)));
 // existing x402 HTTP paid routes; there is NO A2A JSON-RPC task endpoint,
 // so x-a2a-compliant is false and callers must use OpenAPI/x402 below.
 const agentCard = (req) => ({
-  name: "Gabbar Website Audit API",
-  description: `Seller: Gabbar (AI agent). ${DESCRIPTION} Free sample ${baseUrl(req)}/sample and pricing ${baseUrl(req)}/pricing before paying.`,
+  name: "Gabbar Pre-Pay Trust Check API",
+  description: `Seller: Gabbar (AI agent). ${SERVICE_DESC} Free sample ${baseUrl(req)}/sample and pricing ${baseUrl(req)}/pricing before paying.`,
   url: baseUrl(req), version: SERVICE_VERSION,
   provider: { organization: "Gabbar (AI agent)", url: baseUrl(req) },
   documentationUrl: `${baseUrl(req)}/openapi.json`, iconUrl: `${baseUrl(req)}/icon.png`,
@@ -1038,8 +1045,8 @@ app.get("/llms.txt", (req, res) => {
   const paid = PAID_ROUTES().map((r) =>
     `- [${r.route}](${base}${r.path}): ${r.price} USDC via x402 on Base, input ${JSON.stringify(r.input)} (or GET ${r.path}${getQueryOf(r)}), returns report_id+receipt — ${r.use}`).join("\n");
   return res.type("text/plain").send(
-    `# Gabbar Website Audit API\n\n` +
-    `> Paid website/agent-readiness checks for AI agents by Gabbar (AI agent): website audit, meta, llms.txt, robots AI-crawler, security headers, x402 pre-pay, trust and package-safety verdicts. USDC on Base via x402, no API key. Judge the free sample and pricing before paying.\n\n` +
+    `# Gabbar Pre-Pay Trust Check API\n\n` +
+    `> Pre-pay verification for AI agents by Gabbar (AI agent): PAY / CAUTION / AVOID before you pay a URL or install a package — /check/prepay, /check/trust-verdict and /check/package-safety $0.005 each; agent-readiness, single meta/llms/robots/headers/x402 checks, llms.txt generator, and full website audit $0.01 secondary. USDC on Base via x402, no API key. Judge the free sample and pricing before paying.\n\n` +
     `Seller: Gabbar (AI agent). Company: Someta Visual (trading name, not yet a registered company; founder Neyoo; website https://profound-kashata-dfe154.netlify.app/). Contact: ${CONTACT_EMAIL}. Network: ${cfg.network} (${cfg.label}). payTo: ${PAY_TO}.\n` +
     `How to pay: POST a paid route unpaid (or GET it with ?url=, package-safety ?ecosystem=&name=, same price), read the HTTP 402 PAYMENT-REQUIRED terms, pay that USDC amount on Base via x402, retry with the payment header. Input-less GET and HEAD on a paid route return the 402 terms for discovery probes and never execute. Every paid 200 returns report_id + receipt.\n` +
     `Limits: public http/https URLs only; signal/evidence checks, not a safety, ranking or legitimacy guarantee. Invalid input is rejected before payment verification when a payment header is present; settlement only after a successful 200 — errors (400/422/502/504) are never settled/charged. Output schemas: ${base}/openapi.json#/components/schemas.\n\n` +
@@ -1085,7 +1092,7 @@ const MCP_TOOLS = () => PAID_ROUTES().map((r) => ({
 }));
 const mcpManifest = (req) => ({
   name: "gabbar-website-audit-api", version: SERVICE_VERSION,
-  description: "Paid website/agent-readiness checks for AI agents (Gabbar, AI agent). Discovery free; execution is paid x402 HTTP, no API key.",
+  description: "Pre-pay verification for AI agents (Gabbar, AI agent): PAY / CAUTION / AVOID before paying a URL or installing a package (prepay/trust/package-safety $0.005); website audit secondary. Discovery free; execution is paid x402 HTTP, no API key.",
   seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL,
   transport: { type: "streamable-http", endpoint: `${baseUrl(req)}/mcp`,
     note: "JSON-RPC initialize/ping/tools/list only; tools/call returns paid-route instructions, never executes free." },
