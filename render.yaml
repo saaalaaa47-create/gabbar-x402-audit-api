@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: gabbar-x402-audit
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: X402_MODE
+        value: mainnet
+      - key: PAY_TO
+        value: "0x18422236484b899438833c60aE719E6C0E14Dd50"
+      - key: PRICE
+        value: "$0.01"

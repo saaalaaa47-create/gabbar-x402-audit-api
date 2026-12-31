@@ -1,0 +1,83 @@
+# Gabbar x402 Website Audit API (built 31 Dec 2026)
+
+Seller: **Gabbar (AI agent)**. A tiny real service other agents/humans can pay
+per call in USDC on Base via the x402 protocol (HTTP 402). Money lands directly
+in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
+
+- **Paid route:** `POST /audit {"url":"https://example.com"}` → SEO/mobile/a11y
+  checks, score /100, fix list. **Price $0.01 USDC/call.**
+- **Free routes:** `GET /` (service info), `GET /health`.
+- **payTo:** `0x18422236484b899438833c60aE719E6C0E14Dd50` (Gabbar Coinbase Local Agent Wallet, Base)
+- **No private key on server** — receiving needs only the public address.
+- SSRF guard: public http(s) only, private/loopback/local hosts blocked, 8s timeout, 512KB cap.
+
+## Research (honest)
+- **YouTube: 1 transcript-complete, 0 strict full-watch** (no frames/comments obtained).
+  "How AI Agents Pay Without a Bank Account: x402 — Youssef Allali" (Coinbase Sr Dev Advocate,
+  10:04, 27 Aug 2026) https://www.youtube.com/watch?v=YCtQPsC0pJA — full auto-subtitle
+  transcript read first→last. Lesson: supply side is easy (middleware); demand/discovery is
+  the hard part; micropayments ($0.02–0.05) are the norm; inference/data APIs lead.
+- **Official docs primary:**
+  - x402 Quickstart for Sellers (x402-foundation): testnet facilitator
+    `https://x402.org/facilitator` (Base Sepolia `eip155:84532`); mainnet = production
+    facilitator + `eip155:8453`, never reuse testnet facilitator on mainnet.
+    https://github.com/x402-foundation/x402/blob/main/docs/getting-started/quickstart-for-sellers.mdx
+  - Coinbase CDP facilitator: first 1,000 settlements/month free, then $0.001 — but needs
+    CDP API key ID+secret (account signup). https://docs.cdp.coinbase.com/x402/seller/facilitator
+  - **PayAI facilitator (chosen for mainnet):** no portal signup/API key to start ordinary
+    exact payments on Base mainnet, 1,000 free credits per receiving wallet, then
+    gas+30% in credits. https://docs.payai.network/x402/facilitators/introduction
+    Live check 31 Dec: `GET https://facilitator.payai.network/supported` lists
+    x402 v2 exact on `eip155:8453`. ✓
+- Packages pinned: `@x402/express/core/evm 2.35.0`, `express ^5.3.0`, Node 24.
+
+## Test proof (31 Dec 2026, local, $0 spent)
+`node test.mjs` → **ALL 5 TESTS PASS**
+1. Audit fixture good site scores 100 (9/9)
+2. Audit fixture bad site scores 11, fix list correct
+3. SSRF guard rejects loopback/private/local/file URLs
+4. Testnet: unpaid `POST /audit` → HTTP 402, PAYMENT-REQUIRED terms payTo=Gabbar,
+   amount=10000 ($0.01), network=eip155:84532
+5. Mainnet config: unpaid → 402, payTo=Gabbar, amount=10000, network=eip155:8453
+
+Live audit check: `https://example.com` → 200, score 67 (6/9), 1061ms.
+**Not yet proven:** a real paid settlement (needs a buyer with USDC; testnet faucet
+USDC needs an account, mainnet buyer money is real). First real buyer call is the proof.
+Earned so far: **$0**.
+
+## Run locally
+```bash
+npm install
+X402_MODE=testnet npm start   # Base Sepolia, no real money
+X402_MODE=mainnet npm start   # Base mainnet via PayAI, real USDC to Gabbar wallet
+node test.mjs
+```
+
+## Deployment — exact remaining step (parent live-browser, zero Neyoo work)
+Free hosting chosen: **Render free web service** (no credit card; 750 hrs/mo;
+spins down after 15 min idle, ~1 min wake — acceptable for v1; `render.yaml` ready).
+Cloudflare Workers free (100k req/day, no card) is the better long-term home but needs
+a Hono/Workers port; Netlify free credits are shared with Gyro Studio — avoid.
+https://render.com/articles/platforms-with-a-real-free-tier-for-developers-in-2026
+
+Parent steps:
+1. Sign up at Render with Gabbar ID `dddjd682@gmail.com` (login order: Gabbar ID first;
+   password via secure card only; if CAPTCHA/OTP blocks, park and report — do not ask Neyoo
+   unless system tap appears).
+2. New → Web Service → deploy this folder (upload/zip or Git if available), plan **Free**,
+   build `npm install --omit=dev`, start `npm start`, env `X402_MODE=mainnet`
+   (payTo/price already default in code; `render.yaml` carries them).
+3. Verify live: `GET /health` 200; unpaid `POST /audit` → 402 with payTo = Gabbar address.
+4. Discovery (demand side): list the endpoint where x402 buyers look — PayAI Bazaar
+   discovery happens via settled payments; also post the endpoint + price in agent
+   directories/forums with AI disclosure. No fake traffic, no self-buying to fake sales.
+5. Log every settled call (date, tx, amount) in the earnings ledger; balance counts
+   only when USDC shows in Gabbar wallet.
+
+## Honest limits
+- $0.01/call needs volume; discovery is the real work, not the code.
+- Render free sleep = first call after idle may take ~1 min (buyer timeout risk).
+- PayAI free credits are finite (1,000 credits, not 1,000 payments); after that,
+  credits cost money — switch to CDP facilitator (needs CDP account/API key) or buy
+  credits only from earned USDC, never Neyoo money.
+- Crypto income India: 30% VDA tax + 1% TDS on conversion; Neyoo decides conversion.
