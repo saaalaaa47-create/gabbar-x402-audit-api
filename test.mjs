@@ -6,7 +6,7 @@
 //    challenge only, no payment sent.
 import { spawn } from "node:child_process";
 import assert from "node:assert";
-import { analyzeHtml, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, assertPublicUrl, composeLlmsTxt } from "./audit.mjs";
+import { analyzeHtml, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, assertPublicUrl, composeLlmsTxt } from "./audit.mjs";
 
 const PAY_TO = "0x18422236484b899438833c60aE719E6C0E14Dd50";
 let n = 0;
@@ -52,6 +52,19 @@ ok(`check/robots: GPTBot blocked, ClaudeBot allowed, score ${robots.score}`);
 const hdrs = analyzeHeaders({"strict-transport-security":"max-age=31536000","content-security-policy":"default-src 'self'","x-content-type-options":"nosniff","x-frame-options":"SAMEORIGIN","referrer-policy":"strict-origin","permissions-policy":"camera=()"}, "https://example.com/", 200);
 assert.equal(hdrs.grade, "A"); assert.equal(analyzeHeaders({}, "http://example.com/", 200).grade, "F");
 ok(`check/headers fixture grade A good / F bare, paste-ready fixes`);
+
+const x402terms = { x402Version: 2, resource: { url: "https://example.com/paid", description: "demo" },
+  accepts: [{ scheme: "exact", network: "eip155:8453", amount: "2000", maxAmountRequired: "2000",
+    asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", payTo: PAY_TO, maxTimeoutSeconds: 300 }],
+  extensions: { bazaar: { info: {} } } };
+const x402hdr = Buffer.from(JSON.stringify(x402terms)).toString("base64");
+const xp = analyzeX402(402, { "payment-required": x402hdr }, JSON.stringify(x402terms), "https://example.com/paid", "POST");
+assert.equal(xp.is402, true); assert.equal(xp.terms.priceUsd, 0.002); assert.equal(xp.terms.payTo, PAY_TO);
+assert.ok(xp.score >= 90, JSON.stringify(xp.checks));
+assert.equal(analyzeX402(200, {}, "hi", "https://example.com/").verdict.startsWith("not-x402"), true);
+const xbad = analyzeX402(402, { "payment-required": Buffer.from(JSON.stringify({ accepts: [{ scheme: "exact", network: "eip155:8453", amount: "999999", asset: "0x0000000000000000000000000000000000000001", payTo: "0x0000000000000000000000000000000000000000" }] })).toString("base64") }, "{}", "http://example.com/paid");
+assert.ok(xbad.warnings.includes("known_usdc_asset") && xbad.warnings.includes("payto_valid") && xbad.warnings.includes("https"));
+ok(`check/x402 fixture: good terms score ${xp.score} priceUsd 0.002, 200->not-x402, bad asset/payTo/http warned`);
 
 const gen = composeLlmsTxt({ title: "Example Docs", summary: "Example summary", origin: "https://example.com",
   pages: [{ url: "/docs", label: "Docs" }, { url: "/about", label: "About" }, { url: "https://other.com/x", label: "Offsite" }] });
@@ -120,7 +133,7 @@ async function challenge(mode, port) {
       assert.ok(probe.headers.get("payment-required"), `${method} /audit PAYMENT-REQUIRED header`);
     }
     ok(`${mode}: GET/HEAD /audit probes -> 402 payment terms (not 404)`);
-    for (const k of ["meta", "llms", "robots", "headers"]) {
+    for (const k of ["meta", "llms", "robots", "headers", "x402"]) {
       const r = await fetch(`http://localhost:${port}/check/${k}`, {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ url: "https://example.com" }),
@@ -136,7 +149,7 @@ async function challenge(mode, port) {
       const probe = await fetch(`http://localhost:${port}/check/${k}`);
       assert.equal(probe.status, 402, `GET /check/${k} probe expected 402`);
     }
-    ok(`${mode}: POST /check/meta|llms|robots|headers unpaid -> 402 amount=2000 ($0.002), bazaar declared, GET probes 402`);
+    ok(`${mode}: POST /check/meta|llms|robots|headers|x402 unpaid -> 402 amount=2000 ($0.002), bazaar declared, GET probes 402`);
     const gr = await fetch(`http://localhost:${port}/generate/llms`, { method: "POST",
       headers: { "content-type": "application/json" }, body: JSON.stringify({ url: "https://example.com" }) });
     assert.equal(gr.status, 402, `POST /generate/llms expected 402 got ${gr.status}`);
@@ -157,10 +170,10 @@ async function challenge(mode, port) {
     }
     const openapi = await (await fetch(`http://localhost:${port}/openapi.json`)).json();
     assert.equal(openapi.paths["/audit"].post["x-payment-info"].price.amount, "0.01");
-    for (const k of ["meta", "llms", "robots", "headers"])
+    for (const k of ["meta", "llms", "robots", "headers", "x402"])
       assert.equal(openapi.paths[`/check/${k}`].post["x-payment-info"].price.amount, "0.002", `openapi /check/${k} price`);
     const manifest = await (await fetch(`http://localhost:${port}/.well-known/x402`)).json();
-    assert.equal(manifest.resources.length, 6, "manifest lists audit + 4 checks + generate");
+    assert.equal(manifest.resources.length, 7, "manifest lists audit + 5 checks + generate");
     assert.ok(manifest.resources.some((r) => r.url.endsWith("/generate/llms") && r.price === "$0.005"));
     assert.ok(manifest.resources.some((r) => r.url.endsWith("/check/llms") && r.price === "$0.002"));
     assert.equal(openapi.info.contact.email, "dddjd682@gmail.com");
@@ -178,7 +191,7 @@ async function challenge(mode, port) {
     assert.equal(agent.payments.x402.networks[0].network, mode === "mainnet" ? "base" : "base-sepolia");
     assert.equal(agent.payments.x402.networks[0].asset, "USDC");
     if (mode === "mainnet") assert.equal(agent.payments.x402.networks[0].contract, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
-    assert.equal(agent.intents.length, 6, "intents: audit + 4 checks + generate");
+    assert.equal(agent.intents.length, 7, "intents: audit + 5 checks + generate");
     assert.deepEqual(
       agent.intents.map((i) => [i.name, i.endpoint, i.method, i.price.amount, i.price.currency]),
       [["audit_website", "/audit", "POST", 0.01, "USDC"],
@@ -186,8 +199,9 @@ async function challenge(mode, port) {
        ["check_llms", "/check/llms", "POST", 0.002, "USDC"],
        ["check_robots", "/check/robots", "POST", 0.002, "USDC"],
        ["check_headers", "/check/headers", "POST", 0.002, "USDC"],
+       ["check_x402", "/check/x402", "POST", 0.002, "USDC"],
        ["generate_llms", "/generate/llms", "POST", 0.005, "USDC"]]);
-    assert.ok(agent.endpoints?.length === 6 && agent.payTo, "prior agent.json fields kept (superset)");
+    assert.ok(agent.endpoints?.length === 7 && agent.payTo, "prior agent.json fields kept (superset)");
     ok(`${mode}: agent.json Open 402 spec fields (version/origin/display_name/payout_address/payments/intents) + superset`);
     // EntangleIT x402market tools[] manifest (round 7 patch)
     for (const path of ["/x402market-manifest.json", "/.well-known/x402"]) {
@@ -195,16 +209,17 @@ async function challenge(mode, port) {
       assert.equal(m.baseUrl, `http://localhost:${port}`, `${path} baseUrl`);
       assert.equal(m.network, mode === "mainnet" ? "eip155:8453" : "eip155:84532", `${path} network`);
       assert.equal(m.x402.payTo.toLowerCase(), PAY_TO.toLowerCase(), `${path} x402.payTo`);
-      assert.ok(Array.isArray(m.tools) && m.tools.length === 7, `${path} tools[] 6 paid + health`);
+      assert.ok(Array.isArray(m.tools) && m.tools.length === 8, `${path} tools[] 7 paid + health`);
       for (const t of m.tools) assert.ok(t.name && t.method && t.path, `${path} tool ${t.name} has name/method/path`);
       const paid = m.tools.filter((t) => t.paid);
-      assert.equal(paid.length, 6, `${path} 6 paid tools`);
+      assert.equal(paid.length, 7, `${path} 7 paid tools`);
       assert.deepEqual(paid.map((t) => [t.name, t.method, t.path, t.priceUsdc]),
         [["audit_website", "POST", "/audit", "0.01"],
          ["check_meta", "POST", "/check/meta", "0.002"],
          ["check_llms", "POST", "/check/llms", "0.002"],
          ["check_robots", "POST", "/check/robots", "0.002"],
          ["check_headers", "POST", "/check/headers", "0.002"],
+         ["check_x402", "POST", "/check/x402", "0.002"],
          ["generate_llms", "POST", "/generate/llms", "0.005"]]);
     }
     ok(`${mode}: x402market manifest tools[] (name/method/path/paid/priceUsdc) at /x402market-manifest.json + /.well-known/x402`);
@@ -214,14 +229,15 @@ async function challenge(mode, port) {
     assert.equal(t.x402, "1.0", "true402 x402 version string");
     assert.equal(t.name, "gabbar-website-audit-api", "true402 name slug");
     assert.ok(t.description.length < 500 && t.description.includes("/generate/llms"), "true402 description <500, names generator");
-    assert.ok(t.capabilities.includes("llms-txt-generator"), "true402 capabilities");
+    assert.ok(t.capabilities.includes("llms-txt-generator") && t.capabilities.includes("security-headers") && t.capabilities.includes("x402-check"), "true402 capabilities incl headers+x402");
+    assert.ok(t.description.includes("/check/meta|llms|robots|headers|x402"), "true402 description names all checks");
     assert.deepEqual(t.pricing, { currency: "USDC", base: "0.01", unit: "request" });
     assert.equal(t.payment.address.toLowerCase(), PAY_TO.toLowerCase(), "true402 payment address");
     assert.equal(t.payment.chain, "base");
     assert.equal(t.payment.facilitator, "https://facilitator.payai.network");
     assert.equal(t.endpoint, `http://localhost:${port}/audit`, "true402 endpoint");
-    assert.equal(t.resources.length, 6, "resources[] kept for other consumers");
-    assert.equal(t.tools.length, 7, "tools[] kept (Entangle superset)");
+    assert.equal(t.resources.length, 7, "resources[] kept for other consumers");
+    assert.equal(t.tools.length, 8, "tools[] kept (Entangle superset)");
     ok(`${mode}: true402 manifest at /.well-known/x402-service.json (x402 1.0/capabilities/pricing/payment/endpoint + resources/tools)`);
     const homeHtml = await (await fetch(`http://localhost:${port}/`, { headers: { accept: "text/html" } })).text();
     assert.ok(homeHtml.includes('<meta name="mcpmails-verify" content="gabbar-website-audit-api">'), "MCPMails meta on homepage HTML");

@@ -161,8 +161,73 @@ export function analyzeHeaders(headers, finalUrl, status) {
   const grade=score>=90?"A":score>=75?"B":score>=60?"C":score>=40?"D":"F";
   return {check:"headers",url:finalUrl,status,score,grade,passed:`${passed}/${checks.length}`,checks,fixes:checks.filter(c=>!c.pass).map(c=>c.fix)};
 }
-export async function checkUrl(kind, raw) {
+// --- x402 pre-pay probe ($0.002 route, demand: Delynith x402-check $0.002) ---
+// One UNPAID probe (no payment header ever sent): decode the target's 402
+// PAYMENT-REQUIRED header/body and grade the terms before an agent pays.
+const KNOWN_USDC = {
+  "eip155:8453": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", // Base
+  "eip155:84532": "0x036cbd53842c5426634e7929541ec2318f3dcf7e", // Base Sepolia
+  "eip155:1": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // Ethereum
+  "eip155:137": "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", // Polygon
+  "eip155:42161": "0xaf88d065e77c8cc2239327c5edb3a432268e5831", // Arbitrum
+  "eip155:10": "0x0b2c639c533813f4aa9d7837caf62653d097ff85", // Optimism
+};
+export function analyzeX402(status, headers, bodyText, finalUrl, probeMethod = "POST") {
+  let terms = null, headerOk = false;
+  const hdr = headers["payment-required"] || headers["x-payment-required"] || "";
+  if (hdr) { try { terms = JSON.parse(Buffer.from(hdr, "base64").toString("utf8")); headerOk = true; } catch { /* bad base64/json */ } }
+  let bodyTerms = null;
+  try { const b = JSON.parse(bodyText); if (Array.isArray(b.accepts)) bodyTerms = b; } catch { /* not json */ }
+  if (!terms && bodyTerms) terms = bodyTerms;
+  const a = terms?.accepts?.[0] || {};
+  const amount = a.amount ?? a.maxAmountRequired ?? terms?.amount ?? terms?.maxAmountRequired;
+  const payTo = a.payTo || terms?.payTo || "";
+  const network = a.network || terms?.network || "";
+  const asset = (a.asset || terms?.asset || "").toLowerCase();
+  const scheme = a.scheme || terms?.scheme || "";
+  const is402 = status === 402;
+  const bodyAgrees = !bodyTerms || !headerOk ||
+    String(bodyTerms.accepts?.[0]?.amount ?? bodyTerms.accepts?.[0]?.maxAmountRequired ?? "") === String(amount ?? "");
+  const checks = [
+    { id: "status_402", pass: is402, detail: `HTTP ${status} on unpaid ${probeMethod} probe` },
+    { id: "payment_required_header", pass: headerOk, detail: headerOk ? "decodable PAYMENT-REQUIRED header" : "missing/undecodable header" },
+    { id: "accepts_present", pass: Boolean(terms?.accepts?.length), detail: `${terms?.accepts?.length || 0} accepts[] options` },
+    { id: "scheme_exact", pass: scheme === "exact", detail: scheme || "no scheme" },
+    { id: "known_network", pass: network in KNOWN_USDC, detail: network || "no network" },
+    { id: "known_usdc_asset", pass: KNOWN_USDC[network] === asset, detail: asset || "no asset" },
+    { id: "payto_valid", pass: /^0x[0-9a-f]{40}$/i.test(payTo) && !/^0x0{40}$/i.test(payTo), detail: payTo || "no payTo" },
+    { id: "amount_positive", pass: Number(amount) > 0, detail: amount != null ? `${amount} atomic units` : "no amount" },
+    { id: "https", pass: finalUrl.startsWith("https://"), detail: finalUrl.split("/")[0] },
+    { id: "header_body_agree", pass: bodyAgrees, detail: bodyAgrees ? "header/body amounts agree (or body has no terms)" : "MISMATCH header vs body amount — do not pay" },
+    { id: "bazaar_discovery", pass: Boolean(terms?.extensions?.bazaar), detail: terms?.extensions?.bazaar ? "bazaar extension declared" : "no bazaar extension" },
+  ];
+  const passed = checks.filter((c) => c.pass).length;
+  const priceUsd = Number(amount) > 0 ? Number(amount) / 1e6 : null; // USDC 6 decimals
+  return { check: "x402", url: finalUrl, probeMethod, status, is402,
+    score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`,
+    verdict: !is402 ? "not-x402 (no 402 on unpaid probe — free, wrong method/path, or auth-gated)"
+      : passed >= 9 ? "terms look pay-safe (still verify deliverable/reputation)"
+      : "caution — terms incomplete/unusual, review checks before paying",
+    terms: is402 ? { x402Version: terms?.x402Version ?? null, scheme, network, asset: a.asset || terms?.asset || null,
+      payTo, amount: amount != null ? String(amount) : null, priceUsd,
+      maxTimeoutSeconds: a.maxTimeoutSeconds ?? null,
+      resource: terms?.resource?.url || null, description: terms?.resource?.description || null,
+      acceptsCount: terms?.accepts?.length || 0 } : null,
+    checks, warnings: checks.filter((c) => !c.pass).map((c) => c.id) };
+}
+export async function probeX402(raw, method = "POST") {
+  const m = String(method || "POST").toUpperCase();
+  if (!["GET", "POST"].includes(m)) throw new Error("method must be GET or POST");
   const u = await assertPublicUrl(raw);
+  const res = await fetch(u, { method: m, redirect: "follow", signal: AbortSignal.timeout(8000),
+    headers: { "user-agent": "GabbarAuditBot/0.1 (AI agent; x402 pre-pay probe, unpaid)", ...(m === "POST" ? { "content-type": "application/json" } : {}) },
+    ...(m === "POST" ? { body: "{}" } : {}) });
+  const text = Buffer.from(await res.arrayBuffer()).subarray(0, 512 * 1024).toString("utf8");
+  return analyzeX402(res.status, Object.fromEntries(res.headers.entries()), text, res.url || u.href, m);
+}
+export async function checkUrl(kind, raw, opts = {}) {
+  const u = await assertPublicUrl(raw);
+  if (kind === "x402") return probeX402(u.href, opts.method);
   if (kind === "headers") { const f=await fetchCapped(u); return analyzeHeaders(f.headers,f.finalUrl,f.status); }
   if (kind === "meta") {
     const f = await fetchCapped(u);

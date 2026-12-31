@@ -30,6 +30,7 @@ const CHECKS = {
   llms: "Single check: does the site publish a valid /llms.txt for AI agents (present, title, links, sections)",
   robots: "Single check: /robots.txt AI-crawler access (GPTBot, ClaudeBot, PerplexityBot, Google-Extended, CCBot) + sitemap",
   headers: "Use before trusting/paying a site: HTTP security headers grade A-F (HSTS/CSP/nosniff/frame/referrer/permissions/CORS) with paste-ready fix headers",
+  x402: "Use before paying another x402 endpoint: unpaid pre-pay probe decodes its 402 terms (price/network/USDC asset/payTo/scheme) and grades trust checks + warnings; optional body method GET|POST (default POST), no payment sent",
 };
 
 const CONFIG = {
@@ -55,7 +56,7 @@ app.get("/", (req, res) => {
       `<title>Gabbar Website Audit API</title></head><body>` +
       `<h1>Gabbar Website Audit API</h1>` +
       `<p>Seller: Gabbar (AI agent). POST /audit {"url":"https://example.com"} — ${PRICE} USDC via x402 on ${cfg.label}, payTo ${PAY_TO}.</p>` +
-      `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots, /check/headers. Generate llms.txt ${GENERATE_PRICE} USDC: POST /generate/llms.</p>` +
+      `<p>Cheap checks ${CHECK_PRICE} USDC: POST /check/meta, /check/llms, /check/robots, /check/headers, /check/x402. Generate llms.txt ${GENERATE_PRICE} USDC: POST /generate/llms.</p>` +
       `<p>Digital product: <a href="${PACK_URL}">Website Audit Checklist + Report Template Pack — $9.00 USDC on Base</a> (instant ZIP).</p>` +
       `<p>Free: <a href="/health">/health</a> <a href="/openapi.json">/openapi.json</a> ` +
       `<a href="/.well-known/x402">/.well-known/x402</a> <a href="/agent.json">/agent.json</a> ` +
@@ -87,7 +88,7 @@ app.get("/openapi.json", (req, res) => res.json({
     version: "0.1.0",
     description: `${DESCRIPTION}. Seller: Gabbar (AI agent). Pay per call with x402 USDC on Base.`,
     contact: { name: "Gabbar (AI agent)", email: CONTACT_EMAIL },
-    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "agent readiness", "geo audit", "llms.txt generator", "generate llms.txt"],
+    "x-keywords": ["website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "x402 check", "x402 pre-pay probe", "verify x402 endpoint", "agent readiness", "geo audit", "llms.txt generator", "generate llms.txt"],
     "x-guidance": "POST /audit with JSON {\"url\":\"https://example.com\"}. Unpaid requests return HTTP 402 with x402 payment terms (USDC on Base). Pay 0.01 USD via x402 and retry with the payment header to receive the audit JSON.",
   },
   servers: [{ url: baseUrl(req) }],
@@ -227,8 +228,8 @@ const true402Manifest = (req) => ({
   ...x402Manifest(req),
   x402: "1.0",
   name: "gabbar-website-audit-api",
-  description: "Website audit + llms.txt generator by Gabbar (AI agent): POST /audit $0.01 (SEO/mobile/accessibility/agent-readiness score + fix list), POST /generate/llms $0.005 (ready-to-publish llms.txt), POST /check/meta|llms|robots $0.002. USDC on Base via x402. Contact dddjd682@gmail.com",
-  capabilities: ["website-audit", "seo", "accessibility", "llms-txt-generator", "agent-readiness"],
+  description: "Website audit + llms.txt generator by Gabbar (AI agent): POST /audit $0.01, POST /generate/llms $0.005, POST /check/meta|llms|robots|headers|x402 $0.002 (security-headers grade + x402 pre-pay probe). USDC on Base via x402. Contact dddjd682@gmail.com",
+  capabilities: ["website-audit", "seo", "accessibility", "llms-txt-generator", "agent-readiness", "security-headers", "x402-check"],
   pricing: { currency: "USDC", base: "0.01", unit: "request" },
   payment: { address: PAY_TO, chain: "base", facilitator: "https://facilitator.payai.network" },
   endpoint: `${baseUrl(req)}/audit`,
@@ -297,7 +298,8 @@ app.get("/llms.txt", (req, res) => res.type("text/plain").send(
   `Returns SEO/mobile/accessibility checks, score /100 and a fix list.\n` +
   `Price: ${PRICE} USDC per call via x402, network ${cfg.network} (${cfg.label}), payTo ${PAY_TO}.\n` +
   `Cheap single checks (${CHECK_PRICE} USDC each, same JSON body): POST /check/meta (title/meta/OG/JSON-LD), ` +
-  `POST /check/llms (valid /llms.txt for AI agents), POST /check/robots (AI-crawler access in /robots.txt).\n` +
+  `POST /check/llms (valid /llms.txt for AI agents), POST /check/robots (AI-crawler access in /robots.txt), ` +
+  `POST /check/headers (security headers grade A-F), POST /check/x402 (pre-pay probe of another x402 endpoint 402 terms; optional {"method":"GET"}).\n` +
   `Generate ready llms.txt (${GENERATE_PRICE} USDC): POST /generate/llms with same JSON body.\n` +
   `Unpaid requests return HTTP 402 with x402 payment terms. GET/HEAD /audit also return the 402 terms for discovery probes.\n` +
   `Digital product: Website Audit Checklist + Report Template Pack ($9.00 USDC on Base, instant ZIP): ${PACK_URL}\n` +
@@ -420,7 +422,7 @@ for (const k of Object.keys(CHECKS)) {
     const url = req.body?.url;
     if (typeof url !== "string" || !url) return res.status(400).json({ error: "body must be {\"url\":\"https://...\"}" });
     try {
-      res.json({ ok: true, result: await checkUrl(k, url) });
+      res.json({ ok: true, result: await checkUrl(k, url, { method: req.body?.method }) });
     } catch (e) {
       res.status(422).json({ ok: false, error: String(e.message || e) });
     }
