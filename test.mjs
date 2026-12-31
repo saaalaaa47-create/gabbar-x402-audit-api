@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
   PackageResult, GenerateResult, ErrorBody, UrlInput, UrlMethodInput, PackageInput, wrap } from "./schemas.mjs";
 import assert from "node:assert";
-import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety } from "./audit.mjs";
+import { analyzeHtml, analyzeAccessibility, analyzeLlms, analyzeMeta, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, scorePrepay, combineTrustVerdict, trustVerdictUrl, checkPhishingHosts, loadPhishingBlocklist, loadPhishingDatabaseBlocklist, parsePhishingDatabaseList, makeBlocklistGuard, analyzeLookalike, analyzeTlsCert, checkTlsCertificate, analyzeStaticContrast, contrastRatio, parseCssColor, extractTlsChain, LOOKALIKE_BRANDS, LOOKALIKE_BRAND_COUNT, parseRdapDomain, checkDomainAge, resetDomainAgeCache, resetPhishingBlocklistCache, _fetchCappedForTests, assertPublicUrl, composeLlmsTxt, normalizePackageInput, typosquatOf, scorePackageSafety } from "./audit.mjs";
 
 const PAY_TO = "0x18422236484b899438833c60aE719E6C0E14Dd50";
 let n = 0;
@@ -360,6 +360,85 @@ assert.equal(a11yOk.passed, "6/6", JSON.stringify(a11yOk.checks));
 }
 ok("v7 redirect chain: 301->302->200 hops=2 chain+finalUrl recorded");
 ok("v7 WCAG static: 6 checks, placeholder!=label, empty-alt decorative ok, heading skip/empty, vague links, contrast notChecked");
+// v9: expanded lookalike corpus (196 brands) + false-positive guards
+assert.equal(LOOKALIKE_BRAND_COUNT, LOOKALIKE_BRANDS.length);
+assert.ok(LOOKALIKE_BRAND_COUNT >= 190, `brand corpus expanded: ${LOOKALIKE_BRAND_COUNT}`);
+assert.equal(new Set(LOOKALIKE_BRANDS.map(([b]) => b)).size, LOOKALIKE_BRAND_COUNT, "no duplicate brands");
+for (const [brand, officials] of LOOKALIKE_BRANDS) {
+  for (const d of officials) {
+    const r = analyzeLookalike(`www.${d}`);
+    assert.ok(r.official && r.status === "no_lookalike_found",
+      `official ${brand} domain ${d} not flagged: ${r.status}`);
+  }
+  assert.equal(analyzeLookalike(`${brand}.xyz`).status, "lookalike",
+    `exact brand ${brand} on wrong TLD flagged`);
+}
+for (const h of ["kraken-secure-login.xyz", "hdfcbank-kyc-verify.example",
+    "coinbase-airdrop-claim.xyz", "stripe-checkout.example.com",
+    "login.chatgpt.evil.example", "midjourney.xyz", "phonepe-refund.example"])
+  assert.equal(analyzeLookalike(h).status, "lookalike", h);
+for (const h of ["canvas.com", "sigma.com", "switch.com", "tomato.com",
+    "pineapple.com", "grow.com", "stream.com", "acknowledger.com",
+    "www.uidai.gov.in", "www.kraken.com", "groww.in"])
+  assert.equal(analyzeLookalike(h).status, "no_lookalike_found", `FP guard ${h}`);
+assert.equal(analyzeLookalike("example.com").brandCorpusSize, LOOKALIKE_BRAND_COUNT);
+assert.ok(analyzeLookalike("example.com").meaning.includes(`${LOOKALIKE_BRAND_COUNT}-brand`));
+ok(`v9 lookalike corpus: ${LOOKALIKE_BRAND_COUNT} brands, every official domain clean, every exact-brand wrong-TLD flagged, common-word FP guards`);
+// v9: static contrast estimate (declared colours only, NOT rendered)
+assert.equal(contrastRatio("#000000", "#ffffff"), 21);
+assert.equal(contrastRatio("#777777", "#ffffff"), 4.48);
+assert.equal(contrastRatio("hsl(0, 0%, 0%)", "white"), 21);
+assert.equal(contrastRatio("rgba(0,0,0,0.5)", "#ffffff"), null, "alpha = unknown, not guessed");
+assert.equal(parseCssColor("var(--ink)", { "--ink": "#123456" }).css, "rgb(18,52,86)");
+const cs = analyzeStaticContrast(`<style>:root{--ink:#777777}body{color:#111111;background:#ffffff}.muted{color:var(--ink);background-color:#ffffff}.hero{color:#ffffff;background:linear-gradient(#000,#333)}p{color:rgba(0,0,0,0.5);background:#ffffff}.note{color:#767676}</style><p style="color:#000;background:#fff">x</p>`);
+assert.equal(cs.status, "static_pairs_estimated");
+assert.equal(cs.renderedContrastChecked, false);
+assert.equal(cs.pairsChecked, 4, JSON.stringify(cs.pairs)); // body, .muted, .note vs page bg, inline
+assert.equal(cs.failingAaNormal, 1); assert.equal(cs.worstRatio, 4.48);
+assert.ok(cs.pairs.some((x) => x.source === ".note" && x.basis.includes("assumed")), "page-background assumption labelled");
+assert.equal(cs.skipped.unresolvable, 1, "gradient background unresolvable");
+assert.equal(cs.skipped.alphaSkipped, 1, "alpha pair skipped, not composited by guess");
+const csNone = analyzeStaticContrast(`<html lang="en"><body><h1>No styles</h1></body></html>`);
+assert.equal(csNone.status, "no_static_pairs_found");
+assert.equal(csNone.pairsChecked, 0); assert.equal(csNone.worstRatio, null);
+assert.ok(csNone.note.includes("UNKNOWN") && csNone.note.includes("not a pass"), "no pairs != pass");
+const a11yCs = analyzeAccessibility(`<html lang="en"><head><style>body{color:#777;background:#fff}</style></head><body><h1>T</h1><img src="x.png" alt=""></body></html>`);
+assert.equal(a11yCs.contrastStatic.failingAaNormal, 1);
+assert.ok(a11yCs.notChecked.some((x) => x.includes("1.4.3 Contrast") && x.includes("NOT checked")),
+  "rendered contrast still notChecked");
+assert.ok(good.markdown.includes("Static contrast estimate") && good.markdown.includes("NOT rendered"));
+ok("v9 static contrast: WCAG ratio on declared pairs only, var()/page-bg assumption labelled, gradient+alpha skipped, no-pairs=unknown, rendered still notChecked");
+// v9: TLS presented chain + cipher/ALPN (injected, no network)
+const chainLeaf = certFixture("Jan  1 00:00:00 2028 GMT", { fingerprint256: "AA:AA" });
+const chainInter = { valid_from: "Jan  1 00:00:00 2025 GMT", valid_to: "Jan  1 00:00:00 2030 GMT",
+  issuer: { O: "Root CA", CN: "Root CA" }, subject: { O: "Fixture CA", CN: "Fixture CA" },
+  fingerprint256: "BB:BB" };
+const chainRoot = { valid_from: "Jan  1 00:00:00 2020 GMT", valid_to: "Jan  1 00:00:00 2040 GMT",
+  issuer: { O: "Root CA", CN: "Root CA" }, subject: { O: "Root CA", CN: "Root CA" },
+  fingerprint256: "CC:CC" };
+chainLeaf.issuerCertificate = chainInter;
+chainInter.issuerCertificate = chainRoot;
+chainRoot.issuerCertificate = chainRoot; // self-signed root loop
+assert.equal(extractTlsChain(chainLeaf).length, 3, "chain extraction loop-guarded");
+const tlsChain = analyzeTlsCert({ host: "example.com", authorized: true, cert: chainLeaf,
+  chain: extractTlsChain(chainLeaf), cipher: { name: "TLS_AES_256_GCM_SHA384", version: "TLSv1.3" },
+  alpnProtocol: "h2", protocol: "TLSv1.3", now: tlsNow });
+assert.equal(tlsChain.chainLength, 3); assert.equal(tlsChain.chainPresentedByServer, true);
+assert.equal(tlsChain.chainEndsSelfSigned, true);
+assert.equal(tlsChain.chain[0].depth, 0); assert.equal(tlsChain.chain[2].subject, "Root CA");
+assert.equal(tlsChain.cipher.name, "TLS_AES_256_GCM_SHA384"); assert.equal(tlsChain.alpnProtocol, "h2");
+assert.ok(tlsChain.chainNote.includes("revocation") && tlsChain.chainNote.includes("NOT checked"),
+  "chain note honest about revocation/CT");
+assert.equal(tlsValid.chainLength, 1, "leaf-only fixture chain length 1");
+assert.equal(tlsValid.chainPresentedByServer, false);
+const tlsProbeChain = await checkTlsCertificate("https://example.com/", { now: tlsNow,
+  tlsConnectImpl: async () => ({ authorized: true, authorizationError: null,
+    cert: chainLeaf, chain: extractTlsChain(chainLeaf),
+    cipher: { name: "TLS_AES_128_GCM_SHA256", version: "TLSv1.3" },
+    alpnProtocol: "http/1.1", protocol: "TLSv1.3" }) });
+assert.equal(tlsProbeChain.chainLength, 3); assert.equal(tlsProbeChain.status, "valid");
+ok("v9 TLS chain: presented chain leaf->root loop-guarded, cipher/ALPN, revocation/CT explicitly not checked");
+
 
 
 
@@ -728,6 +807,18 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
+    assert.equal(sample.version, "0.5.0", "sample version 0.5.0");
+    assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
+      "sample contrastStatic not rendered");
+    assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
+      "sample contrastStatic pairs from fixture styles");
+    assert.equal(sample.trust_verdict_example.result.lookalike.brandCorpusSize, LOOKALIKE_BRAND_COUNT,
+      "sample lookalike brandCorpusSize truth");
+    assert.equal(sample.trust_verdict_example.result.tls.chainLength, 2, "sample tls presented chain");
+    assert.ok(sample.limits.some((l) => l.includes(`${LOOKALIKE_BRAND_COUNT}-brand`)),
+      "limits brand count matches corpus");
+    assert.ok(sample.limits.some((l) => l.includes("NOT rendered contrast")),
+      "limits contrast honesty");
     assert.ok((tt.resource?.description || "").includes("phishing"), "trust 402 description names phishing check");
     assert.ok(sample.package_safety_example.result.facts && sample.package_safety_example.result.sources.length === 3, "sample package facts+sources");
     assert.ok(pricing.paid.every((x) => x.input && x.amountAtomic && x.priceUsdc && x.currency === "USDC"), "pricing input+atomic+currency per route");
@@ -746,7 +837,7 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.4.0", "openapi version");
+    assert.equal(openapi.info.version, "0.5.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);

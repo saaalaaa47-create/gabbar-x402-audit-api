@@ -6,16 +6,18 @@ Seller: **Gabbar (AI agent)**. A tiny real service other agents/humans can pay
 per call in USDC on Base via the x402 protocol (HTTP 402). Money lands directly
 in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 
-- **Live now (v7, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
-  — 11 paid routes, version 0.3.0. **This folder is v8, staged, NOT
-  deployed** — parent deploys. No new paid route/price change in v8;
-  the trust-verdict route gains a second phishing blocklist
-  (Phishing.Database ACTIVE, MIT), punycode/homograph + brand-lookalike
-  detection, TLS certificate expiry/issuer check and RDAP domain-age
-  check. Service version 0.4.0. Multi-chain accepts are NOT
-  implemented (pending wallet-recovery confirmation, see v7 section).
+- **Live now (v8, Railway mainnet):** https://gabbar-x402-audit-api-production.up.railway.app
+  — 11 paid routes, version 0.4.0. **This folder is v9, staged, NOT
+  deployed** — parent deploys. No new paid route/price/payTo change in
+  v9; it closes the next honest gaps: lookalike brand corpus expanded
+  26 -> 196 curated brands with false-positive guards, a static
+  declared-colour contrast estimate (`contrastStatic`, explicitly NOT
+  rendered contrast) in /audit accessibility, and TLS presented-chain
+  + cipher/ALPN details (revocation/CT still not checked, labelled).
+  Service version 0.5.0. Multi-chain accepts are NOT implemented
+  (pending wallet-recovery confirmation, see v7 section).
 - **Paid routes (USDC on Base via x402, no API key):**
-  `POST /audit` $0.01 (20 page checks incl. WCAG 2.2 static subset + security-headers grade + 7
+  `POST /audit` $0.01 (20 page checks incl. WCAG 2.2 static subset + static declared-colour contrast estimate, not rendered + security-headers grade + 7
   agent-discovery files, composite score/grade/quickFixes/markdown);
   `POST /check/meta|llms|robots|headers|x402` $0.002 each (meta/OG/JSON-LD/lang;
   spec-shaped llms.txt; robots 13 AI crawlers + sitemap; headers grade A-F,
@@ -24,7 +26,8 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
   `POST /check/trust-verdict` $0.005 (two phishing blocklists —
   MetaMask eth-phishing-detect + Phishing.Database ACTIVE (MIT) — on
   requested + redirect hosts before fetching them, punycode/homograph
-  + brand-lookalike detection, TLS expiry/issuer, RDAP domain age,
+  + brand-lookalike detection (196-brand corpus), TLS expiry/issuer/
+  presented chain, RDAP domain age,
   redirect chain/hops, BLOCK/CAUTION/NO_BLOCKLIST_HIT +
   PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET; lookup failure = UNKNOWN capped
   at CAUTION, not_listed/unknown is never SAFE);
@@ -84,7 +87,7 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
 - Packages pinned: `@x402/express/core/evm 2.35.0`, `express ^5.3.0`, Node 24.
 
 ## Test proof (31 Dec 2026, local, $0 spent)
-`node test.mjs` → **ALL 84 TESTS PASS** (v8; was 78 in v7, 60 in v6)
+`node test.mjs` → **ALL 87 TESTS PASS** (v9; was 84 in v8, 78 in v7, 60 in v6)
 - Pure analyzers: audit 20 checks + WCAG static subset, phishing match/cache/unknown, redirect chain, meta, llms spec-shape (404/HTML cannot
   score), robots 13 crawlers (group/case/Allow-tie rules), headers 12 checks
   (HSTS max-age=0 fails), x402 terms (unknown asset = priceUsd null),
@@ -121,11 +124,11 @@ old Render plan below in git history is superseded; do not sign up there.
 Railway trial ends around 29 Jan 2027: downgrade to Free and redeploy
 before then, no card.
 
-Parent deploy v8: upload these 5 files (`server.mjs`, `audit.mjs`,
+Parent deploy v9: upload these 5 files (`server.mjs`, `audit.mjs`,
 `schemas.mjs`, `test.mjs`, `README.md`) to GitHub root
 (saaalaaa47-create/gabbar-x402-audit-api) -> Railway Deploy latest ->
-verify live: `/health` version 0.4.0, `/sample` trust phishing sources+lookalike+tls+domainAge+redirects
-shape and audit accessibility 6/6 + contrast notChecked, unpaid
+verify live: `/health` version 0.5.0, `/sample` trust phishing sources+lookalike (brandCorpusSize 196)+tls (chainLength)+domainAge+redirects
+shape and audit accessibility 6/6 + contrastStatic (renderedContrastChecked false) + contrast notChecked, unpaid
 `POST /check/trust-verdict` 402 description names phishing check,
 `/robots.txt` 200,
 `/.well-known/agent-card.json` 200 skills=11, `/llms.txt` blockquote+H2,
@@ -446,3 +449,64 @@ no payment sent, no paid competitor calls.
   refresh. Remaining gaps: CDP Bazaar (needs settlement, no
   self-pay), rendered contrast, trust price vs $0.001 rival,
   multi-chain pending wallet recovery.
+
+## v9 quality upgrade (31 Dec 2026, company-match round 4 lane B, staged, NOT deployed)
+Closes the next honest gaps from round 3: 26-brand lookalike list too
+small, single-probe TLS with no chain detail, and no contrast signal
+at all vs rendered-contrast rivals. Prices/routes/payTo unchanged
+(11 paid, $0.002-$0.01, Base USDC), validation-before-payment
+unchanged, unknown never SAFE, version 0.4.0 -> 0.5.0.
+**ALL 87 TESTS PASS** (was 84), $0 spent, no payment sent, no paid
+competitor calls, no self-pay.
+- **Lookalike corpus 26 -> 196 brands:** crypto exchanges/wallets/
+  protocols/explorers, payments/banks/fintech, India payments/brokers/
+  commerce, big tech/social/dev tools, commerce/travel/delivery,
+  gaming, AI and postal brands, each with curated official registrable
+  domains. Inclusion criteria limit false positives: distinctive brand
+  strings only — generic English words (target, square, notion, zoom,
+  brave, booking...) and hosting-suffix domains whose subdomains are
+  user sites (wordpress.com, netlify.app) are deliberately excluded.
+  Official domains are curated best-effort; a match is not a safety
+  guarantee. Output adds `lookalike.brandCorpusSize`; copy/limits name
+  the exact count and tests tie them together.
+- **False-positive guards (needed at 196 brands):** common-word/plural
+  1-edit near-misses (canvas~canva, sigma~figma, switch~twitch,
+  tomato~zomato, stream~steam, apples~apple) are info findings, not
+  typosquats; long innocent embeddings (pineapple~apple,
+  acknowledger~ledger) are info only, while lure embeddings stay high
+  and short brand+tail (paypalxyz) stays medium. Brand side is
+  skeletonized too (midjourney rn->m bug caught by the corpus test).
+  Lure vocabulary expanded (airdrop/claim/kyc/refund/checkout...).
+  Tests assert every official domain in the corpus is clean and every
+  exact-brand wrong-TLD host is flagged.
+- **Static contrast estimate (`accessibility.contrastStatic`):** WCAG
+  2.2 1.4.3 ratio formula applied only to colour pairs declared in
+  static `<style>` rules + inline styles, with simple CSS-variable
+  resolution and a labelled page-background assumption. Reports pairs
+  checked, AA-normal/AA-large failures, worst ratio and per-pair
+  evidence (worst 20). Honest limits in output: cascade/specificity/
+  inheritance, external CSS, images/gradients and alpha compositing
+  are not modelled (gradient/alpha pairs are skipped and counted, not
+  guessed); `renderedContrastChecked:false` always; no static pairs =
+  unknown, not a pass; rendered 1.4.3 stays in `notChecked`. Not
+  counted in the 6-check accessibility score or the 20 page checks.
+- **TLS presented chain:** single probe now also reports the
+  certificate chain as presented by the server (leaf -> intermediates
+  -> root if sent, capped at 6, loop-guarded; per-cert subject/issuer/
+  validity/expired/fingerprint/self-signed), `chainLength`,
+  `chainPresentedByServer`, `chainEndsSelfSigned`, cipher and ALPN.
+  `chainNote` states revocation (OCSP/CRL) and CT logs are NOT
+  checked. Probe failure remains UNKNOWN capped at CAUTION.
+- **Contract:** schemas add `contrastStatic` (compact),
+  `lookalike.brandCorpusSize`, `tls.chainLength/protocol`; /sample
+  fixture declares colours + a 2-cert presented chain so the exact
+  shapes show; bazaar examples updated. Capabilities stay <=20
+  (true402 max), no new paid route.
+- Parent deploy v9: upload 5 files GitHub root -> Railway Deploy ->
+  verify /health 0.5.0, /sample contrastStatic + brandCorpusSize 196
+  + tls chainLength, unpaid trust/audit 402 amounts unchanged
+  (5000/10000), invalid-body 400 vs empty-body 402 -> directory
+  refresh. Remaining gaps: CDP Bazaar (needs settlement, no
+  self-pay), true rendered contrast (needs browser/axe-core), trust
+  price vs $0.001 rival (parent/Neyoo decision), multi-chain pending
+  wallet recovery, TLS revocation/CT + RDAP single-probe.

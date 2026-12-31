@@ -1,8 +1,8 @@
 // schemas.mjs — input/output JSON Schemas for the 11 paid routes.
 // Used by: OpenAPI components, bazaar discovery output.schema, x402
 // manifest inputSchema/outputSchema. Shapes verified against the real
-// analyzers in audit.mjs (v8: two blocklists + lookalike/TLS/domain-age,
-// WCAG accessibility)
+// analyzers in audit.mjs (v8: two blocklists + lookalike/TLS/domain-age;
+// v9: 196-brand corpus, TLS presented chain, static contrast estimate)
 // and the /sample fixture examples (test.mjs validates both).
 // Result objects keep additionalProperties open (forward-compatible:
 // new fields may be added without breaking buyers). Input schemas
@@ -62,7 +62,16 @@ export const X402Result = { type: "object",
 export const AccessibilityResult = { type: "object",
   required: ["standard", "score", "passed", "checks", "notChecked", "note"],
   properties: { standard: { type: "string" }, score, passed: passedStr,
-    checks: { type: "array", items: CheckItem }, notChecked: strArr, note: { type: "string" } } };
+    checks: { type: "array", items: CheckItem }, notChecked: strArr, note: { type: "string" },
+    // v9 static declared-colour estimate; renderedContrastChecked is
+    // always false — this is NOT rendered WCAG 1.4.3 contrast.
+    contrastStatic: { type: "object",
+      required: ["status", "renderedContrastChecked", "pairsChecked", "failingAaNormal"],
+      properties: { status: { type: "string",
+          enum: ["static_pairs_estimated", "no_static_pairs_found"] },
+        renderedContrastChecked: { const: false },
+        pairsChecked: { type: "integer" }, failingAaNormal: { type: "integer" },
+        worstRatio: { type: ["number", "null"] } } } } };
 
 export const AuditResult = { type: "object",
   required: ["url", "status", "score", "grade", "pageScore", "agentFileScore", "passed", "checks",
@@ -119,11 +128,12 @@ export const LookalikeResult = { type: "object",
     isPunycode: { type: "boolean" },
     status: { type: "string", enum: ["lookalike", "homograph_risk", "no_lookalike_found"] },
     brandMatch: { type: ["string", "null"] }, official: { type: "boolean" },
+    brandCorpusSize: { type: "integer" },
     confusables: strArr,
     findings: { type: "array", items: { type: "object",
       required: ["severity", "kind", "detail"],
       properties: { severity: { type: "string" }, kind: { type: "string" },
-        detail: { type: "string" } } } },
+        detail: { type: "string" }, brand: { type: "string" } } } },
     meaning: { type: "string" } } };
 
 export const TlsResult = { type: "object", required: ["status", "host"],
@@ -133,6 +143,8 @@ export const TlsResult = { type: "object", required: ["status", "host"],
     host: { type: ["string", "null"] }, authorized: { type: "boolean" },
     issuer: { type: ["string", "null"] }, validTo: { type: "string" },
     daysRemaining: { type: "integer" }, error: { type: "string" },
+    // v9: chain as presented by server (revocation/CT not checked)
+    chainLength: { type: "integer" }, protocol: { type: ["string", "null"] },
     meaning: { type: "string" } } };
 
 export const DomainAgeResult = { type: "object", required: ["status"],

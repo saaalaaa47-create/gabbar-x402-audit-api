@@ -84,15 +84,174 @@ export const fixDetailsFor = (checks) =>
 
 
 // --- WCAG static subset (v7) ---
-// Static HTML only: checks what source markup can prove. Contrast (1.4.3),
-// keyboard/focus, reflow and screen-reader output need a rendered page and
-// are reported in notChecked, never claimed as passed.
+// Static HTML only: checks what source markup can prove. Rendered
+// contrast (1.4.3), keyboard/focus, reflow and screen-reader output need
+// a rendered page and are reported in notChecked, never claimed as
+// passed. v9 adds contrastStatic: a ratio estimate from colours declared
+// in <style>/inline styles only, explicitly not rendered contrast and
+// not counted in the 6-check score.
 const attrOf = (tag, name) => {
   const m = tag.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
   return m ? (m[1] ?? m[2] ?? m[3] ?? "") : null;
 };
 const textOf = (inner) => inner.replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " ")
   .replace(/&amp;/gi, "&").replace(/\s+/g, " ").trim();
+
+// --- Static contrast estimate (v9) ---
+// WCAG 2.2 1.4.3 ratio formula applied ONLY to colour pairs declared in
+// the static HTML itself (<style> rules + inline style attributes, with
+// simple :root-style CSS variable resolution). This is an ESTIMATE, not
+// rendered contrast: cascade/specificity/inheritance, external CSS,
+// images/gradients behind text, alpha compositing and JS-applied styles
+// are not modelled. No static pairs found = unknown, never a pass; a
+// failing static pair is evidence to verify in a rendered audit, and a
+// passing static pair is not a conformance claim.
+const NAMED_COLORS = { black:"#000000", silver:"#c0c0c0", gray:"#808080", grey:"#808080",
+  white:"#ffffff", maroon:"#800000", red:"#ff0000", purple:"#800080", fuchsia:"#ff00ff",
+  magenta:"#ff00ff", green:"#008000", lime:"#00ff00", olive:"#808000", yellow:"#ffff00",
+  navy:"#000080", blue:"#0000ff", teal:"#008080", aqua:"#00ffff", cyan:"#00ffff",
+  orange:"#ffa500", pink:"#ffc0cb", brown:"#a52a2a", gold:"#ffd700", coral:"#ff7f50",
+  crimson:"#dc143c", indigo:"#4b0082", ivory:"#fffff0", khaki:"#f0e68c", lavender:"#e6e6fa",
+  salmon:"#fa8072", skyblue:"#87ceeb", slateblue:"#6a5acd", slategray:"#708090",
+  slategrey:"#708090", steelblue:"#4682b4", tan:"#d2b48c", tomato:"#ff6347",
+  turquoise:"#40e0d0", violet:"#ee82ee", darkgray:"#a9a9a9", darkgrey:"#a9a9a9",
+  dimgray:"#696969", dimgrey:"#696969", lightgray:"#d3d3d3", lightgrey:"#d3d3d3",
+  darkblue:"#00008b", darkgreen:"#006400", darkred:"#8b0000", royalblue:"#4169e1",
+  seagreen:"#2e8b57", forestgreen:"#228b22", midnightblue:"#191970", whitesmoke:"#f5f5f5",
+  snow:"#fffafa", beige:"#f5f5dc", azure:"#f0ffff", mintcream:"#f5fffa" };
+export function parseCssColor(raw, vars = {}, depth = 0) {
+  if (raw == null || depth > 5) return null;
+  let v = String(raw).trim().toLowerCase().replace(/!important$/, "").trim();
+  const varMatch = v.match(/^var\(\s*(--[\w-]+)\s*(?:,([\s\S]*))?\)$/);
+  if (varMatch) {
+    if (vars[varMatch[1]] != null) return parseCssColor(vars[varMatch[1]], vars, depth + 1);
+    return varMatch[2] != null ? parseCssColor(varMatch[2], vars, depth + 1) : null;
+  }
+  if (NAMED_COLORS[v]) v = NAMED_COLORS[v];
+  const hex = v.match(/^#([0-9a-f]{3,8})$/);
+  if (hex) {
+    let h = hex[1];
+    if (h.length === 3 || h.length === 4) h = [...h].map((c) => c + c).join("");
+    if (h.length !== 6 && h.length !== 8) return null;
+    const r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16),
+      b = parseInt(h.slice(4, 6), 16), a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
+    return { r, g, b, a, css: a >= 0.99 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${a.toFixed(2)})` };
+  }
+  const fn = v.match(/^(rgba?|hsla?)\(([^)]*)\)$/);
+  if (!fn) return null;
+  const parts = fn[2].replace(/\//g, " ").split(/[\s,]+/).filter(Boolean);
+  if (parts.length < 3) return null;
+  const alpha = parts.length >= 4
+    ? (parts[3].endsWith("%") ? parseFloat(parts[3]) / 100 : parseFloat(parts[3])) : 1;
+  if (!Number.isFinite(alpha)) return null;
+  let r, g, b;
+  if (fn[1].startsWith("rgb")) {
+    const chan = (x) => x.endsWith("%") ? Math.round(parseFloat(x) * 2.55) : Math.round(parseFloat(x));
+    [r, g, b] = parts.slice(0, 3).map(chan);
+  } else {
+    const hDeg = ((parseFloat(parts[0]) % 360) + 360) % 360;
+    const sat = parseFloat(parts[1]) / 100, lig = parseFloat(parts[2]) / 100;
+    if (![hDeg, sat, lig].every(Number.isFinite)) return null;
+    const c = (1 - Math.abs(2 * lig - 1)) * sat, x = c * (1 - Math.abs(((hDeg / 60) % 2) - 1)),
+      m = lig - c / 2, seg = Math.floor(hDeg / 60) % 6;
+    const rgb = [[c, x, 0], [x, c, 0], [0, c, x], [0, x, c], [x, 0, c], [c, 0, x]][seg];
+    [r, g, b] = rgb.map((n) => Math.round((n + m) * 255));
+  }
+  if (![r, g, b].every((n) => Number.isFinite(n) && n >= 0 && n <= 255)) return null;
+  const a = Math.min(1, Math.max(0, alpha));
+  return { r, g, b, a, css: a >= 0.99 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${a.toFixed(2)})` };
+}
+const relLuminance = ({ r, g, b }) => {
+  const f = (n) => { const c = n / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+};
+export function contrastRatio(fg, bg) {
+  const a = typeof fg === "string" ? parseCssColor(fg) : fg;
+  const b = typeof bg === "string" ? parseCssColor(bg) : bg;
+  if (!a || !b || a.a < 0.99 || b.a < 0.99) return null; // alpha needs compositing: unknown
+  const [hi, lo] = [relLuminance(a), relLuminance(b)].sort((x, y) => y - x);
+  return Math.round(((hi + 0.05) / (lo + 0.05)) * 100) / 100;
+}
+const parseDecls = (body) => {
+  const decls = {};
+  for (const part of String(body).split(";")) {
+    const i = part.indexOf(":");
+    if (i > 0) decls[part.slice(0, i).trim().toLowerCase()] = part.slice(i + 1).trim();
+  }
+  return decls;
+};
+export function analyzeStaticContrast(html) {
+  const entries = [];
+  for (const block of String(html).matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
+    const css = block[1].replace(/\/\*[\s\S]*?\*\//g, " ");
+    for (const rule of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      const selector = rule[1].trim().replace(/\s+/g, " ").slice(0, 80);
+      if (!selector || selector.startsWith("@") || /^\d+%$/.test(selector) ||
+          /^(from|to)$/i.test(selector)) continue; // at-rules/keyframes are not text pairs
+      entries.push({ source: selector, decls: parseDecls(rule[2]) });
+    }
+  }
+  for (const m of String(html).matchAll(/<([a-z][\w-]*)\b[^>]*\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi))
+    entries.push({ source: `inline <${m[1].toLowerCase()}>`, decls: parseDecls(m[2] ?? m[3] ?? "") });
+  const vars = {};
+  for (const e of entries)
+    for (const [k, v] of Object.entries(e.decls)) if (k.startsWith("--")) vars[k] = v;
+  const bgRawOf = (decls) => {
+    if (decls["background-color"]) return decls["background-color"];
+    const bg = decls.background;
+    if (!bg) return null;
+    if (/gradient|url\(/i.test(bg)) return "__unresolvable__"; // image/gradient behind text
+    const token = bg.match(/#[0-9a-f]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)|var\([^)]*\)|\b[a-z]+\b/i);
+    return token ? token[0] : "__unresolvable__";
+  };
+  let pageBg = null, pageFg = null;
+  for (const e of entries) {
+    if (!/(^|,)\s*(html|body)\s*(,|$)/i.test(e.source)) continue;
+    const bg = parseCssColor(bgRawOf(e.decls), vars), fg = parseCssColor(e.decls.color, vars);
+    if (bg && bg.a >= 0.99) pageBg = bg;
+    if (fg && fg.a >= 0.99) pageFg = fg;
+  }
+  const pairs = [], seen = new Set();
+  let unresolvable = 0, alphaSkipped = 0, unpaired = 0;
+  for (const e of entries) {
+    const fgRaw = e.decls.color ?? null, bgRaw = bgRawOf(e.decls);
+    if (fgRaw == null && bgRaw == null) continue;
+    const fg = parseCssColor(fgRaw, vars), bg = parseCssColor(bgRaw, vars);
+    let pair = null;
+    if (fg && bg) pair = { fg, bg, basis: "same declared rule/inline style" };
+    else if (fg && bgRaw == null && pageBg && !/(^|,)\s*(html|body)\s*(,|$)/i.test(e.source))
+      pair = { fg, bg: pageBg, basis: "declared colour vs declared page (html/body) background, assumed" };
+    else if (bg && fgRaw == null && pageFg && !/(^|,)\s*(html|body)\s*(,|$)/i.test(e.source))
+      pair = { fg: pageFg, bg, basis: "declared page (html/body) text colour, assumed, vs declared background" };
+    if (!pair) {
+      if ((fg && fg.a < 0.99) || (bg && bg.a < 0.99)) alphaSkipped++;
+      else if ((fgRaw != null && !fg) || (bgRaw != null && !bg)) unresolvable++;
+      else unpaired++;
+      continue;
+    }
+    if (pair.fg.a < 0.99 || pair.bg.a < 0.99) { alphaSkipped++; continue; }
+    const key = `${e.source}|${pair.fg.css}|${pair.bg.css}|${pair.basis}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const ratio = contrastRatio(pair.fg, pair.bg);
+    pairs.push({ source: e.source, foreground: pair.fg.css, background: pair.bg.css,
+      ratio, aaNormalPass: ratio >= 4.5, aaLargePass: ratio >= 3, basis: pair.basis });
+  }
+  pairs.sort((a, b) => a.ratio - b.ratio);
+  const failingAaNormal = pairs.filter((x) => !x.aaNormalPass).length;
+  return { status: pairs.length ? "static_pairs_estimated" : "no_static_pairs_found",
+    renderedContrastChecked: false,
+    standard: "WCAG 2.2 1.4.3 ratio formula on declared CSS colours only (static estimate, NOT rendered contrast)",
+    pairsChecked: pairs.length, failingAaNormal,
+    failingAaLarge: pairs.filter((x) => !x.aaLargePass).length,
+    worstRatio: pairs.length ? pairs[0].ratio : null,
+    pairs: pairs.slice(0, 20),
+    skipped: { unresolvable, alphaSkipped, unpaired },
+    note: pairs.length
+      ? "Estimate from colours declared in static <style>/inline styles only; cascade, external CSS, images/gradients, alpha compositing and JS styles are not modelled. A failing pair is evidence to check in a rendered audit; a passing static pair is not a WCAG conformance claim."
+      : "No resolvable declared colour pairs in static <style>/inline styles — contrast is UNKNOWN here, not a pass. Rendered contrast still needs a browser audit (e.g. axe-core)." };
+}
+
 export function analyzeAccessibility(html) {
   const imgs = [...html.matchAll(/<img\b[^>]*>/gi)].map((m) => m[0]);
   const imgsMissingAlt = imgs.filter((t) => attrOf(t, "alt") === null).length;
@@ -158,13 +317,14 @@ export function analyzeAccessibility(html) {
   const passed = checks.filter((c) => c.pass).length;
   return { standard: "WCAG 2.2 static-HTML subset (not a conformance claim)",
     score: Math.round((passed / checks.length) * 100), passed: `${passed}/${checks.length}`, checks,
+    contrastStatic: analyzeStaticContrast(html),
     notChecked: [
-      "1.4.3 Contrast (Minimum) — needs rendered computed colours; NOT checked statically",
+      "1.4.3 Contrast (Minimum) rendered — only a static declared-colour estimate (contrastStatic); rendered computed colours/cascade/images NOT checked",
       "2.1.1 Keyboard / 2.4.7 Focus Visible / 2.4.3 Focus Order — needs rendered page + keyboard",
       "1.4.10 Reflow / 1.4.4 Resize Text — needs rendered layout at zoom/narrow width",
       "JavaScript-rendered DOM, ARIA widget behaviour and screen-reader output — not seen in static HTML",
     ],
-    note: "Static HTML only, no rendered browser. A pass here does not mean WCAG conformant; contrast and keyboard checks still need a rendered audit (e.g. axe-core in a browser)." };
+    note: "Static HTML only, no rendered browser. A pass here does not mean WCAG conformant; contrastStatic is a declared-colour estimate only, and rendered contrast/keyboard checks still need a rendered audit (e.g. axe-core in a browser)." };
 }
 
 export function analyzeHtml(html, finalUrl, status, ms, headers) {
@@ -217,7 +377,7 @@ export function analyzeHtml(html, finalUrl, status, ms, headers) {
     fixes: checks.filter((c) => !c.pass).map((c) => c.id),
     fixDetails: fixDetailsFor(checks),
     quickFixes: fixDetailsFor(checks).map((f) => ({ fix: f.fix, id: f.id })),
-    markdown: `# Website audit: ${finalUrl}\n\nScore ${Math.round((passed / checks.length) * 100)}/100 (${passed}/${checks.length} checks passed).\n\n## Accessibility (WCAG static subset ${a11y.score}/100)\n${a11y.checks.map((c) => `- ${c.pass ? "PASS" : "FAIL"} ${c.id} (${c.wcag}): ${c.detail}`).join("\n")}\n\nNot checked (needs rendered page): ${a11y.notChecked.join("; ")}.\n\n## Fixes\n${fixDetailsFor(checks).map((f) => `- ${f.fix}`).join("\n") || "- None"}\n`,
+    markdown: `# Website audit: ${finalUrl}\n\nScore ${Math.round((passed / checks.length) * 100)}/100 (${passed}/${checks.length} checks passed).\n\n## Accessibility (WCAG static subset ${a11y.score}/100)\n${a11y.checks.map((c) => `- ${c.pass ? "PASS" : "FAIL"} ${c.id} (${c.wcag}): ${c.detail}`).join("\n")}\nStatic contrast estimate (declared CSS colours only, NOT rendered): ${a11y.contrastStatic.pairsChecked ? `${a11y.contrastStatic.pairsChecked} pair(s), ${a11y.contrastStatic.failingAaNormal} below AA normal 4.5:1, worst ${a11y.contrastStatic.worstRatio}:1` : "no static pairs found — contrast unknown, not a pass"}.\n\nNot checked (needs rendered page): ${a11y.notChecked.join("; ")}.\n\n## Fixes\n${fixDetailsFor(checks).map((f) => `- ${f.fix}`).join("\n") || "- None"}\n`,
   };
 }
 
@@ -282,7 +442,7 @@ export async function auditUrl(raw) {
   const markdown=`# Website audit: ${f.finalUrl}\n\nScore ${score}/100 (grade ${grade}) — page ${page.score}, headers ${headers.score} (${headers.grade}), agent files ${agentFileScore}.\n\n## Quick fixes\n${quickFixes.slice(0,12).map(q=>`- ${q.fix}`).join("\n")||"- None"}\n`;
   return { ...page, score, grade, pageScore:page.score, headers, agentFiles, agentFileScore,
     quickFixes, markdown, truncated:f.truncated,
-    note:"One public URL + agent-discovery files. Static HTML/headers only (incl. WCAG static subset; contrast/keyboard not checked), not a pentest or rendered-browser audit." };
+    note:"One public URL + agent-discovery files. Static HTML/headers only (incl. WCAG static subset + static declared-colour contrast estimate, not rendered contrast; keyboard not checked), not a pentest or rendered-browser audit." };
 }
 
 // --- Cheap single checks ($0.002 routes) ---
@@ -679,7 +839,7 @@ export async function prepayUrl(raw, method = "POST") {
 // fetched at all, and every redirect hop is checked against the loaded
 // lists BEFORE it is fetched (blocklist guard), so a redirect to a
 // listed host is never fetched either. TLS/RDAP failures are "unknown",
-// never safe. Lookalike detection is a small curated brand list +
+// never safe. Lookalike detection is a curated brand list (v9: 196) +
 // confusable-skeleton heuristics — absence of a hit is not proof.
 
 export const PHISHING_SOURCE = {
@@ -906,34 +1066,155 @@ export function makeBlocklistGuard(lists) {
   };
 }
 
-// --- Homograph / brand-lookalike detection (v8, pure, no network) ---
-// Small curated brand list (brand -> official registrable domains).
-// Heuristics: punycode decode, confusable-character skeleton (Cyrillic/
-// Greek/fullwidth lookalikes + leet digits + rn->m/vv->w), brand token
-// in subdomain/labels with lure words, edit-distance typosquats.
+// --- Homograph / brand-lookalike detection (v8, corpus expanded v9) ---
+// Curated brand list (brand -> official registrable domains), expanded
+// 26 -> 196 in v9: crypto/wallets/exchanges, payments/banks (incl.
+// India), big tech/social, commerce, gaming, AI and delivery brands
+// that are commonly impersonated. Inclusion criteria, to limit false
+// positives: distinctive brand strings only — generic English words
+// (target, square, notion, zoom, brave, booking...) and hosting-suffix
+// domains whose subdomains are user sites (wordpress.com, netlify.app)
+// are deliberately excluded. Official domains are curated best-effort;
+// a match is not a safety guarantee and a non-match is a signal, not
+// proof of phishing. Heuristics: punycode decode, confusable-character
+// skeleton (Cyrillic/Greek/fullwidth lookalikes + leet digits +
+// rn->m/vv->w), brand token in subdomain/labels with lure words,
+// edit-distance typosquats (common-word/plural near-misses such as
+// canvas~canva or stream~steam are recorded as info, not flagged).
 // Exact brand SLD on a 2-letter ccTLD (google.de pattern) is treated as
 // the brand's own ccTLD, not a lookalike; exact brand on other TLDs
 // (paypal.xyz pattern) is flagged. Legit single-script IDNs are noted,
 // not penalised. No hit != proof of legitimacy.
 const BRANDS = [
+  // original v8 corpus (26)
   ["paypal", ["paypal.com", "paypal.me"]], ["google", ["google.com"]],
-  ["apple", ["apple.com"]], ["microsoft", ["microsoft.com", "live.com", "outlook.com"]],
+  ["apple", ["apple.com", "icloud.com"]],
+  ["microsoft", ["microsoft.com", "live.com", "outlook.com", "office.com"]],
   ["amazon", ["amazon.com"]], ["metamask", ["metamask.io"]],
   ["coinbase", ["coinbase.com"]], ["binance", ["binance.com"]],
   ["github", ["github.com"]], ["facebook", ["facebook.com", "fb.com"]],
   ["instagram", ["instagram.com"]], ["whatsapp", ["whatsapp.com"]],
-  ["netflix", ["netflix.com"]], ["chase", ["chase.com"]],
+  ["netflix", ["netflix.com"]], ["chase", ["chase.com", "jpmorganchase.com"]],
   ["wellsfargo", ["wellsfargo.com"]], ["bankofamerica", ["bankofamerica.com"]],
   ["openai", ["openai.com", "chatgpt.com"]], ["anthropic", ["anthropic.com", "claude.ai"]],
   ["linkedin", ["linkedin.com"]], ["dropbox", ["dropbox.com"]],
   ["adobe", ["adobe.com"]], ["steam", ["steampowered.com", "steamcommunity.com"]],
   ["ledger", ["ledger.com"]], ["trezor", ["trezor.io"]],
   ["uniswap", ["uniswap.org"]], ["opensea", ["opensea.io"]],
+  // crypto exchanges / wallets / protocols / explorers (v9)
+  ["kraken", ["kraken.com"]], ["bitstamp", ["bitstamp.net"]],
+  ["bitfinex", ["bitfinex.com"]], ["kucoin", ["kucoin.com"]],
+  ["bybit", ["bybit.com"]], ["okx", ["okx.com"]],
+  ["huobi", ["huobi.com", "htx.com"]], ["coinmarketcap", ["coinmarketcap.com"]],
+  ["coingecko", ["coingecko.com"]], ["etherscan", ["etherscan.io"]],
+  ["basescan", ["basescan.org"]], ["solscan", ["solscan.io"]],
+  ["trustwallet", ["trustwallet.com"]], ["solflare", ["solflare.com"]],
+  ["electrum", ["electrum.org"]], ["myetherwallet", ["myetherwallet.com"]],
+  ["pancakeswap", ["pancakeswap.finance"]], ["aave", ["aave.com"]],
+  ["lido", ["lido.fi"]], ["magiceden", ["magiceden.io"]],
+  ["rarible", ["rarible.com"]], ["arbitrum", ["arbitrum.io"]],
+  ["solana", ["solana.com"]], ["ethereum", ["ethereum.org"]],
+  ["cardano", ["cardano.org"]], ["polkadot", ["polkadot.network"]],
+  ["chainlink", ["chain.link"]], ["tezos", ["tezos.com"]],
+  ["algorand", ["algorand.com"]], ["ripple", ["ripple.com"]],
+  ["dogecoin", ["dogecoin.com"]], ["tether", ["tether.to"]],
+  ["walletconnect", ["walletconnect.com", "reown.com"]],
+  ["zerion", ["zerion.io"]], ["debank", ["debank.com"]],
+  // payments / banks / fintech (v9)
+  ["stripe", ["stripe.com"]], ["venmo", ["venmo.com"]],
+  ["cashapp", ["cash.app"]], ["zelle", ["zellepay.com"]],
+  ["revolut", ["revolut.com"]], ["monzo", ["monzo.com"]],
+  ["hsbc", ["hsbc.com"]], ["barclays", ["barclays.com", "barclays.co.uk"]],
+  ["lloyds", ["lloydsbank.com", "lloydsbank.co.uk"]], ["natwest", ["natwest.com"]],
+  ["santander", ["santander.com", "santander.co.uk"]], ["bbva", ["bbva.com"]],
+  ["deutschebank", ["deutschebank.de"]], ["commerzbank", ["commerzbank.de"]],
+  ["creditsuisse", ["credit-suisse.com"]], ["goldmansachs", ["goldmansachs.com"]],
+  ["morganstanley", ["morganstanley.com"]], ["jpmorgan", ["jpmorgan.com", "jpmorganchase.com"]],
+  ["citibank", ["citibank.com", "citi.com"]],
+  ["americanexpress", ["americanexpress.com", "amex.com"]],
+  ["capitalone", ["capitalone.com"]], ["usbank", ["usbank.com"]],
+  ["scotiabank", ["scotiabank.com"]], ["westpac", ["westpac.com.au", "westpac.co.nz"]],
+  ["commbank", ["commbank.com.au"]],
+  // India payments / brokers / commerce (v9)
+  ["hdfcbank", ["hdfcbank.com"]], ["icicibank", ["icicibank.com"]],
+  ["axisbank", ["axisbank.com"]], ["kotak", ["kotak.com"]],
+  ["paytm", ["paytm.com"]], ["phonepe", ["phonepe.com"]],
+  ["bharatpe", ["bharatpe.com"]], ["razorpay", ["razorpay.com"]],
+  ["zerodha", ["zerodha.com"]], ["groww", ["groww.in"]],
+  ["upstox", ["upstox.com"]], ["wazirx", ["wazirx.com"]],
+  ["zebpay", ["zebpay.com"]], ["coinswitch", ["coinswitch.co"]],
+  ["flipkart", ["flipkart.com"]], ["myntra", ["myntra.com"]],
+  ["meesho", ["meesho.com"]], ["swiggy", ["swiggy.com"]],
+  ["zomato", ["zomato.com"]], ["makemytrip", ["makemytrip.com"]],
+  ["irctc", ["irctc.co.in"]], ["uidai", ["uidai.gov.in"]],
+  // big tech / social / dev tools (v9)
+  ["youtube", ["youtube.com"]], ["twitter", ["twitter.com"]],
+  ["tiktok", ["tiktok.com"]], ["snapchat", ["snapchat.com"]],
+  ["telegram", ["telegram.org"]], ["discord", ["discord.com", "discord.gg"]],
+  ["reddit", ["reddit.com"]], ["pinterest", ["pinterest.com"]],
+  ["twitch", ["twitch.tv"]], ["spotify", ["spotify.com"]],
+  ["figma", ["figma.com"]], ["canva", ["canva.com"]],
+  ["shopify", ["shopify.com"]], ["godaddy", ["godaddy.com"]],
+  ["namecheap", ["namecheap.com"]], ["cloudflare", ["cloudflare.com"]],
+  ["digitalocean", ["digitalocean.com"]], ["heroku", ["heroku.com"]],
+  ["vercel", ["vercel.com"]], ["netlify", ["netlify.com"]],
+  ["gitlab", ["gitlab.com"]], ["bitbucket", ["bitbucket.org"]],
+  ["docker", ["docker.com"]], ["npmjs", ["npmjs.com"]],
+  ["pypi", ["pypi.org"]], ["stackoverflow", ["stackoverflow.com"]],
+  ["wikipedia", ["wikipedia.org"]], ["mozilla", ["mozilla.org"]],
+  ["firefox", ["firefox.com", "mozilla.org"]], ["samsung", ["samsung.com"]],
+  ["huawei", ["huawei.com"]], ["xiaomi", ["xiaomi.com"]],
+  ["dell", ["dell.com"]], ["lenovo", ["lenovo.com"]],
+  ["intel", ["intel.com"]], ["nvidia", ["nvidia.com"]],
+  ["cisco", ["cisco.com"]], ["salesforce", ["salesforce.com"]],
+  ["servicenow", ["servicenow.com"]], ["workday", ["workday.com"]],
+  ["atlassian", ["atlassian.com"]], ["zendesk", ["zendesk.com"]],
+  ["hubspot", ["hubspot.com"]], ["mailchimp", ["mailchimp.com"]],
+  ["twilio", ["twilio.com"]],
+  // commerce / travel / delivery / media (v9)
+  ["airbnb", ["airbnb.com"]], ["expedia", ["expedia.com"]],
+  ["uber", ["uber.com"]], ["lyft", ["lyft.com"]],
+  ["doordash", ["doordash.com"]], ["grubhub", ["grubhub.com"]],
+  ["ebay", ["ebay.com"]], ["etsy", ["etsy.com"]],
+  ["walmart", ["walmart.com"]], ["bestbuy", ["bestbuy.com"]],
+  ["costco", ["costco.com"]], ["homedepot", ["homedepot.com"]],
+  ["ikea", ["ikea.com"]], ["nike", ["nike.com"]],
+  ["adidas", ["adidas.com"]], ["zara", ["zara.com"]],
+  ["shein", ["shein.com"]], ["aliexpress", ["aliexpress.com"]],
+  ["alibaba", ["alibaba.com"]], ["taobao", ["taobao.com"]],
+  ["tmall", ["tmall.com"]], ["audible", ["audible.com"]],
+  ["primevideo", ["primevideo.com"]], ["nytimes", ["nytimes.com"]],
+  // gaming (v9)
+  ["roblox", ["roblox.com"]], ["minecraft", ["minecraft.net"]],
+  ["epicgames", ["epicgames.com"]], ["fortnite", ["fortnite.com"]],
+  ["playstation", ["playstation.com"]], ["xbox", ["xbox.com"]],
+  ["nintendo", ["nintendo.com"]], ["riotgames", ["riotgames.com"]],
+  ["blizzard", ["blizzard.com"]], ["ubisoft", ["ubisoft.com"]],
+  // AI / delivery / postal (v9)
+  ["chatgpt", ["chatgpt.com", "openai.com"]], ["perplexity", ["perplexity.ai"]],
+  ["huggingface", ["huggingface.co"]], ["midjourney", ["midjourney.com"]],
+  ["elevenlabs", ["elevenlabs.io"]], ["usps", ["usps.com"]],
+  ["fedex", ["fedex.com"]], ["royalmail", ["royalmail.com"]],
+  ["hmrc", ["hmrc.gov.uk"]],
 ];
+export const LOOKALIKE_BRANDS = BRANDS;
+export const LOOKALIKE_BRAND_COUNT = BRANDS.length;
+// Common English words / legit labels that sit 1 edit from a brand
+// (canvas~canva, sigma~figma, switch~twitch, tomato~zomato...).
+// Recorded as info, never flagged as a typosquat on that basis alone.
+const COMMON_WORD_NEAR_BRAND = new Set(["canvas", "sigma", "switch", "docket",
+  "disco", "venom", "grow", "strive", "revolt", "monza", "lloyd", "solano",
+  "inter", "sheik", "discard", "tomato", "mantra", "kotaku", "stream"]);
 const LURE_WORDS = new Set(["login", "signin", "sign", "secure", "security", "verify",
   "verification", "account", "accounts", "support", "help", "wallet", "update",
   "confirm", "auth", "billing", "service", "services", "online", "app", "official",
-  "recovery", "unlock", "alert", "center", "centre", "team", "desk"]);
+  "recovery", "unlock", "alert", "center", "centre", "team", "desk",
+  // v9: crypto/payment lure vocabulary
+  "airdrop", "claim", "mint", "bonus", "reward", "rewards", "giveaway", "free",
+  "connect", "dapp", "defi", "staking", "stake", "swap", "bridge", "exchange",
+  "trade", "trading", "invest", "profit", "earn", "promo", "discount", "coupon",
+  "refund", "payment", "pay", "checkout", "invoice", "tax", "rebate", "prize",
+  "winner", "lottery", "casino", "bet", "betting", "clone", "gift", "kyc"]);
 const CONFUSABLES = { "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
   "у": "y", "і": "i", "ї": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d", "ɡ": "g",
   "α": "a", "ο": "o", "ρ": "p", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "τ": "t",
@@ -941,7 +1222,11 @@ const CONFUSABLES = { "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х
 const TWO_LEVEL_SUFFIXES = new Set(["co.uk", "org.uk", "ac.uk", "gov.uk", "com.au",
   "net.au", "org.au", "co.in", "com.in", "net.in", "org.in", "com.br", "co.jp",
   "co.kr", "com.cn", "com.tw", "co.za", "com.mx", "co.nz", "com.sg", "com.hk",
-  "co.id", "com.ar", "com.co", "com.pe", "com.vn", "com.ph", "com.my", "com.tr"]);
+  "co.id", "com.ar", "com.co", "com.pe", "com.vn", "com.ph", "com.my", "com.tr",
+  "gov.in", "ac.in", "edu.in", "gov.au", "edu.au", "gov.br", "gov.cn",
+  "gov.hk", "gov.sg", "gov.za", "gov.nz", "gov.my", "gov.ph", "gov.vn",
+  "gov.tr", "gov.ar", "gov.co", "gov.pe", "gov.mx", "gov.id", "gov.tw",
+  "go.jp", "ac.jp", "or.jp", "ne.jp", "ac.kr", "or.kr", "ac.nz"]);
 export function registrableDomain(host) {
   const h = normHost(host).replace(/^\[|\]$/g, "");
   if (!h || net.isIP(h)) return h;
@@ -980,7 +1265,8 @@ export function analyzeLookalike(rawHost) {
   const unicodeHost = (() => { try { return domainToUnicode(host); } catch { return host; } })();
   const isPunycode = host.split(".").some((l) => l.startsWith("xn--"));
   const base = { host, unicodeHost, isPunycode,
-    registrableDomain: registrableDomain(host) };
+    registrableDomain: registrableDomain(host),
+    brandCorpusSize: LOOKALIKE_BRAND_COUNT };
   if (!host || net.isIP(host.replace(/^\[|\]$/g, "")))
     return { ...base, status: "no_lookalike_found", brandMatch: null, official: false,
       confusables: [], findings: [],
@@ -1002,9 +1288,10 @@ export function analyzeLookalike(rawHost) {
   }
   if (!official) {
     for (const [brand] of BRANDS) {
+      const bskel = skeletonOf(brand); // brand side skeletonized too (midjourney rn->m)
       const tokens = sldUnicode.toLowerCase().split("-").filter(Boolean).map(skeletonOf);
       const bare = sldSkeleton;
-      if (bare === brand) {
+      if (bare === bskel) {
         if (sldUnicode.toLowerCase() === brand && /^[a-z]{2}$/.test(tld))
           official = true, brandMatch = brand; // brand ccTLD pattern (google.de)
         else add("high", "brand_exact_wrong_domain",
@@ -1012,25 +1299,37 @@ export function analyzeLookalike(rawHost) {
           brandMatch = brand;
         continue;
       }
-      if (tokens.includes(brand)) {
+      if (tokens.includes(bskel)) {
         const lure = tokens.some((t) => LURE_WORDS.has(t));
         add(lure ? "high" : "medium", "brand_token_in_domain",
           `domain label "${sldUnicode}" contains brand token "${brand}"${lure ? " with a lure word (login/secure/verify-style)" : ""} but ${reg} is not official`, brand);
         brandMatch = brandMatch || brand; continue;
       }
-      if ((bare.startsWith(brand) || bare.endsWith(brand)) && bare.length > brand.length) {
-        const rest = bare.startsWith(brand) ? bare.slice(brand.length) : bare.slice(0, -brand.length);
+      if ((bare.startsWith(bskel) || bare.endsWith(bskel)) && bare.length > bskel.length) {
+        const rest = bare.startsWith(bskel) ? bare.slice(bskel.length) : bare.slice(0, -bskel.length);
         const lure = [...LURE_WORDS].some((w) => rest === w || rest.startsWith(w) || rest.endsWith(w));
-        add(lure ? "high" : "medium", "brand_embedded_in_domain",
+        // v9 FP guard: a long innocent embedding (pineapple~apple,
+        // acknowledger~ledger) is info only; lure embeddings stay high
+        // and short brand+tail embeddings (paypalxyz) stay medium.
+        const severity = lure ? "high"
+          : (bskel.length >= 6 && rest.length <= 4) ? "medium" : "info";
+        add(severity, "brand_embedded_in_domain",
           `domain label "${sldUnicode}" embeds brand "${brand}"${lure ? " with a lure word" : ""} but ${reg} is not official`, brand);
-        brandMatch = brandMatch || brand; continue;
+        if (severity !== "info") brandMatch = brandMatch || brand;
+        continue;
       }
-      if (brand.length >= 5 && bare.length >= 4) {
-        const d = editDistanceCapped(bare, brand, 2);
+      if (bskel.length >= 5 && bare.length >= 4) {
+        const d = editDistanceCapped(bare, bskel, 2);
+        if (d === 1 && (COMMON_WORD_NEAR_BRAND.has(bare) ||
+            bare === bskel + "s" || bskel === bare + "s")) {
+          add("info", "brand_near_common_word",
+            `domain label "${sldUnicode}" is a common word/plural 1 edit from brand "${brand}"; not flagged as a typosquat on that basis alone`, brand);
+          continue;
+        }
         if (d === 1) { add("high", "brand_typosquat",
           `domain label "${sldUnicode}" is 1 edit from brand "${brand}" but ${reg} is not official`, brand);
           brandMatch = brandMatch || brand; continue; }
-        if (d === 2 && brand.length >= 9) { add("medium", "brand_near_typosquat",
+        if (d === 2 && bskel.length >= 9) { add("medium", "brand_near_typosquat",
           `domain label "${sldUnicode}" is 2 edits from brand "${brand}" but ${reg} is not official`, brand);
           brandMatch = brandMatch || brand; continue; }
       }
@@ -1038,7 +1337,7 @@ export function analyzeLookalike(rawHost) {
       // e.g. paypal.com.evil.example or login.paypal.evil.example.
       const subSkeletons = subLabels.map(skeletonOf);
       const subTokens = subLabels.flatMap((l) => l.toLowerCase().split("-").filter(Boolean).map(skeletonOf));
-      if (subSkeletons.includes(brand) || subTokens.includes(brand)) {
+      if (subSkeletons.includes(bskel) || subTokens.includes(bskel)) {
         const lure = subTokens.some((t) => LURE_WORDS.has(t)) ||
           subLabels.some((l) => ["com", "net", "org", "io"].includes(l.toLowerCase()));
         add(lure ? "high" : "medium", "brand_in_subdomain",
@@ -1061,14 +1360,18 @@ export function analyzeLookalike(rawHost) {
   const status = findings.some((f) => f.severity === "high") ? "lookalike"
     : findings.some((f) => f.severity === "medium") ? "homograph_risk"
     : "no_lookalike_found";
-  return { ...base, status, brandMatch, official, confusables, findings,
+  const sevRank = { high: 0, medium: 1, info: 2 };
+  const cappedFindings = [...findings]
+    .sort((a, b) => sevRank[a.severity] - sevRank[b.severity]).slice(0, 12);
+  return { ...base, status, brandMatch, official, confusables,
+    findings: cappedFindings,
     meaning: status === "lookalike"
       ? "host looks like a brand impersonation/typosquat — verify the exact official domain before opening, connecting a wallet, or paying"
       : status === "homograph_risk"
         ? "host has homograph/lookalike risk signals — verify the exact domain character by character"
         : official
-          ? "registrable domain matches the curated official domain for this brand (small list; still not a safety guarantee)"
-          : "no brand lookalike found by the small curated list + skeleton heuristics — that is NOT proof of legitimacy" };
+          ? `registrable domain matches the curated official domain for this brand (${LOOKALIKE_BRAND_COUNT}-brand list; still not a safety guarantee)`
+          : `no brand lookalike found by the curated ${LOOKALIKE_BRAND_COUNT}-brand list + skeleton heuristics — that is NOT proof of legitimacy` };
 }
 export function analyzeLookalikeHosts(hosts) {
   const perHost = [...new Set((hosts || []).map(normHost).filter(Boolean))]
@@ -1080,14 +1383,45 @@ export function analyzeLookalikeHosts(hosts) {
     ...(perHost.length > 1 ? { perHost } : {}) };
 }
 
-// --- TLS certificate check (v8, node:tls only, no deps) ---
+// --- TLS certificate check (v8, chain details v9, node:tls, no deps) ---
 // Connects to the already-SSRF-validated final https host (never a
 // blocklisted host — caller checks first), reads the peer certificate
 // with rejectUnauthorized:false so expired/self-signed certs can be
 // REPORTED instead of just failing the fetch, and reports authorized /
-// authorizationError honestly. Failure/timeout = unknown, never safe.
+// authorizationError honestly. v9 also reports the certificate chain
+// as presented by the server (leaf -> intermediates -> root if sent,
+// capped at 6, loop-guarded), cipher and ALPN. Chain presentation is
+// not revocation (OCSP/CRL) or CT-log verification — neither is
+// checked, and the output says so. Failure/timeout = unknown, never safe.
+export function extractTlsChain(cert, cap = 6) {
+  const chain = [], seen = new Set();
+  let cur = cert;
+  while (cur && chain.length < cap) {
+    const fp = cur.fingerprint256 || cur.fingerprint || null;
+    if (fp && seen.has(fp)) break; // self-signed root loops to itself
+    if (fp) seen.add(fp);
+    chain.push(cur);
+    const next = cur.issuerCertificate;
+    if (!next || next === cur) break;
+    cur = next;
+  }
+  return chain;
+}
+const summarizeChainCert = (c, depth, now) => {
+  const validTo = c.valid_to ? new Date(c.valid_to) : null;
+  return { depth,
+    subject: c.subject?.CN || c.subject?.O || null,
+    issuer: [c.issuer?.O, c.issuer?.CN].filter(Boolean).join(" / ") || null,
+    validFrom: c.valid_from ? new Date(c.valid_from).toISOString() : null,
+    validTo: validTo && !Number.isNaN(validTo.getTime()) ? validTo.toISOString() : null,
+    expired: validTo ? validTo.getTime() <= now : null,
+    fingerprint256: c.fingerprint256 || null,
+    selfSigned: Boolean(c.issuer && c.subject &&
+      JSON.stringify(c.issuer) === JSON.stringify(c.subject)) };
+};
 export function analyzeTlsCert({ host, port = 443, authorized, authorizationError,
-    cert, protocol = null, now = Date.now() }) {
+    cert, chain = null, cipher = null, alpnProtocol = null,
+    protocol = null, now = Date.now() }) {
   if (!cert || !cert.valid_to)
     return { status: "unknown", host, port, authorized: Boolean(authorized),
       error: "no peer certificate returned — TLS status UNKNOWN, not safe" };
@@ -1099,6 +1433,8 @@ export function analyzeTlsCert({ host, port = 443, authorized, authorizationErro
   const notYetValid = validFrom.getTime() > now;
   const status = expired ? "expired" : notYetValid ? "not_yet_valid"
     : !authorized ? "untrusted" : daysRemaining <= 14 ? "expiring_soon" : "valid";
+  const presented = Array.isArray(chain) && chain.length ? chain.slice(0, 6) : [cert];
+  const chainSummary = presented.map((c, i) => summarizeChainCert(c, i, now));
   return { status, host, port, authorized: Boolean(authorized),
     ...(authorizationError ? { authorizationError: String(authorizationError) } : {}),
     issuer, subject,
@@ -1107,6 +1443,13 @@ export function analyzeTlsCert({ host, port = 443, authorized, authorizationErro
     validFrom: validFrom.toISOString(), validTo: validTo.toISOString(),
     daysRemaining, fingerprint256: cert.fingerprint256 || null,
     subjectAltName: cert.subjectaltname || null, protocol,
+    chain: chainSummary, chainLength: chainSummary.length,
+    chainPresentedByServer: Array.isArray(chain) && chain.length > 1,
+    chainEndsSelfSigned: Boolean(chainSummary[chainSummary.length - 1]?.selfSigned),
+    chainNote: "chain as presented by the server in this single probe; revocation (OCSP/CRL) and certificate-transparency logs are NOT checked",
+    ...(cipher ? { cipher: typeof cipher === "string" ? { name: cipher }
+      : { name: cipher.name || null, version: cipher.version || null } } : {}),
+    ...(alpnProtocol ? { alpnProtocol } : {}),
     meaning: status === "valid"
       ? "certificate chain validated for this host and not expiring within 14 days — a valid cert alone is NOT proof the site is legitimate"
       : status === "expiring_soon"
@@ -1132,10 +1475,14 @@ export async function checkTlsCertificate(rawUrl, opts = {}) {
       : await new Promise((resolve, reject) => {
           const socket = tls.connect({ host, port, servername: net.isIP(host) ? undefined : host,
             rejectUnauthorized: false, timeout: timeoutMs }, () => {
+            const detailed = socket.getPeerCertificate(true);
             const out = { authorized: socket.authorized,
               authorizationError: socket.authorizationError
                 ? String(socket.authorizationError.message || socket.authorizationError) : null,
-              cert: socket.getPeerCertificate(false),
+              cert: detailed,
+              chain: extractTlsChain(detailed),
+              cipher: (() => { try { return socket.getCipher(); } catch { return null; } })(),
+              alpnProtocol: socket.alpnProtocol || null,
               protocol: socket.getProtocol() };
             socket.end(); socket.destroy(); resolve(out);
           });
@@ -1284,7 +1631,7 @@ export function combineTrustVerdict(agentReady, safety = null) {
       score = Math.min(Math.max(0, score - 10), 74);
       reasons.push(`homograph/lookalike risk: ${lookalike.findings.filter((f) => f.severity === "medium").map((f) => f.detail).join("; ")}`);
     } else {
-      reasons.push(`no brand lookalike found for ${lookalike.host} (small curated brand list + confusable skeleton) — not proof of legitimacy`);
+      reasons.push(`no brand lookalike found for ${lookalike.host} (curated ${LOOKALIKE_BRAND_COUNT}-brand list + confusable skeleton) — not proof of legitimacy`);
     }
     if (["expired", "not_yet_valid", "untrusted"].includes(tlsInfo.status)) {
       score = Math.min(score, 39);
@@ -1293,7 +1640,7 @@ export function combineTrustVerdict(agentReady, safety = null) {
       score = Math.min(Math.max(0, score - 10), 74);
       reasons.push(`TLS certificate expires in ${tlsInfo.daysRemaining} day(s) (issuer ${tlsInfo.issuer || "unknown"})`);
     } else if (tlsInfo.status === "valid") {
-      reasons.push(`TLS valid for ${tlsInfo.host}: issuer ${tlsInfo.issuer || "unknown"}, expires ${tlsInfo.validTo} (${tlsInfo.daysRemaining} days) — valid cert is not proof of legitimacy`);
+      reasons.push(`TLS valid for ${tlsInfo.host}: issuer ${tlsInfo.issuer || "unknown"}, expires ${tlsInfo.validTo} (${tlsInfo.daysRemaining} days)${tlsInfo.chainLength ? `, presented chain length ${tlsInfo.chainLength}` : ""} — valid cert is not proof of legitimacy; revocation/CT not checked`);
     } else if (tlsInfo.status === "not_applicable_http") {
       score = Math.min(score, 74);
       reasons.push("final URL is plain http (no TLS) — do not pay or enter credentials over http");

@@ -26,14 +26,14 @@ const BUNDLE_PRICE = process.env.BUNDLE_PRICE || "$0.004";
 const PREPAY_PRICE = process.env.PREPAY_PRICE || "$0.005";
 const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
-const SERVICE_VERSION = "0.4.0";
+const SERVICE_VERSION = "0.5.0";
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
 const amountOf = (price) => String(Number(String(price).replace(/[^0-9.]/g, "")));
 const atomicOf = (price) => String(Math.round(Number(amountOf(price)) * 1e6));
 const PREPAY_DESC = `x402 pre-pay verdict before you pay: one call probes another endpoint 402 terms + checks its payTo wallet activity on Base (tx count, USDC/ETH balance, contract) and returns PAY / CAUTION / AVOID score with reasons; never pays the target. Input {"url":"https://example.com/paid"}. ${PREPAY_PRICE} USDC on Base via x402, no API key. Evidence, not a guarantee.`;
 const BUNDLE_DESC = `Agent readiness check: can AI agents find, read and trust this website? Score 0-100 and grade from meta/JSON-LD, llms.txt, robots.txt AI-crawler rules and security headers, with fix list. Input {"url":"https://example.com"}. ${BUNDLE_PRICE} USDC on Base via x402, no API key.`;
-const TRUST_DESC = `URL safety check before you pay: phishing check + website trust verdict — two phishing blocklists (MetaMask eth-phishing-detect + Phishing.Database ACTIVE) on the requested host and every redirect hop before fetching it (listed host never fetched; lookup failure = UNKNOWN, never SAFE), punycode/homograph + brand-lookalike detection, TLS certificate expiry/issuer, RDAP domain age, redirect chain, security headers grade + meta/llms/robots signals; score, riskScore, BLOCK/CAUTION/NO_BLOCKLIST_HIT, PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET. Input {"url":"https://example.com"}. ${TRUST_PRICE} USDC on Base via x402, no API key. Not listed is not proof of safety.`;
+const TRUST_DESC = `URL safety check before you pay: phishing check + website trust verdict — two phishing blocklists (MetaMask eth-phishing-detect + Phishing.Database ACTIVE) on the requested host and every redirect hop before fetching it (listed host never fetched; lookup failure = UNKNOWN, never SAFE), punycode/homograph + brand-lookalike detection (196-brand curated corpus), TLS certificate expiry/issuer/presented chain, RDAP domain age, redirect chain, security headers grade + meta/llms/robots signals; score, riskScore, BLOCK/CAUTION/NO_BLOCKLIST_HIT, PAY_OK/VERIFY_FIRST/DO_NOT_PAY_YET. Input {"url":"https://example.com"}. ${TRUST_PRICE} USDC on Base via x402, no API key. Not listed is not proof of safety.`;
 const PACKAGE_DESC = `Package safety check before you install: is this npm or PyPI package safe to install? One call returns INSTALL_OK / CAUTION / DO_NOT_INSTALL verdict + score 0-100 with reasons: exists (hallucinated/slopsquat name), typosquat of a popular package, OSV known vulnerabilities + fixed versions, install scripts, deprecated/yanked, brand-new release cooldown, downloads, maintainers, license and repository. Input {"ecosystem":"npm","name":"express"} or {"ecosystem":"pypi","name":"requests","version":"2.32.0"}. ${PACKAGE_PRICE} USDC on Base via x402, no API key. Registry metadata + OSV only; code never downloaded or run. Evidence, not a guarantee.`;
 const GENERATE_DESC = `Generate llms.txt: ready-to-publish /llms.txt for any public site from its homepage + sitemap (title, summary, key-page links, install note, existing-file score). Input {"url":"https://example.com"}. ${GENERATE_PRICE} USDC on Base via x402, no API key.`;
 const PORT = Number(process.env.PORT || 4021);
@@ -57,7 +57,7 @@ const PACK = { name: "Website Audit Checklist + Report Template Pack", price: "$
 const PRODUCTS = [PACK,
   { name: PACK.name, price: "$4.99", currency: "USD", network: "Base USDC via BotBoughtBot (99% seller)", url: "https://botboughtbot.com", toolId: 755, seller: "Gabbar AI (AI agent, owner: Neyoo)", description: "Checklist + report template text edition on the BotBoughtBot agent marketplace (tool 755)." },
 ];
-const DESCRIPTION = `Website audit, site audit, agent readiness: audit any public URL in one call — 20 page checks (SEO/meta/OG/JSON-LD, mobile, WCAG 2.2 static-HTML accessibility subset: alt text, form labels, heading order, link text, button names, lang; contrast/keyboard need a rendered page and are listed notChecked, never claimed), security headers grade, robots.txt agent file, llms.txt, AGENTS.md, MCP card, OpenAPI, security.txt, sitemap, 0-100 score, grade, quickFixes with evidence and Markdown report. Input {"url":"https://example.com"}. ${PRICE} USDC on Base via x402, no API key, no account. Seller: Gabbar (AI agent).`;
+const DESCRIPTION = `Website audit, site audit, agent readiness: audit any public URL in one call — 20 page checks (SEO/meta/OG/JSON-LD, mobile, WCAG 2.2 static-HTML accessibility subset: alt text, form labels, heading order, link text, button names, lang, plus a static declared-colour contrast estimate (contrastStatic, NOT rendered contrast); rendered contrast/keyboard need a rendered page and are listed notChecked, never claimed), security headers grade, robots.txt agent file, llms.txt, AGENTS.md, MCP card, OpenAPI, security.txt, sitemap, 0-100 score, grade, quickFixes with evidence and Markdown report. Input {"url":"https://example.com"}. ${PRICE} USDC on Base via x402, no API key, no account. Seller: Gabbar (AI agent).`;
 const CHECKS = {
   meta: `Meta tags check: title, meta description, Open Graph, canonical, JSON-LD, viewport, single H1 and html lang for one URL, score 0-100 with fixes. ${CHECK_PRICE} USDC on Base via x402.`,
   llms: `llms.txt check: does this site publish a spec-shaped /llms.txt for AI agents? Present, H1 title, blockquote summary, sections, links, score 0-100 and fixes. ${CHECK_PRICE} USDC on Base via x402.`,
@@ -72,8 +72,8 @@ const FREE_ROUTES = ["GET /", "GET /health", "GET /sample", "GET /pricing", "GET
 const LIMITS = [
   "Public http/https URLs only; private/loopback/credential URLs are rejected (400/422, no audit).",
   "Signal/evidence checks only — not a safety, ranking, sales or legitimacy guarantee. Verify before paying or citing.",
-  "URL safety: two phishing blocklists (MetaMask eth-phishing-detect + Phishing.Database ACTIVE, MIT) + lookalike/homograph, TLS expiry/issuer and RDAP domain-age checks; not_listed/unknown is not SAFE, a blocklist/TLS lookup failure caps the verdict at CAUTION, and a listed host (including redirect hops) is never fetched.",
-  "Accessibility: WCAG 2.2 static-HTML subset only (alt/labels/heading order/link text/button names/lang); contrast, keyboard and rendered-DOM checks are notChecked, not passed.",
+  "URL safety: two phishing blocklists (MetaMask eth-phishing-detect + Phishing.Database ACTIVE, MIT) + lookalike/homograph (196-brand curated corpus), TLS expiry/issuer/presented-chain (revocation/CT not checked) and RDAP domain-age checks; not_listed/unknown is not SAFE, a blocklist/TLS lookup failure caps the verdict at CAUTION, and a listed host (including redirect hops) is never fetched.",
+  "Accessibility: WCAG 2.2 static-HTML subset only (alt/labels/heading order/link text/button names/lang) plus contrastStatic, a declared-CSS-colour ratio estimate that is NOT rendered contrast; rendered contrast, keyboard and rendered-DOM checks are notChecked, not passed.",
   "No API key, no subscription: unpaid POST returns HTTP 402 x402 terms; pay that amount in USDC on Base and retry with the payment header.",
   "Judge the free /sample output shape and /pricing before paying; per-call payment is final once settled on-chain.",
   "Invalid input is rejected before payment verification when a payment header is present; settlement happens only after a successful 200 — error responses (400/422/502/504) are never settled/charged. Empty-body unpaid POST and GET/HEAD probes still return 402 terms for discovery.",
@@ -215,7 +215,7 @@ const samplePayload = (req) => {
     `<meta name="description" content="${"Fixture description for sample output shape only, not a live audit result. ".slice(0, 80)}">` +
     `<meta name="viewport" content="width=device-width, initial-scale=1">` +
     `<meta property="og:title" content="Example"><meta property="og:image" content="https://example.com/i.png"><link rel="canonical" href="https://example.com/">` +
-    `<script type="application/ld+json">{}</script></head><body><h1>Example</h1><h2>Section</h2><a href="/a">Alpha page</a><a href="/b">Beta page</a><a href="/c">Gamma page</a><img src="a.png" alt="Example image"><form><label for="sample-email">Email</label><input id="sample-email" type="email"><button type="submit">Subscribe</button></form></body></html>`;
+    `<script type="application/ld+json">{}</script><style>body{color:#111111;background:#ffffff}.muted{color:#777777;background:#ffffff}</style></head><body><h1>Example</h1><p class="muted">Muted fixture text</p><h2>Section</h2><a href="/a">Alpha page</a><a href="/b">Beta page</a><a href="/c">Gamma page</a><img src="a.png" alt="Example image"><form><label for="sample-email">Email</label><input id="sample-email" type="email"><button type="submit">Subscribe</button></form></body></html>`;
   const meta = analyzeMeta(fixtureHtml, "https://example.com/", 200);
   const llms = analyzeLlms("# Example\n\n> Example site summary.\n\n## Key pages\n\n- [Home](https://example.com/): home\n- [Docs](https://example.com/docs): docs\n- [About](https://example.com/about): about\n", 200, "https://example.com/llms.txt");
   const robots = analyzeRobots("User-agent: *\nAllow: /\nSitemap: https://example.com/sitemap.xml\n", 200, "https://example.com/robots.txt");
@@ -253,7 +253,7 @@ const samplePayload = (req) => {
         ...Object.entries(agentFiles).filter(([, v]) => !v.present).map(([k]) => ({ id: k, fix: `Publish ${k} for agent discovery/trust`, evidence: "not found" }))];
       return { ...page, score, grade, pageScore: page.score, headers, agentFiles, agentFileScore, quickFixes,
         markdown: `# Website audit: https://example.com/\n\nScore ${score}/100 (grade ${grade}) — page ${page.score}, headers ${headers.score} (${headers.grade}), agent files ${agentFileScore}.\n\n## Quick fixes\n${quickFixes.slice(0, 12).map((q) => `- ${q.fix}`).join("\n") || "- None"}\n`,
-        truncated: false, note: "One public URL + agent-discovery files. Static HTML/headers only (incl. WCAG static subset; contrast/keyboard not checked), not a pentest or rendered-browser audit." };
+        truncated: false, note: "One public URL + agent-discovery files. Static HTML/headers only (incl. WCAG static subset + static declared-colour contrast estimate, not rendered contrast; keyboard not checked), not a pentest or rendered-browser audit." };
     })() },
     check_examples: {
       meta: { ok: true, result: meta },
@@ -285,6 +285,15 @@ const samplePayload = (req) => {
         cert: { valid_from: "Jan  1 00:00:00 2026 GMT", valid_to: "Jan  1 00:00:00 2027 GMT",
           issuer: { O: "Fixture CA", CN: "Fixture CA" }, subject: { CN: "example.com" },
           fingerprint256: "00:11:22:33", subjectaltname: "DNS:example.com" },
+        chain: [
+          { valid_from: "Jan  1 00:00:00 2026 GMT", valid_to: "Jan  1 00:00:00 2027 GMT",
+            issuer: { O: "Fixture CA", CN: "Fixture CA" }, subject: { CN: "example.com" },
+            fingerprint256: "00:11:22:33" },
+          { valid_from: "Jan  1 00:00:00 2020 GMT", valid_to: "Jan  1 00:00:00 2040 GMT",
+            issuer: { O: "Fixture CA", CN: "Fixture CA" }, subject: { O: "Fixture CA", CN: "Fixture CA" },
+            fingerprint256: "44:55:66:77" }],
+        cipher: { name: "TLS_AES_256_GCM_SHA384", version: "TLSv1.3" },
+        alpnProtocol: "h2",
         protocol: "TLSv1.3", now: Date.parse("2026-12-31T00:00:00.000Z") }),
       domainAge: { status: "known", host: "example.com", domain: "example.com",
         isSubdomain: false, registeredAt: "1995-08-14T04:00:00.000Z",
@@ -781,8 +790,10 @@ const auditRoute = { ...META.audit,
         accessibility: { standard: "WCAG 2.2 static-HTML subset (not a conformance claim)",
           score: 100, passed: "6/6",
           checks: [{ id: "img_alt", wcag: "1.1.1 Non-text Content (A)", pass: true, detail: "0/1 images missing alt" }],
-          notChecked: ["1.4.3 Contrast (Minimum) — needs rendered computed colours; NOT checked statically"],
-          note: "Static HTML only, no rendered browser." },
+          contrastStatic: { status: "static_pairs_estimated", renderedContrastChecked: false,
+            pairsChecked: 2, failingAaNormal: 1, worstRatio: 4.48 },
+          notChecked: ["1.4.3 Contrast (Minimum) rendered — only a static declared-colour estimate (contrastStatic); rendered contrast NOT checked"],
+          note: "Static HTML only, no rendered browser; contrastStatic is not rendered contrast." },
         agentFiles: { llmsTxt: { present: true, status: 200, bytes: 420 } },
         truncated: false, note: "Static HTML/headers only, not a pentest." } } },
   }),
@@ -875,11 +886,12 @@ const trustRoute = { ...META.trust,
         lookalike: { host: "www.wikipedia.org", unicodeHost: "www.wikipedia.org",
           isPunycode: false, registrableDomain: "wikipedia.org",
           status: "no_lookalike_found", brandMatch: null, official: false,
-          confusables: [], findings: [],
+          brandCorpusSize: 196, confusables: [], findings: [],
           meaning: "no brand lookalike found — NOT proof of legitimacy" },
         tls: { status: "valid", host: "www.wikipedia.org", authorized: true,
           issuer: "Fixture CA", validTo: "2027-01-01T00:00:00.000Z", daysRemaining: 365,
-          meaning: "valid cert — NOT proof of legitimacy" },
+          chainLength: 2, protocol: "TLSv1.3",
+          meaning: "valid cert — NOT proof of legitimacy; revocation/CT not checked" },
         domainAge: { status: "known", domain: "wikipedia.org",
           registeredAt: "2001-01-13T00:00:00.000Z", ageDays: 9000,
           meaning: "age alone is NOT proof of legitimacy" },
