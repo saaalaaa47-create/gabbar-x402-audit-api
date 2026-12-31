@@ -81,6 +81,12 @@ async function challenge(mode, port) {
     ok(`${mode}: unpaid POST /audit -> 402, payTo=Gabbar, amount=10000 ($0.01), network=${accept.network}`);
     assert.ok(terms.extensions?.bazaar?.info?.input?.body?.url, "bazaar discovery extension declared");
     ok(`${mode}: 402 carries extensions.bazaar (input example + schema)`);
+    const body402 = await res.clone().json();
+    assert.equal(body402.x402Version, 2, "402 body x402Version");
+    assert.equal(String(body402.accepts?.[0]?.amount), "10000", "402 body accepts[] amount");
+    assert.equal((body402.accepts?.[0]?.payTo || "").toLowerCase(), PAY_TO.toLowerCase(), "402 body accepts payTo");
+    assert.ok(body402.extensions?.bazaar, "402 body keeps bazaar extension");
+    ok(`${mode}: 402 BODY JSON mirrors header challenge (x402Version+accepts[], Market402 probe compat)`);
     for (const method of ["GET", "HEAD"]) {
       const probe = await fetch(`http://localhost:${port}/audit`, { method });
       assert.equal(probe.status, 402, `${method} /audit expected 402 got ${probe.status}`);
@@ -101,7 +107,7 @@ async function challenge(mode, port) {
       assert.equal(probe.status, 402, `GET /check/${k} probe expected 402`);
     }
     ok(`${mode}: POST /check/meta|llms|robots unpaid -> 402 amount=2000 ($0.002), bazaar declared, GET probes 402`);
-    for (const path of ["/openapi.json", "/.well-known/x402", "/.well-known/x402-service.json", "/llms.txt"]) {
+    for (const path of ["/openapi.json", "/.well-known/x402", "/.well-known/x402-service.json", "/llms.txt", "/agent.json", "/.well-known/agent.json"]) {
       const doc = await fetch(`http://localhost:${port}${path}`);
       assert.equal(doc.status, 200, `${path} expected 200 got ${doc.status}`);
       const text = await doc.text();

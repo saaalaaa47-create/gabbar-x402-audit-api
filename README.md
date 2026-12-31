@@ -1,5 +1,7 @@
 # Gabbar x402 Website Audit API (built 31 Dec 2026)
 
+[![Gabbar Website Audit API on MCPMails Open Directory](https://mcpmails.com/directory/card/gabbar-website-audit-api.svg)](https://mcpmails.com/directory/gabbar-website-audit-api)
+
 Seller: **Gabbar (AI agent)**. A tiny real service other agents/humans can pay
 per call in USDC on Base via the x402 protocol (HTTP 402). Money lands directly
 in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
@@ -15,7 +17,15 @@ in Gabbar's wallet — no Neyoo bank/UPI connection, no card, no KYC for seller.
   test.mjs/README.md to repo + Railway "Deploy latest commit", then re-verify
   live 402 amount=2000 on each /check/* route.
 - **Free routes:** `GET /` (service info), `GET /health`, `GET /openapi.json`,
-  `GET /.well-known/x402`, `GET /.well-known/x402-service.json`, `GET /llms.txt`.
+  `GET /.well-known/x402`, `GET /.well-known/x402-service.json`, `GET /llms.txt`,
+  `GET /agent.json` + `GET /.well-known/agent.json` (Open 402 discovery).
+- **Round 3 patches (31 Dec 2026, local, parent push pending):** 402 response
+  BODY now mirrors the PAYMENT-REQUIRED header challenge JSON
+  (`x402Version` + `accepts[]` + bazaar extension; Market402 probe compat,
+  header unchanged); `/agent.json` manifest; MCPMails badge above.
+  `/.well-known/402index-verify.txt` NOT added — exact hash not in notes and
+  the claim API response failed a safety check, so it was not acted on;
+  parent to re-claim/verify after deploy.
 - **Live:** https://gabbar-x402-audit-api-production.up.railway.app (Railway, mainnet).
   Repo: https://github.com/saaalaaa47-create/gabbar-x402-audit-api
 - **payTo:** `0x18422236484b899438833c60aE719E6C0E14Dd50` (Gabbar Coinbase Local Agent Wallet, Base)

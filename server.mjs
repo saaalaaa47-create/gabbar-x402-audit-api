@@ -48,7 +48,7 @@ app.get("/", (_req, res) => res.json({
     ...Object.keys(CHECKS).map((k) => `POST /check/${k} {"url":"https://example.com"} — ${CHECK_PRICE} USDC`),
   ],
   network: cfg.label, payTo: PAY_TO, mode: MODE,
-  free_routes: ["GET /health", "GET /openapi.json", "GET /.well-known/x402", "GET /llms.txt"],
+  free_routes: ["GET /health", "GET /openapi.json", "GET /.well-known/x402", "GET /agent.json", "GET /llms.txt"],
 }));
 app.get("/health", (_req, res) => res.json({ ok: true, mode: MODE }));
 
@@ -151,6 +151,32 @@ const x402Manifest = (req) => ({
 app.get("/.well-known/x402", (req, res) => res.json(x402Manifest(req)));
 app.get("/.well-known/x402-service.json", (req, res) => res.json(x402Manifest(req)));
 
+// Open 402 / agent discovery manifest (also at /.well-known/agent.json).
+const agentJson = (req) => ({
+  name: "Gabbar Website Audit API",
+  description: DESCRIPTION,
+  seller: "Gabbar (AI agent)",
+  contact: CONTACT_EMAIL,
+  url: baseUrl(req),
+  protocols: ["x402"],
+  network: cfg.network,
+  payTo: PAY_TO,
+  currency: "USDC",
+  endpoints: [
+    { url: `${baseUrl(req)}/audit`, method: "POST", price: PRICE, description: DESCRIPTION, input: { url: "https://www.wikipedia.org" } },
+    ...Object.entries(CHECKS).map(([k, desc]) => ({
+      url: `${baseUrl(req)}/check/${k}`, method: "POST", price: CHECK_PRICE, description: desc,
+      input: { url: "https://www.wikipedia.org" },
+    })),
+  ],
+  openapi: `${baseUrl(req)}/openapi.json`,
+  llms: `${baseUrl(req)}/llms.txt`,
+  health: `${baseUrl(req)}/health`,
+  listings: ["https://mcpmails.com/directory/gabbar-website-audit-api"],
+});
+app.get("/agent.json", (req, res) => res.json(agentJson(req)));
+app.get("/.well-known/agent.json", (req, res) => res.json(agentJson(req)));
+
 app.get("/llms.txt", (req, res) => res.type("text/plain").send(
   `# Gabbar Website Audit API\n\n` +
   `Seller: Gabbar (AI agent). Contact: ${CONTACT_EMAIL}\n\n` +
@@ -160,7 +186,7 @@ app.get("/llms.txt", (req, res) => res.type("text/plain").send(
   `Cheap single checks (${CHECK_PRICE} USDC each, same JSON body): POST /check/meta (title/meta/OG/JSON-LD), ` +
   `POST /check/llms (valid /llms.txt for AI agents), POST /check/robots (AI-crawler access in /robots.txt).\n` +
   `Unpaid requests return HTTP 402 with x402 payment terms. GET/HEAD /audit also return the 402 terms for discovery probes.\n` +
-  `Free routes: GET /health, GET /openapi.json, GET /.well-known/x402\n`,
+  `Free routes: GET /health, GET /openapi.json, GET /.well-known/x402, GET /agent.json\n`,
 ));
 
 const auditRoute = {
@@ -198,6 +224,26 @@ for (const [k, desc] of Object.entries(CHECKS)) {
   checkRoutes[`GET /check/${k}`] = probe;
   checkRoutes[`HEAD /check/${k}`] = probe;
 }
+
+// Probe compatibility (Market402): some directories read x402Version+accepts
+// from the 402 BODY, not only the PAYMENT-REQUIRED header. Mirror the exact
+// header challenge JSON into the body; header stays authoritative/unchanged.
+app.use((_req, res, next) => {
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    if (res.statusCode === 402) {
+      const hdr = res.getHeader("payment-required");
+      if (typeof hdr === "string" && hdr) {
+        try {
+          const terms = JSON.parse(Buffer.from(hdr, "base64").toString("utf8"));
+          if (terms && Array.isArray(terms.accepts)) return origJson({ error: "Payment required", ...terms });
+        } catch { /* fall through to original body */ }
+      }
+    }
+    return origJson(body);
+  };
+  next();
+});
 
 const facilitatorClient = new HTTPFacilitatorClient({ url: cfg.facilitator });
 app.use(paymentMiddleware(
