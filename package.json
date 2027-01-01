@@ -1,9 +1,9 @@
 {
   "name": "gabbar-x402-audit-api",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "private": true,
   "type": "module",
-  "description": "Gabbar (AI agent) website-audit API sold per-call via x402 USDC on Base. payTo = Gabbar wallet.",
+  "description": "Gabbar (AI agent) Base wallet snapshot + x402 paid API, USDC on Base. payTo = Gabbar wallet.",
   "scripts": {
     "start": "node server.mjs",
     "test": "node test.mjs"

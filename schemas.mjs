@@ -1,4 +1,4 @@
-// schemas.mjs — input/output JSON Schemas for the 13 paid routes (v21 adds
+// schemas.mjs — input/output JSON Schemas for the 14 paid routes (v21 adds
 // /enrich/company + /enrich/lei, GLEIF CC0 company enrichment).
 // Used by: OpenAPI components and x402 manifest inputSchema/outputSchema.
 // (v19: full output schemas no longer ride inside the 402 bazaar
@@ -349,6 +349,30 @@ export const LeiLookupResult = { type: "object",
     entity: { anyOf: [LeiEntity, { type: "null" }] }, guidance: { type: "string" },
     source: GleifSource, cached: { type: "boolean" }, stale: { type: "boolean" },
     latencyMs: { type: "number", minimum: 0 } } };
+
+// v0.20.0 hero: Base wallet snapshot (chain.mjs output shape).
+export const WalletInput = { type: "object", required: ["address"], additionalProperties: false,
+  properties: { address: { type: "string", pattern: "^0x[0-9a-fA-F]{40}$" } } };
+export const WalletResult = { type: "object",
+  required: ["check", "address", "chain", "chainId", "network", "blockNumber",
+    "isContract", "eth", "usdc", "txCount", "holdings", "holdingsChecked",
+    "usdcFlows7d", "activity", "sources", "notChecked", "note", "cached"],
+  properties: { report_id: { type: "string" }, check: { const: "base-wallet" },
+    address: { type: "string", pattern: "^0x[0-9a-f]{40}$" },
+    chain: { const: "Base" }, chainId: { const: 8453 },
+    network: { const: "eip155:8453" }, blockNumber: { type: "integer", minimum: 0 },
+    isContract: { type: "boolean" },
+    eip7702Delegate: { type: ["string", "null"] },
+    eth: { type: "object", required: ["balance", "atomic"] },
+    usdc: { type: "object", required: ["balance", "atomic", "address"] },
+    txCount: { type: "integer", minimum: 0 },
+    holdings: { type: "array", items: { type: "object",
+      required: ["symbol", "address", "decimals", "balance", "atomic"] } },
+    holdingsChecked: strArr,
+    usdcFlows7d: { type: ["object", "null"] },
+    activity: { type: "string", enum: ["active", "no_activity_seen"] },
+    explorer: { type: "object" }, sources: { type: "object" },
+    notChecked: strArr, note: { type: "string" }, cached: { type: "boolean" } } };
 
 // Paid success envelope (v11): {ok:true, report_id, receipt, audit|result}
 // report_id also appears inside audit/result and the X-Report-Id header.

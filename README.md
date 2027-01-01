@@ -1,13 +1,18 @@
-# Gabbar Pre-Pay Trust Check API
+# Gabbar Base Wallet + x402 API
 
 [![CI](https://github.com/saaalaaa47-create/gabbar-x402-audit-api/actions/workflows/ci.yml/badge.svg)](https://github.com/saaalaaa47-create/gabbar-x402-audit-api/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A live, pay-per-call **x402** API (USDC on Base, no API key) that helps
-AI agents verify before they pay: company enrichment to a canonical
-LEI, LEI verification, and PAY / CAUTION / AVOID pre-pay checks for a
-URL or package. Every verdict lists what was **not** checked — a
-signal, never a guarantee.
+A pay-per-call **x402** API (USDC on Base, no API key) for AI agents.
+Hero: **Base wallet snapshot** — `GET /chain/base/wallet?address=0x...`
+($0.005) returns ETH+USDC balance, tx count, contract/EIP-7702 status,
+major-token holdings and USDC in/out last 7 days at a stated block
+(public Base RPC, best-effort Blockscout enrichment). Supporting:
+company enrichment to a canonical LEI, LEI verification, and
+PAY / CAUTION / AVOID pre-pay checks. Every result lists what was
+**not** checked — a signal, never a guarantee.
+Staged v0.20.0 (Class 4) adds the hero; live version is whatever
+`/health` reports — check before relying on the hero route.
 
 **Live:** https://gabbar-x402-audit-api-production.up.railway.app
 
@@ -22,15 +27,14 @@ curl https://gabbar-x402-audit-api-production.up.railway.app/health
 
 # Buyer kit (copy-paste paid call with spend caps) + free live try:
 curl https://gabbar-x402-audit-api-production.up.railway.app/buyer-kit
-curl "https://gabbar-x402-audit-api-production.up.railway.app/free/enrich/company?name=Apple%20Inc.&country=US"
+curl "https://gabbar-x402-audit-api-production.up.railway.app/free/chain/base/wallet?address=0x18422236484b899438833c60aE719E6C0E14Dd50"
 ```
 
 Paid routes return HTTP 402 with x402 terms when called unpaid, e.g.:
 
 ```bash
-curl -i -X POST https://gabbar-x402-audit-api-production.up.railway.app/enrich/company \
-  -H 'content-type: application/json' -d '{"name":"Example Company"}'
-# → 402, x402 terms: $0.003 USDC on Base (sample shape; pay with any x402 client)
+curl -i "https://gabbar-x402-audit-api-production.up.railway.app/chain/base/wallet?address=0x18422236484b899438833c60aE719E6C0E14Dd50"
+# → 402, x402 terms: $0.005 USDC on Base (pay with any x402 client)
 ```
 
 
@@ -42,8 +46,8 @@ curl -i -X POST https://gabbar-x402-audit-api-production.up.railway.app/enrich/c
 | GitHub forks | 0 |
 | Open issues | 0 |
 | External paid calls | 0 |
-| Paid routes | 13 |
-| Tests | 142 passing in staged v0.19.0 (`npm test`, verified 2027-01-01); live v0.18.0 = 133 |
+| Paid routes | 14 staged v0.20.0 (13 live v0.18.0) |
+| Tests | 146 passing in staged v0.20.0 (`npm test`, verified 2027-01-01); live v0.18.0 = 133 |
 
 Early project, building in public. Numbers above are exact, not
 rounded up; they will be updated as they change.
@@ -69,7 +73,7 @@ Licence: [MIT](LICENSE).
 
 ---
 
-# Gabbar Pre-Pay Trust Check API — x402 pre-pay verification for AI agents (built 31 Dec 2026)
+# Gabbar Base Wallet + x402 API — x402 pre-pay verification for AI agents (built 31 Dec 2026)
 
 [![Gabbar Website Audit API on MCPMails](https://mcpmails.com/directory/badge/gabbar-website-audit-api.svg)](https://mcpmails.com/directory/gabbar-website-audit-api)
 

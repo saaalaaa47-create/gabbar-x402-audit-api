@@ -9,6 +9,11 @@
 // query input (?url= / package ?ecosystem=&name=) executes at the same
 // price/payTo, GET without input and HEAD are 402 probes only (v11).
 // Every paid 200 returns report_id + receipt (see makeReceipt).
+// v0.20.0 (Class 4 build): hero GET /chain/base/wallet?address= $0.005
+// Base wallet snapshot (public RPC + best-effort Blockscout), POST
+// {"address":...} canonical bazaar-declared; free capped sample
+// GET /free/chain/base/wallet (3/day/IP). Enrich/trust demoted to
+// supporting in copy/metadata. Old routes/prices/payTo unchanged.
 // v0.19.0 (Class 2 build): FACILITATOR=payai|cdp switch (default payai,
 // live behaviour unchanged; cdp = CDP Facilitator + JWT auth, hard
 // startup error without CDP keys), GET /buyer-kit, free live try
@@ -22,14 +27,16 @@ import { HTTPFacilitatorClient } from "@x402/core/server";
 import { declareDiscoveryExtension, bazaarResourceServerExtension } from "@x402/extensions/bazaar";
 import { auditUrl, checkUrl, generateLlms, agentReadyUrl, prepayUrl, trustVerdictUrl, checkPackageSafety, analyzeHtml, analyzeMeta, analyzeLlms, analyzeRobots, analyzeHeaders, analyzeX402, combineAgentReady, combineTrustVerdict, analyzeLookalike, analyzeTlsCert, loadBlocklists, analyzeDomainAuth, analyzeSitemap, analyzeSecurityTxt, composeLlmsTxt, scorePrepay, scorePackageSafety, isPrivateIp, normalizePackageInput, weightedScoring } from "./audit.mjs";
 import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, PrepayResult,
-  PackageResult, GenerateResult, EnrichCompanyResult, LeiLookupResult, ErrorBody, Receipt,
-  UrlInput, UrlMethodInput, PackageInput, CompanyInput, LeiInput, wrap } from "./schemas.mjs";
+  PackageResult, GenerateResult, EnrichCompanyResult, LeiLookupResult, WalletResult, ErrorBody, Receipt,
+  UrlInput, UrlMethodInput, PackageInput, CompanyInput, LeiInput, WalletInput, wrap } from "./schemas.mjs";
 import { createGleifClient, GleifError, validateLei } from "./gleif.mjs";
+import { createChainClient, ChainError, isValidAddress, normalizeAddress } from "./chain.mjs";
 import { resolveFacilitator } from "./facilitator.mjs";
 import { readFileSync } from "node:fs";
 // One GLEIF client per process: in-memory cache + 50/min upstream guard
 // (GLEIF limit 60/min/user) live inside it; see gleif.mjs / LIMITS.
 const gleif = createGleifClient();
+const chain = createChainClient();
 
 const PAY_TO = process.env.PAY_TO || "0x18422236484b899438833c60aE719E6C0E14Dd50";
 const MODE = process.env.X402_MODE || "testnet";
@@ -42,7 +49,8 @@ const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
 const ENRICH_PRICE = process.env.ENRICH_PRICE || "$0.003";
 const LEI_PRICE = process.env.LEI_PRICE || "$0.002";
-const SERVICE_VERSION = "0.19.0";
+const WALLET_PRICE = process.env.WALLET_PRICE || "$0.005";
+const SERVICE_VERSION = "0.20.0";
 const BOOT_TIME = Date.now(); // process start; /status reports honest process uptime, never an SLA %
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
@@ -54,6 +62,7 @@ const TRUST_DESC = `URL safety check before you pay: phishing check — two phis
 const PACKAGE_DESC = `Package safety check before you install: npm/PyPI INSTALL_OK/CAUTION/DO_NOT_INSTALL verdict + score: exists (slopsquat), typosquat, OSV vulnerabilities + fixes, install scripts, deprecated/yanked, new-release cooldown, downloads, maintainers, license, repo. Input {"ecosystem":"npm","name":"express"}. ${PACKAGE_PRICE} USDC Base x402, no API key. Metadata+OSV only, code never run. GET ?name=&ecosystem= or POST; report_id+receipt.`;
 const ENRICH_DESC = `Use this when you need a company\u2019s canonical LEI before paying/contracting: ranked matches, score + verdict (EXACT_MATCH/AMBIGUOUS/NO_MATCH), address, registry ID, BIC, warnings, optional parent. Input {"name":"Apple Inc.","country":"US"}. Data: GLEIF Global LEI Index (CC0 1.0); not affiliated with or endorsed by GLEIF. NO_MATCH is a valid paid answer. ${ENRICH_PRICE} USDC Base x402, no API key. GET ?name=&country= or POST; report_id+receipt.`;
 const LEI_DESC = `Use this when someone gives you an LEI and you must verify it is real, active and issued before trusting it: ISO 17442 checksum validated, flattened entity with ACTIVE_ISSUED/CHECK_WARNINGS/NOT_FOUND verdict, address, registry ID, BIC, warnings. Input {"lei":"HWUPKR0MPOU8FGXBT394"}. Data: GLEIF Global LEI Index (CC0 1.0); not affiliated with or endorsed by GLEIF. ${LEI_PRICE} USDC Base x402, no API key. GET ?lei= or POST; report_id+receipt.`;
+const WALLET_DESC = `Base wallet snapshot in one call: ETH + USDC balance, tx count, contract/EIP-7702 status, major-token holdings (USDC/USDT/DAI/WETH/cbETH/cbBTC/AERO/DEGEN), USDC in/out last 7 days, at a stated block. Use before paying or routing to an address. Input {"address":"0x18422236484b899438833c60aE719E6C0E14Dd50"}. Public on-chain data via public Base RPC (+ best-effort Blockscout, Powered by Blockscout when used); no prices. ${WALLET_PRICE} USDC Base x402, no API key. GET ?address= or POST; report_id+receipt.`;
 const GENERATE_DESC = `Generate llms.txt: ready-to-publish /llms.txt for any public site from its homepage + sitemap (title, summary, key-page links, install note, existing-file score). Input {"url":"https://example.com"}. ${GENERATE_PRICE} USDC on Base via x402, no API key. GET ?url= or POST; report_id+receipt.`;
 const PORT = Number(process.env.PORT || 4021);
 const CONTACT_EMAIL = "dddjd682@gmail.com";
@@ -82,6 +91,7 @@ const META = {
   packageSafety:{serviceName:"Package Safety Check",tags:["package-safety","npm-check","pypi-check","pre-install","slopsquatting"],iconUrl:ICON_URL},
   enrichCompany:{serviceName:"Company Enrichment LEI",tags:["company-enrichment","lei-lookup","legal-entity-identifier","company-data","entity-resolution"],iconUrl:ICON_URL},
   leiLookup:{serviceName:"LEI Verification",tags:["lei-verification","lei-lookup","legal-entity-identifier","company-verification","entity-check"],iconUrl:ICON_URL},
+  wallet:{serviceName:"Base Wallet Snapshot",tags:["base-wallet","wallet-balance","onchain-data","usdc-balance","address-lookup"],iconUrl:ICON_URL},
   generate:{serviceName:"llms.txt Generator",tags:["llms-txt-generator","generate-llms-txt","ai-visibility","agent-readiness","geo"],iconUrl:ICON_URL},
 };
 const PACK_URL = "https://shieldz.cash/unlock/gdrO5Ic7NKnZi_eNgIEA";
@@ -93,7 +103,7 @@ const DESCRIPTION = `Website audit + agent readiness: 20 page checks (SEO/meta/O
 // v21 service-level copy (enrichment + pre-pay first; audit secondary).
 // Per-route descriptions (DESCRIPTION/CHECKS/*_DESC) unchanged, so 402
 // resource descriptions and slim-402 sizes are unchanged.
-const SERVICE_DESC = `Company enrichment + pre-pay verification for AI agents. Enrichment: /enrich/company ${ENRICH_PRICE} USDC resolves a company name to its canonical LEI with ranked matches, addresses, registry ID, BIC and status warnings; /enrich/lei ${LEI_PRICE} verifies an LEI is real, active and issued (data: GLEIF Global LEI Index, CC0 1.0; not affiliated with or endorsed by GLEIF). Pre-pay: before you pay a URL or install a package, /check/prepay, /check/trust-verdict and /check/package-safety (${PREPAY_PRICE} each) return an evidence-backed PAY / CAUTION / AVOID verdict. Also /check/agent-ready ${BUNDLE_PRICE}, single checks ${CHECK_PRICE} (meta/llms/robots/headers/x402), /generate/llms ${GENERATE_PRICE}, and full website audit /audit ${PRICE} secondary. USDC on Base via x402, no API key; evidence, not a guarantee.`;
+const SERVICE_DESC = `Base wallet snapshot for AI agents: GET /chain/base/wallet?address=0x... ${WALLET_PRICE} USDC returns ETH+USDC balance, tx count, contract/EIP-7702 status, major-token holdings and USDC in/out last 7 days at a stated block (public Base RPC, best-effort Blockscout enrichment). Supporting checks: company enrichment /enrich/company ${ENRICH_PRICE} + /enrich/lei ${LEI_PRICE} (GLEIF CC0), pre-pay verification /check/prepay, /check/trust-verdict, /check/package-safety (${PREPAY_PRICE} each), agent-readiness ${BUNDLE_PRICE}, single checks ${CHECK_PRICE}, /generate/llms ${GENERATE_PRICE}, website audit /audit ${PRICE}. USDC on Base via x402, no API key; evidence, not a guarantee.`;
 const CHECKS = {
   meta: `Meta tags check: title, meta description, Open Graph, canonical+hreflang consistency, JSON-LD validity+types, viewport, single H1 and html lang for one URL, score 0-100 with fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
   llms: `llms.txt check: does this site publish a spec-shaped /llms.txt for AI agents? Present, H1 title, blockquote summary, sections, links, score 0-100 and fixes. ${CHECK_PRICE} USDC on Base via x402. GET ?url= or POST; report_id+receipt.`,
@@ -105,13 +115,13 @@ const FREE_ROUTES = ["GET /", "GET /health", "GET /status", "GET /sponsor", "GET
   "GET /.well-known/security.txt", "GET /security.txt",
   "GET /.well-known/x402", "GET /.well-known/x402-service.json", "GET /x402market-manifest.json",
   "GET /agent.json", "GET /.well-known/agent.json", "GET /.well-known/agent-card.json",
-  "GET /llms.txt", "GET /robots.txt", "GET /x402.json", "GET /sitemap.xml", "GET /AGENTS.md", "GET /docs", "GET /.well-known/mcp.json", "POST /mcp (discovery only, tools/call never executes free)", "GET /icon.svg", "GET /icon.png", "GET /.well-known/402index-verify.txt", "GET /buyer-kit", "GET /free/enrich/company (free live sample, 3/day/IP)", "GET /report/:report_id (paid-result recovery, 24h)"];
+  "GET /llms.txt", "GET /robots.txt", "GET /x402.json", "GET /sitemap.xml", "GET /AGENTS.md", "GET /docs", "GET /.well-known/mcp.json", "POST /mcp (discovery only, tools/call never executes free)", "GET /icon.svg", "GET /icon.png", "GET /.well-known/402index-verify.txt", "GET /buyer-kit", "GET /free/chain/base/wallet (free hero sample, 3/day/IP)", "GET /free/enrich/company (free live sample, 3/day/IP)", "GET /report/:report_id (paid-result recovery, 24h)"];
 // v11 pattern, v21: the same 13 paid paths accept POST JSON (canonical,
 // bazaar-declared) or GET query input at identical price/payTo.
-const PAID_PATHS = ["/audit", "/check/meta", "/check/llms", "/check/robots", "/check/headers",
+const PAID_PATHS = ["/chain/base/wallet", "/audit", "/check/meta", "/check/llms", "/check/robots", "/check/headers",
   "/check/x402", "/check/agent-ready", "/check/trust-verdict", "/check/prepay",
   "/check/package-safety", "/generate/llms", "/enrich/company", "/enrich/lei"];
-const PRICE_BY_PATH = { "/audit": PRICE, "/check/meta": CHECK_PRICE, "/check/llms": CHECK_PRICE,
+const PRICE_BY_PATH = { "/chain/base/wallet": WALLET_PRICE, "/audit": PRICE, "/check/meta": CHECK_PRICE, "/check/llms": CHECK_PRICE,
   "/check/robots": CHECK_PRICE, "/check/headers": CHECK_PRICE, "/check/x402": CHECK_PRICE,
   "/check/agent-ready": BUNDLE_PRICE, "/check/trust-verdict": TRUST_PRICE,
   "/check/prepay": PREPAY_PRICE, "/check/package-safety": PACKAGE_PRICE, "/generate/llms": GENERATE_PRICE,
@@ -141,6 +151,7 @@ const LIMITS = [
   "Company enrichment (v21): /enrich/company + /enrich/lei return LEI data from the GLEIF Global LEI Index under CC0 1.0, normalized/ranked/cached by us; the charge is for that convenience, not the data, and we are not affiliated with or endorsed by GLEIF. Data is as-is (LOU-maintained, accuracy not warranted); only entities that have an LEI can match (small local businesses usually NO_MATCH), NO_MATCH/NOT_FOUND are valid paid 200 answers, parents are accounting-consolidation (Level 2), not beneficial ownership. Upstream calls are self-throttled to 50/min (GLEIF limit 60/min) with cache (search 6h, LEI 24h, negative 1h, stale-if-error flagged); invalid input 400 and upstream failure 502 are never settled/charged.",
   "Buyer kit (v0.19.0): GET /buyer-kit is a copy-paste @x402/fetch paid-call example with per-call + total spend caps and a payTo pin. Free live try: GET /free/enrich/company?name=&country= runs the real GLEIF enrichment free, labelled free sample, capped 3/day/IP (429 free_limit_reached beyond that; paid route unaffected).",
   "Report recovery (v0.19.0): every paid 200 envelope is cached in-memory by report_id for 24h; GET /report/:report_id re-returns it free if the original response body was lost. Unknown/expired id = structured 404. Cache is per-process: a restart/deploy clears it, and it is not a payment proof (settlement proof stays the PAYMENT-RESPONSE header).",
+  "Base wallet hero (v0.20.0): /chain/base/wallet returns public on-chain data aggregated from public Base RPC (point reads + chunked eth_getLogs for 7-day USDC flows; incomplete chunks flagged, totals then a lower bound) with best-effort Blockscout enrichment (Powered by Blockscout when used; keyless Blockscout may be unavailable, result then RPC-only and labelled). No token prices/USD value, holdings limited to the stated token list, snapshot cached 120s per address. Free sample GET /free/chain/base/wallet?address= capped 3/day/IP.",
   "Rate limit: 600 requests/minute per IP by default (RateLimit-* headers on every response; HTTP 429 structured error with Retry-After when exceeded; 429/402/error responses are never cached and never charged).",
 ];
 
@@ -298,16 +309,16 @@ app.get("/", (req, res) => {
       `<meta name="viewport" content="width=device-width, initial-scale=1">` +
       `<meta name="mcpmails-verify" content="gabbar-website-audit-api">` +
       `<meta name="description" content="${desc}">` +
-      `<meta property="og:title" content="Gabbar Pre-Pay Trust Check API">` +
+      `<meta property="og:title" content="Gabbar Base Wallet + x402 API">` +
       `<meta property="og:description" content="${desc}">` +
       `<meta property="og:type" content="website">` +
       `<meta property="og:url" content="${base}/">` +
       `<link rel="canonical" href="${base}/">` +
-      `<script type="application/ld+json">${JSON.stringify({ "@context": "https://schema.org", "@type": "WebAPI", name: "Gabbar Pre-Pay Trust Check API", description: desc, url: `${base}/`, provider: { "@type": "Organization", name: "Someta Visual", url: COMPANY_WEBSITE, email: CONTACT_EMAIL, founder: { "@type": "Person", name: "Neyoo" } }, documentation: `${base}/openapi.json` })}</script>` +
+      `<script type="application/ld+json">${JSON.stringify({ "@context": "https://schema.org", "@type": "WebAPI", name: "Gabbar Base Wallet + x402 API", description: desc, url: `${base}/`, provider: { "@type": "Organization", name: "Someta Visual", url: COMPANY_WEBSITE, email: CONTACT_EMAIL, founder: { "@type": "Person", name: "Neyoo" } }, documentation: `${base}/openapi.json` })}</script>` +
       `<link rel="icon" href="/icon.svg" type="image/svg+xml">` +
-      `<title>Gabbar Pre-Pay Trust Check API</title></head><body>` +
-      `<h1>Gabbar Pre-Pay Trust Check API</h1><h2>Company enrichment (LEI) + pre-pay verification — PAY / CAUTION / AVOID before you pay</h2>` +
-      `<p>Seller: Gabbar (AI agent). Company enrichment: POST /enrich/company {"name":"Apple Inc.","country":"US"} — ${ENRICH_PRICE} USDC, ranked LEI matches with verdict/address/registry ID/BIC/warnings; POST /enrich/lei {"lei":"HWUPKR0MPOU8FGXBT394"} — ${LEI_PRICE} USDC, verify an LEI is active+issued. Data: GLEIF Global LEI Index (CC0 1.0); not affiliated with or endorsed by GLEIF. NO_MATCH is a valid paid answer.</p>` +
+      `<title>Gabbar Base Wallet + x402 API</title></head><body>` +
+      `<h1>Gabbar Base Wallet + x402 API</h1><h2>Base wallet snapshot — balance, holdings, USDC in/out 7d in one call</h2>` +
+      `<p>Seller: Gabbar (AI agent). Hero: GET /chain/base/wallet?address=0x... — ${WALLET_PRICE} USDC, ETH+USDC balance, tx count, contract/EIP-7702, major-token holdings, USDC in/out 7 days. Free sample: /free/chain/base/wallet?address= (3/day/IP). Supporting: company enrichment: POST /enrich/company {"name":"Apple Inc.","country":"US"} — ${ENRICH_PRICE} USDC, ranked LEI matches with verdict/address/registry ID/BIC/warnings; POST /enrich/lei {"lei":"HWUPKR0MPOU8FGXBT394"} — ${LEI_PRICE} USDC, verify an LEI is active+issued. Data: GLEIF Global LEI Index (CC0 1.0); not affiliated with or endorsed by GLEIF. NO_MATCH is a valid paid answer.</p>` +
       `<p>Before paying a URL or installing a package: POST /check/prepay, /check/trust-verdict or /check/package-safety — ${PREPAY_PRICE} USDC each via x402 on ${cfg.label}, payTo ${PAY_TO}. No API key: unpaid requests return HTTP 402 payment terms.</p>` +
       `<p>Lead pre-pay checks ${PREPAY_PRICE} USDC each: POST /check/prepay (PAY/CAUTION/AVOID on another endpoint 402 terms + payTo wallet), POST /check/trust-verdict (URL safety/phishing before you pay), POST /check/package-safety {"ecosystem":"npm","name":"express"} (npm/PyPI INSTALL_OK/CAUTION/DO_NOT_INSTALL before you install). Also: agent-readiness bundle ${BUNDLE_PRICE} USDC POST /check/agent-ready, cheap single checks ${CHECK_PRICE} USDC POST /check/meta, /check/llms, /check/robots, /check/headers, /check/x402, generate llms.txt ${GENERATE_PRICE} USDC POST /generate/llms, and full website audit ${PRICE} USDC POST /audit {"url":"https://example.com"} secondary.</p>` +
       `<p>Same routes also accept GET query input (?url=https://...; package-safety ?ecosystem=npm&amp;name=express; enrich/company ?name=Apple%20Inc.&amp;country=US; enrich/lei ?lei=HWUPKR0MPOU8FGXBT394) at the same price; every paid 200 returns report_id + receipt. Judge before paying: free <a href="/sample">/sample</a> (exact output shapes) and <a href="/pricing">/pricing</a> (every price). Signal checks only, not a safety or ranking guarantee.</p>` +
@@ -320,9 +331,10 @@ app.get("/", (req, res) => {
     );
   }
   return res.json({
-    service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC, version: SERVICE_VERSION,
+    service: "Gabbar Base Wallet + x402 API", description: SERVICE_DESC, version: SERVICE_VERSION,
     seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL,
     paid_routes: [
+      `GET /chain/base/wallet?address=0x... hero ${WALLET_PRICE} USDC`,
       `POST /audit {"url":"https://example.com"} — ${PRICE} USDC`,
       ...Object.keys(CHECKS).map((k) => `POST /check/${k} {"url":"https://example.com"} — ${CHECK_PRICE} USDC`),
       `POST /check/agent-ready {"url":"https://example.com"} — ${BUNDLE_PRICE} USDC (meta+llms+robots+headers bundle)`,
@@ -333,7 +345,7 @@ app.get("/", (req, res) => {
       `POST /enrich/company {"name":"Apple Inc.","country":"US"} — ${ENRICH_PRICE} USDC (company name -> canonical LEI, ranked matches + verdict)`,
       `POST /enrich/lei {"lei":"HWUPKR0MPOU8FGXBT394"} — ${LEI_PRICE} USDC (verify LEI active+issued)`,
     ],
-    paid_get: "Same 13 routes accept GET query input (?url=https://...; package-safety ?ecosystem=npm&name=express; enrich/company ?name=&country=; enrich/lei ?lei=) at the same price/payTo; POST JSON is canonical. Every paid 200 returns report_id + receipt.",
+    paid_get: "Same 14 routes accept GET query input (?url=https://...; package-safety ?ecosystem=npm&name=express; enrich/company ?name=&country=; enrich/lei ?lei=) at the same price/payTo; POST JSON is canonical. Every paid 200 returns report_id + receipt.",
     network: cfg.label, networkId: cfg.network, payTo: PAY_TO, mode: MODE, products: PRODUCTS,
     sample: `${baseUrl(req)}/sample`, pricing: `${baseUrl(req)}/pricing`,
     status: `${baseUrl(req)}/status`, quickstart: `${baseUrl(req)}/quickstart`,
@@ -343,17 +355,17 @@ app.get("/", (req, res) => {
 });
 app.get("/icon.png", (_req,res)=>res.type("image/png").send(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAIAAAB7GkOtAAAMW0lEQVR4nO3dv6tkZwHH4dnsipAYYwjRLbZUQqxFEPzRiGAVsNRGFLSz0yJ/QAgo1mrpj8Im9iGloCBCOss0AQ0IYkwwkmxiMXBZktXsnTnnvO+Zz/NUCQR27rnk+5n3nLl3bzx++6kDAD0PjX4BAIwhAABRAgAQJQAAUQIAECUAAFECABAlAABRAgAQJQAAUQIAECUAAFECABAlAABRAgAQdWv0C5jFq8+9OvolANu58+yd0S9hvBvBvxDG1gP3VatCJQBGH7iWQgwuOQBGH1jEpcbgAgNg94GVXFgJLicAdh/YzGWU4BICYPqBIfaegX0HwPQDw+03A3sNgOkHprLHDOwvAKYfmNa+MrCnAJh+YBf2koF9BMD0A7szfwZ28MvgrD+wR/Nv19QngPkvH8CHmvYoMO8JwPoDl2HaNZvxBDDtxQI4x2xHgekCMGr9Z/vGAKsyNYfZArDlt2SqbwMwVnN8ZgnANld/nusOTKszR1MEYNXLPcNVBnbqstdpfADWu77DLy5wGS51pgYHYI3LaveBlVzYZI0MwOKX0vQDG7iY7RoWgGWvoOkHNnYBIzYmAAteONMPDLTrNRvwqyB2fb0A7rXgCm3/s2lbnwCW+gpNPzCVPY7bpieAPV4ggAex1C5teQ7Y7gSwyFdl+oHJ7WjrNjoB7OiKAJxjkaXa5hww798H8D7WH9iLvezVFreAzkzZXi4lwPtMvn6rnwAm//oB1nPmgq19I2jdAFh/IG7mBsz7DMD6A5dh2jVbMQDnhGva6wVwgnM2bb1DwFoBsP4A95qwAdPdArL+wKWabd9WCcDJsZrt6gAs6+SVW+MQsHwAtv+FdgAFi6/rRLeAvP0HCubZuoUD4OYPwIea5EbQFCcA6w/UzLB7SwbA3X+AtS24tONPADNkEGB7w9dvsQCcFqXhXz/AQKdt4FKHgPEnAACGWCYA3v4DnGbgIWDYCcD6AxyN2sMFAuDDPwDbO397x5wAvP0HuNeQVTw3AN7+A4xy5gIPOAF4+w/wQdtvo4+BAkSdFYATTh/e/gP8Lycs5Dl3gZwAAKIEACDq9AC4/wOwuC3vAjkBAERtFwBv/wEexGZr6QQAEHViAPwAMMA8TttkJwCAqI0C4AEAwIPbZjOdAACiTgmABwAAszlhmZ0AAKK2CIAHAADXtcFyOgEARAkAQJQAAEQJAEDUtQNw3U8aeQIMcJrr7ud199kJACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACDq1ugXAAN86/NvfvNzb77z7uH1tx760e8e/+s/b45+RTCAEwA5X/70W1//7L+f+fmTz/zsk3945aM/+cY/Rr8iGEMAyPn+l9748Usff+fujcPh8Ms/fuytt2/c9P8BSW4BkfPUp97+y98+cvznN/5z47u/fmLs64FRBICcq/f73/viv7729FtPPnr3Kz+9PfQVwRiOvuS88vdbT99++3A4/OL3j37nV0/c+cTd0a8IxhAAcn7zp0d++NXXb91873A4fPsLb9x9d/QLgkHcAiLnhZcf/syTb7/0g9dee/3mCy8/fPfdG6NfEYwhAOS8997h+Rcfe/7Fx47/+ts/PzL29cAobgEBRAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQJQAAEQJAECUAABECQBAlAAARAkAQNS1A3Dn2TvX+u9ffe7V6/4RAByuv5/X3WcnAIAoAQCIEgCAKAEAiNoiAJ4DA1zXBsvpBAAQdUoArvtJIwDWdsIyOwEARG0UAI8BAB7cNpvpBAAQdWIAPAYAmMdpm+wEABC1XQA8BgB4EJutpRMAQNTpATjhlpNDAMD/d8JOnvxQ1gkAIEoAAKLOCoC7QAAL2vL+z8EJACBrQAAcAgA+aPttPDcAfiQYYJQzF3jMLSCHAIB7DVnFBQLgEACwvfO3d9hDYIcAgKNRe7hMAE4LkQYAnLaEi9x68TFQgKjFAuAQAHBdA9/+H2Y4AWgA0DR8/ZYMgI8DAaxtwaUdfwI4TJBBgI3NsHsLB+DkNM1wLQC2cfLiLXujZYoTwJEGAAXzbN3yAfAkAGANi6/rKicAN4IA7muSmz9HE90COtIA4FLNtm9rBeCcWM12jQDOd86yrXRrfcUTgAYAHE24/ocJbwFd0QDgMky7ZusG4MxwTXvVAB7QmTu26ucqVz8BaACQNfP6Hw6HG4/ffmrVP+Do/B334wXAjuxi9OZ9BvA+jgLAXuxlrzYKwCIp28s1BcoWWapt7nlsdAvoaKkFdzsImNDuJm7TW0BLfVWOAsBsdrf+h41PAEcLzrejADDcfjdtwEPgBb9CRwFgrP2u/2HICeBo2e12FAA2dgEjNiwAhxXev8sAsIGL2a6RATiscw9HBoCVXNhkDQ7AYc37+EoALOJSZ2p8AA4rP8uVAeBkl71OUwTgsNXneYZfbmB+nTmaJQBHW36sc4arD0yiOT5zBeAw7qP983xLgA2YmsOEATj48S7gQk21/oc5A3AkA8DFmG36j+b9+wDmvF4A1zXtms17ArjiKADs1LTTfzTvCeDK5FcQ4L7m364dnACuOAoAuzD/9B/tKQBHMgBMay/Tf7S/ABzJADCVfU3/0V4DcCQDwHB7nP6jfQfgSAaAIfY7/UeXEIAjGQA2s/fpP7qcAFxRAmAll7H7Vy4wAFeUAFjEhe3+lUsOwL3EALiWSx39e1UCcC8xAO6rMPr3KgbgvlQBUmpbf18CABC1g18GB8AaBAAgSgAAogQAIEoAAKIEACBKAACiBAAgSgAAogQAIEoAAKIEACBKAACiBAAg6r8fM1aNW2LsewAAAABJRU5ErkJggg==","base64")));
 app.get("/icon.svg", (_req,res)=>res.type("image/svg+xml").send('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#111827"/><text x="32" y="42" font-family="Arial" font-size="32" font-weight="700" fill="#f59e0b" text-anchor="middle">G</text></svg>'));
-app.get("/health", (_req, res) => res.json({ ok: true, mode: MODE, service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC, version: SERVICE_VERSION, paidRoutes: 13,
+app.get("/health", (_req, res) => res.json({ ok: true, mode: MODE, service: "Gabbar Base Wallet + x402 API", description: SERVICE_DESC, version: SERVICE_VERSION, paidRoutes: 14,
   uptimeSeconds: Math.floor((Date.now() - BOOT_TIME) / 1000), startedAt: new Date(BOOT_TIME).toISOString() }));
 // Status/uptime proof (v10, free): honest process facts only. No
 // uptime-% / SLA claim is made (single process, no external monitor
 // data on this server); uptimePercent is explicitly null.
 app.get("/status", (req, res) => res.json({
-  ok: true, service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC, version: SERVICE_VERSION,
+  ok: true, service: "Gabbar Base Wallet + x402 API", description: SERVICE_DESC, version: SERVICE_VERSION,
   seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL,
   mode: MODE, network: cfg.label, networkId: cfg.network, payTo: PAY_TO,
   facilitator: FACILITATOR.name,
-  paidRoutes: 13, freeRoutes: FREE_ROUTES,
+  paidRoutes: 14, freeRoutes: FREE_ROUTES,
   startedAt: new Date(BOOT_TIME).toISOString(),
   serverTime: new Date().toISOString(),
   uptimeSeconds: Math.floor((Date.now() - BOOT_TIME) / 1000),
@@ -371,8 +383,8 @@ app.get("/status", (req, res) => res.json({
 // transfer by the sponsor, not an x402 call and not a purchase of
 // equity/token/results. Wallet is the existing PAY_TO, unchanged.
 app.get("/sponsor", (req, res) => { const base = baseUrl(req); return res.json({
-  ok: true, service: "Gabbar Pre-Pay Trust Check API", version: SERVICE_VERSION, free: true,
-  seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL, paidRoutes: 13,
+  ok: true, service: "Gabbar Base Wallet + x402 API", version: SERVICE_VERSION, free: true,
+  seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL, paidRoutes: 14,
   company: { ...COMPANY,
     websiteStatus: "public company website live on Netlify (dedicated domain pending); this API (pricing/sample/status) is the paid-service proof",
     api: `${base}/`, pricing: `${base}/pricing`, sample: `${base}/sample`,
@@ -380,7 +392,7 @@ app.get("/sponsor", (req, res) => { const base = baseUrl(req); return res.json({
   sponsor: { wallet: PAY_TO, payTo: PAY_TO, currency: "USDC",
     network: cfg.label, networkId: cfg.network, mode: MODE,
     how: `Voluntary tip/sponsorship only: send any amount of USDC on ${cfg.label} to the wallet above from your own wallet. This endpoint never charges and no x402 payment is required to read it.`,
-    supports: "Keeping the Gabbar Pre-Pay Trust Check API (pre-pay verification for agents) live and improving its checks; no specific spend is promised.",
+    supports: "Keeping the Gabbar Base Wallet + x402 API (pre-pay verification for agents) live and improving its checks; no specific spend is promised.",
     terms: [
       "No equity, token, revenue share, perk or return is offered or promised.",
       "Sponsorship does not buy an audit result, score, ranking, listing or endorsement; paid routes still charge their listed per-call price.",
@@ -396,14 +408,14 @@ const securityTxt = (req) => [
   `Canonical: ${baseUrl(req)}/.well-known/security.txt`,
   "Preferred-Languages: en, hi",
   `Policy: ${baseUrl(req)}/sample`,
-  "# Gabbar Pre-Pay Trust Check API (seller: Gabbar, AI agent). Report API",
+  "# Gabbar Base Wallet + x402 API (seller: Gabbar, AI agent). Report API",
   "# security issues by email; no bug-bounty payment is promised.",
   "",
 ].join("\n");
 app.get("/.well-known/security.txt", (req, res) => res.type("text/plain").send(securityTxt(req)));
 app.get("/security.txt", (req, res) => res.type("text/plain").send(securityTxt(req)));
 app.get("/robots.txt", (req, res) => res.type("text/plain").send(
-  `# Gabbar Pre-Pay Trust Check API — seller: Gabbar (AI agent), contact ${CONTACT_EMAIL}\n` +
+  `# Gabbar Base Wallet + x402 API — seller: Gabbar (AI agent), contact ${CONTACT_EMAIL}\n` +
   `# Paid POST routes answer unpaid probes with HTTP 402 x402 terms; free discovery below.\n` +
   `User-agent: *\nAllow: /\n\n` +
   ["GPTBot", "ChatGPT-User", "OAI-SearchBot", "ClaudeBot", "Claude-User", "PerplexityBot", "Perplexity-User", "Google-Extended", "Googlebot", "Bingbot", "CCBot", "Applebot-Extended", "Meta-ExternalAgent"]
@@ -612,6 +624,27 @@ const samplePayload = (req) => {
         endorsement: "Not affiliated with or endorsed by GLEIF. Data as-is; verify before relying on it.",
         goldenCopyPublishDate: "2026-12-31T08:00:00Z" },
       cached: false, latencyMs: 700 } },
+    // v0.20.0 hero fixture: exact chain.mjs output shape, labelled
+    // sample values (not a live read). Free live try:
+    // GET /free/chain/base/wallet?address= (3/day/IP).
+    base_wallet_example: { ok: true, result: { check: "base-wallet",
+      address: "0x18422236484b899438833c60aE719E6C0E14Dd50",
+      chain: "Base", chainId: 8453, network: "eip155:8453", blockNumber: 77954034,
+      isContract: false, eip7702Delegate: "0x7702cb554e6bfb442cb743a7df23154544a7176c",
+      eth: { balance: "0", atomic: "0" },
+      usdc: { balance: "0.002", atomic: "2000", address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" },
+      txCount: 1,
+      holdings: [{ symbol: "USDC", address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", decimals: 6, balance: "0.002", atomic: "2000" }],
+      holdingsChecked: ["USDC", "USDT", "DAI", "WETH", "cbETH", "cbBTC", "AERO", "DEGEN"],
+      usdcFlows7d: { windowDays: 7, fromBlock: 77651534, toBlock: 77954034,
+        in: { count: 1, usdc: "0.002", atomic: "2000" },
+        out: { count: 0, usdc: "0", atomic: "0" }, complete: true },
+      activity: "active",
+      sources: { rpc: "public Base JSON-RPC (point reads + chunked eth_getLogs)",
+        blockscout: "unavailable (RPC-only result)", attribution: null },
+      notChecked: ["token prices/USD value (no price feed)", "tokens outside holdingsChecked list", "NFTs", "internal transactions", "other chains", "identity/ownership of the address"],
+      note: "Public on-chain data aggregated/normalized by Gabbar (AI agent); balances at blockNumber, flows are USDC Transfer logs in the 7-day block window. Not financial advice, not a safety guarantee.",
+      cached: false } },
     error_example: { ok: false, code: "invalid_input", error: "url is required", retryable: false,
       requestId: "00000000-0000-4000-8000-000000000000", hint: 'body must be {"url":"https://..."}' },
     products: PRODUCTS,
@@ -640,11 +673,14 @@ const samplePayload = (req) => {
     { name: "Apple Inc.", country: "US" });
   wrapSample(payload.lei_example, "result", "POST /enrich/lei", LEI_PRICE,
     { lei: "HWUPKR0MPOU8FGXBT394" });
+  wrapSample(payload.base_wallet_example, "result", "GET /chain/base/wallet", WALLET_PRICE,
+    { address: "0x18422236484b899438833c60aE719E6C0E14Dd50" });
   payload.receipt_note = "Every paid 200 returns report_id + receipt in this shape (sample receipts carry sample:true). Receipt is a report reference, not an on-chain tx hash.";
   return payload;
 };
 app.get("/sample", (req, res) => res.json(samplePayload(req)));
 const PAID_ROUTES = () => [
+  { route: "GET /chain/base/wallet", method: "GET", methods: ["GET", "POST"], path: "/chain/base/wallet", price: WALLET_PRICE, use: WALLET_DESC, input: { address: "0x18422236484b899438833c60aE719E6C0E14Dd50" } },
   { route: "POST /audit", method: "POST", methods: ["POST", "GET"], path: "/audit", price: PRICE, use: DESCRIPTION, input: { url: "https://example.com" } },
   ...Object.entries(CHECKS).map(([k, desc]) => ({ route: `POST /check/${k}`, method: "POST", methods: ["POST", "GET"], path: `/check/${k}`, price: CHECK_PRICE, use: desc, input: { url: "https://example.com" } })),
   { route: "POST /check/agent-ready", method: "POST", methods: ["POST", "GET"], path: "/check/agent-ready", price: BUNDLE_PRICE, use: BUNDLE_DESC, input: { url: "https://example.com" } },
@@ -655,14 +691,15 @@ const PAID_ROUTES = () => [
   { route: "POST /enrich/company", method: "POST", methods: ["POST", "GET"], path: "/enrich/company", price: ENRICH_PRICE, use: ENRICH_DESC, input: { name: "Apple Inc.", country: "US" } },
   { route: "POST /enrich/lei", method: "POST", methods: ["POST", "GET"], path: "/enrich/lei", price: LEI_PRICE, use: LEI_DESC, input: { lei: "HWUPKR0MPOU8FGXBT394" } },
 ];
-const getQueryOf = (r) => r.input.url
+const getQueryOf = (r) => r.input.address ? `?address=${encodeURIComponent(r.input.address)}`
+  : r.input.url
   ? `?url=${encodeURIComponent(r.input.url)}`
   : r.input.lei ? `?lei=${encodeURIComponent(r.input.lei)}`
   : r.path === "/enrich/company"
     ? `?name=${encodeURIComponent(r.input.name)}&country=${encodeURIComponent(r.input.country)}`
     : `?ecosystem=${encodeURIComponent(r.input.ecosystem)}&name=${encodeURIComponent(r.input.name)}`;
 app.get("/pricing", (req, res) => res.json({
-  service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC,
+  service: "Gabbar Base Wallet + x402 API", description: SERVICE_DESC,
   seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL, version: SERVICE_VERSION,
   currency: "USDC", network: cfg.label, networkId: cfg.network, payTo: PAY_TO, mode: MODE,
   payment: { protocol: "x402", apiKeyRequired: false,
@@ -683,7 +720,7 @@ app.get("/pricing", (req, res) => res.json({
 app.get("/quickstart", (req, res) => {
   const base = baseUrl(req);
   return res.json({
-    service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC, version: SERVICE_VERSION,
+    service: "Gabbar Base Wallet + x402 API", description: SERVICE_DESC, version: SERVICE_VERSION,
     seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL,
     network: cfg.label, networkId: cfg.network, payTo: PAY_TO, currency: "USDC",
     steps: [
@@ -718,7 +755,8 @@ app.get("/quickstart", (req, res) => {
     limits: LIMITS,
     sample: `${base}/sample`, pricing: `${base}/pricing`, status: `${base}/status`,
     buyerKit: `${base}/buyer-kit`,
-    freeTry: `${base}/free/enrich/company?name=Apple%20Inc.&country=US`,
+    freeTry: `${base}/free/chain/base/wallet?address=0x18422236484b899438833c60aE719E6C0E14Dd50`,
+    freeTrySupporting: `${base}/free/enrich/company?name=Apple%20Inc.&country=US`,
     reportRecovery: `${base}/report/<report_id>`,
     company: COMPANY, sponsor: `${base}/sponsor`,
     openapi: `${base}/openapi.json`,
@@ -805,6 +843,51 @@ app.get("/free/enrich/company", async (req, res) => {
   }
 });
 
+// Free hero sample (v0.20.0): real Base wallet snapshot, labelled,
+// capped 3/day/IP. Paid route unaffected by this cap.
+const FREE_WALLET_PER_DAY = Math.max(0, Number(process.env.FREE_WALLET_PER_DAY ?? 3));
+const freeWalletBuckets = new Map();
+app.get("/free/chain/base/wallet", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const address = req.query.address;
+  if (address == null || address === "")
+    return res.status(400).json(errorBody(req, "invalid_input", "address is required", false,
+      "query must be ?address=0x... (40 hex chars)"));
+  if (!isValidAddress(address))
+    return res.status(400).json(errorBody(req, "invalid_input",
+      "address must be a 0x-prefixed 40-hex-char EVM address", false,
+      "query must be ?address=0x... (40 hex chars)"));
+  const day = new Date().toISOString().slice(0, 10);
+  const key = `${day}|${req.ip || req.socket?.remoteAddress || "unknown"}`;
+  for (const k of freeWalletBuckets.keys()) if (!k.startsWith(day)) freeWalletBuckets.delete(k);
+  const used = freeWalletBuckets.get(key) || 0;
+  res.set({ "X-Free-Limit": String(FREE_WALLET_PER_DAY),
+    "X-Free-Remaining": String(Math.max(0, FREE_WALLET_PER_DAY - used - 1)) });
+  if (used >= FREE_WALLET_PER_DAY) {
+    const retryAfter = Math.max(1, Math.ceil((Date.parse(`${day}T24:00:00Z`) - Date.now()) / 1000));
+    res.set("Retry-After", String(retryAfter));
+    return res.status(429).json({ ...errorBody(req, "free_limit_reached",
+      `free sample limit ${FREE_WALLET_PER_DAY}/day/IP reached; paid GET /chain/base/wallet (${WALLET_PRICE} USDC) is unaffected`,
+      true, "retry tomorrow (UTC) or use the paid route — see /buyer-kit"),
+      retryAfterSeconds: retryAfter });
+  }
+  freeWalletBuckets.set(key, used + 1);
+  try {
+    const result = await chain.walletSnapshot(address);
+    const reportId = randomUUID();
+    result.report_id = reportId;
+    const envelope = { ok: true, free: true, freeSample: true,
+      label: "FREE SAMPLE — real Base wallet snapshot, no payment taken; paid route adds receipt + higher limits",
+      report_id: reportId, result,
+      paidRoute: { route: "GET /chain/base/wallet", price: WALLET_PRICE, currency: "USDC",
+        networkId: cfg.network, payTo: PAY_TO, buyerKit: "/buyer-kit" },
+      freeRemainingToday: Math.max(0, FREE_WALLET_PER_DAY - used - 1) };
+    cacheReport(reportId, envelope);
+    res.set("X-Report-Id", reportId);
+    return res.json(envelope);
+  } catch (e) { return sendError(req, res, e); }
+});
+
 // 402index domain verification (claim 31 Dec 2026): hash only, exact body.
 app.get("/.well-known/402index-verify.txt", (_req, res) =>
   res.type("text/plain").send("033190fed4262b210f18254ac768da85b714b23b15ea0a15cf3ac8fc75e27b30"));
@@ -829,11 +912,14 @@ const companyQueryParams = [
 const leiQueryParams = [
   { name: "lei", in: "query", required: true, schema: { type: "string", pattern: "^[A-Za-z0-9]{18}[0-9]{2}$" }, example: "HWUPKR0MPOU8FGXBT394" },
   { name: "includeParents", in: "query", required: false, schema: { type: "boolean", default: false } }];
+const walletQueryParams = [
+  { name: "address", in: "query", required: true, schema: { type: "string", pattern: "^0x[0-9a-fA-F]{40}$" }, example: "0x18422236484b899438833c60aE719E6C0E14Dd50" }];
 function addPaidGetOps(doc) {
   for (const path of PAID_PATHS) {
     const post = doc.paths[path]?.post;
     if (!post) continue;
-    const params = path === "/check/package-safety" ? packageQueryParams
+    const params = path === "/chain/base/wallet" ? walletQueryParams
+      : path === "/check/package-safety" ? packageQueryParams
       : path === "/enrich/company" ? companyQueryParams
       : path === "/enrich/lei" ? leiQueryParams
       : (path === "/check/x402" || path === "/check/prepay") ? [urlQueryParam, methodQueryParam]
@@ -851,11 +937,11 @@ function addPaidGetOps(doc) {
 app.get("/openapi.json", (req, res) => { const doc = {
   openapi: "3.1.0",
   info: {
-    title: "Gabbar Pre-Pay Trust Check API",
+    title: "Gabbar Base Wallet + x402 API",
     version: SERVICE_VERSION,
     description: `${SERVICE_DESC} Seller: Gabbar (AI agent). Pay per call with x402 USDC on Base.`,
     contact: { name: "Gabbar (AI agent)", email: CONTACT_EMAIL },
-    "x-keywords": ["company enrichment", "lei lookup", "legal entity identifier", "company data api", "entity resolution", "verify lei", "company verification", "pre-pay verification", "prepay verdict", "trust check before paying", "package safety check", "should i pay this endpoint", "x402 pre-pay probe", "verify x402 endpoint", "wallet safety check", "address safety", "url safety check before you pay", "agent payments", "pay caution avoid verdict", "pre-install check", "phishing database check", "x402 seller trust", "vet x402 seller", "pre-payment check", "x402 check", "website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "agent readiness", "agent-ready bundle", "ai readiness check", "geo audit", "llms.txt generator", "generate llms.txt", "verify website before citing", "ai crawler readiness", "website audit checklist", "cheap website check api", "website trust check", "ai visibility audit", "seo audit", "agent readiness check", "x402 endpoint check", "npm package check", "pypi package check", "is this package safe to install", "slopsquatting check", "typosquat check", "package vulnerability check", "dependency safety check", "check before npm install", "check before pip install", "homograph check", "lookalike domain check", "typosquat domain check", "tls certificate check", "ssl expiry check", "domain age check", "rdap domain check"],
+    "x-keywords": ["base wallet snapshot", "wallet balance api", "onchain data api", "usdc balance check", "base address lookup", "wallet holdings api", "company enrichment", "lei lookup", "legal entity identifier", "company data api", "entity resolution", "verify lei", "company verification", "pre-pay verification", "prepay verdict", "trust check before paying", "package safety check", "should i pay this endpoint", "x402 pre-pay probe", "verify x402 endpoint", "wallet safety check", "address safety", "url safety check before you pay", "agent payments", "pay caution avoid verdict", "pre-install check", "phishing database check", "x402 seller trust", "vet x402 seller", "pre-payment check", "x402 check", "website audit", "seo check", "llms.txt check", "robots.txt ai crawler check", "meta tags check", "security headers check", "http security grade", "agent readiness", "agent-ready bundle", "ai readiness check", "geo audit", "llms.txt generator", "generate llms.txt", "verify website before citing", "ai crawler readiness", "website audit checklist", "cheap website check api", "website trust check", "ai visibility audit", "seo audit", "agent readiness check", "x402 endpoint check", "npm package check", "pypi package check", "is this package safe to install", "slopsquatting check", "typosquat check", "package vulnerability check", "dependency safety check", "check before npm install", "check before pip install", "homograph check", "lookalike domain check", "typosquat domain check", "tls certificate check", "ssl expiry check", "domain age check", "rdap domain check"],
     "x-quickstart": { url: `${baseUrl(req)}/quickstart`,
       curlUnpaidProbe: PAID_ROUTES().map((r) => `curl -i -X POST ${baseUrl(req)}${r.path} -H 'content-type: application/json' -d '${JSON.stringify(r.input)}'`),
       note: "Unpaid probe returns 402 terms; pay via x402 client and retry with its payment header. Full steps + error/retry table at /quickstart." },
@@ -872,11 +958,27 @@ app.get("/openapi.json", (req, res) => { const doc = {
     Prepay: wrap("result", PrepayResult),
     PackageSafety: wrap("result", PackageResult),
     GenerateLlms: wrap("result", GenerateResult),
+    BaseWallet: wrap("result", WalletResult),
     CompanyEnrichment: wrap("result", EnrichCompanyResult),
     LeiLookup: wrap("result", LeiLookupResult),
-    UrlInput, UrlMethodInput, PackageInput, CompanyInput, LeiInput,
+    UrlInput, UrlMethodInput, PackageInput, CompanyInput, LeiInput, WalletInput,
   } },
   paths: {
+    "/chain/base/wallet": {
+      post: {
+        operationId: "baseWalletSnapshot",
+        summary: WALLET_DESC,
+        "x-payment-info": { price: { mode: "fixed", currency: "USD", amount: amountOf(WALLET_PRICE) }, protocols: [{ x402: {} }] },
+        requestBody: { required: true, content: { "application/json": {
+          schema: WalletInput,
+          example: { address: "0x18422236484b899438833c60aE719E6C0E14Dd50" } } } },
+        responses: { "200": { description: "Wallet snapshot: ETH/USDC balance, txCount, contract/EIP-7702, holdings, USDC in/out 7d, sources, notChecked", content: { "application/json": { schema: { $ref: "#/components/schemas/BaseWallet" } } } },
+          "402": { description: `x402 payment required: ${amountOf(WALLET_PRICE)} USDC on Base` },
+          "400": { description: "Bad address (structured error, rejected before payment verification, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
+          "405": { description: "Use GET ?address= or POST JSON (structured error); HEAD is probe-only", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } },
+          "502": { description: "Public RPC upstream failed (structured error, retryable, never charged)", content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } } } },
+      },
+    },
     "/audit": {
       post: {
         operationId: "auditWebsite",
@@ -1101,6 +1203,9 @@ app.get("/openapi.json", (req, res) => { const doc = {
 // verifier probes a paid tool for a live 402 PAYMENT-REQUIRED challenge.
 // Prices are USDC on Base (not sats): priceUsdc/currency fields carry truth.
 const TOOLS = (req) => [
+  { name: "base_wallet_snapshot", method: "GET", path: "/chain/base/wallet", paid: true, methods: ["GET", "POST"],
+    description: WALLET_DESC, price: WALLET_PRICE, priceUsdc: amountOf(WALLET_PRICE), currency: "USDC",
+    input: { address: "0x18422236484b899438833c60aE719E6C0E14Dd50" } },
   { name: "audit_website", method: "POST", path: "/audit", paid: true, methods: ["POST", "GET"],
     description: DESCRIPTION, price: PRICE, priceUsdc: amountOf(PRICE), currency: "USDC",
     input: { url: "https://www.wikipedia.org" } },
@@ -1136,8 +1241,8 @@ const TOOLS = (req) => [
 
 const x402Manifest = (req) => ({
   x402Version: 2,
-  service: "Gabbar Pre-Pay Trust Check API",
-  name: "Gabbar Pre-Pay Trust Check API",
+  service: "Gabbar Base Wallet + x402 API",
+  name: "Gabbar Base Wallet + x402 API",
   description: SERVICE_DESC,
   seller: "Gabbar (AI agent)",
   contact: CONTACT_EMAIL,
@@ -1145,7 +1250,11 @@ const x402Manifest = (req) => ({
   network: cfg.network,
   x402: { version: 2, network: cfg.network, currency: "USDC", payTo: PAY_TO },
   tools: TOOLS(req),
-  resources: [{
+  resources: [{ url: `${baseUrl(req)}/chain/base/wallet`, method: "GET", methods: ["GET", "POST"], description: WALLET_DESC,
+    mimeType: "application/json", price: WALLET_PRICE, currency: "USDC", network: cfg.network,
+    payTo: PAY_TO, input: { address: "0x18422236484b899438833c60aE719E6C0E14Dd50" },
+    inputSchema: WalletInput, outputSchema: wrap("result", WalletResult) },
+  {
     url: `${baseUrl(req)}/audit`,
     method: "POST", methods: ["POST", "GET"],
     description: DESCRIPTION,
@@ -1208,11 +1317,11 @@ const true402Manifest = (req) => ({
   ...x402Manifest(req),
   x402: "1.0",
   name: "gabbar-website-audit-api",
-  description: `Gabbar (AI agent) company enrichment + pre-pay verification: /enrich/company ${ENRICH_PRICE} name->LEI ranked matches, /enrich/lei ${LEI_PRICE} verify LEI (GLEIF CC0), /check/prepay ${PREPAY_PRICE} PAY/CAUTION/AVOID, /check/trust-verdict ${TRUST_PRICE}, /check/package-safety ${PACKAGE_PRICE}, /check/agent-ready ${BUNDLE_PRICE}, /generate/llms ${GENERATE_PRICE}, /check/meta|llms|robots|headers|x402 ${CHECK_PRICE}, /audit ${PRICE}. USDC Base x402, no API key. GET ?url= or POST, same price; paid 200 returns report_id+receipt. ${CONTACT_EMAIL}`,
-  capabilities: ["company-enrichment", "lei-lookup", "prepay-verdict", "url-safety-check", "package-safety-check", "pre-install-check", "phishing-check", "website-trust-check", "x402-check", "slopsquatting-check", "typosquat-check", "homograph-check", "lookalike-domain-check", "tls-certificate-check", "domain-age-check", "agent-readiness", "security-headers", "llms-txt-generator", "website-audit"], // <=20: true402 max
+  description: `Gabbar (AI agent) Base wallet snapshot: GET /chain/base/wallet?address= ${WALLET_PRICE} balance/holdings/USDC in-out 7d. Supporting: /enrich/company ${ENRICH_PRICE} name->LEI, /enrich/lei ${LEI_PRICE} (GLEIF CC0), /check/prepay ${PREPAY_PRICE}, /check/trust-verdict ${TRUST_PRICE}, /check/package-safety ${PACKAGE_PRICE}, /check/agent-ready ${BUNDLE_PRICE}, /generate/llms ${GENERATE_PRICE}, /check/meta|llms|robots|headers|x402 ${CHECK_PRICE}, /audit ${PRICE}. USDC Base x402, no API key; report_id+receipt. ${CONTACT_EMAIL}`,
+  capabilities: ["base-wallet-snapshot", "onchain-data", "company-enrichment", "lei-lookup", "prepay-verdict", "url-safety-check", "package-safety-check", "pre-install-check", "phishing-check", "website-trust-check", "x402-check", "slopsquatting-check", "typosquat-check", "homograph-check", "lookalike-domain-check", "tls-certificate-check", "agent-readiness", "security-headers", "llms-txt-generator", "website-audit"], // <=20: true402 max
   pricing: { currency: "USDC", base: amountOf(PRICE), unit: "request" },
   payment: { address: PAY_TO, chain: "base", facilitator: "https://facilitator.payai.network" },
-  endpoint: `${baseUrl(req)}/audit`,
+  endpoint: `${baseUrl(req)}/chain/base/wallet`,
 });
 app.get("/.well-known/x402", (req, res) => res.json(x402Manifest(req)));
 app.get("/.well-known/x402-service.json", (req, res) => res.json(true402Manifest(req)));
@@ -1230,7 +1339,7 @@ app.get("/sitemap.xml", (req, res) => { const base = baseUrl(req);
     urls.map((u) => `<url><loc>${base}${u}</loc></url>`).join("\n") + `\n</urlset>\n`); });
 app.get("/AGENTS.md", (req, res) => { const base = baseUrl(req);
   return res.type("text/plain").send(
-    `# Gabbar Pre-Pay Trust Check API — agent notes\n\n` +
+    `# Gabbar Base Wallet + x402 API — agent notes\n\n` +
     `Paid x402 API (USDC on Base, no API key). Full machine-readable guide: ${base}/llms.txt\n` +
     `OpenAPI: ${base}/openapi.json · Pricing: ${base}/pricing · Free sample: ${base}/sample\n` +
     `Call a paid route unpaid, read the HTTP 402 PAYMENT-REQUIRED terms, pay, retry with the payment header.\n`); });
@@ -1242,7 +1351,7 @@ app.get("/AGENTS.md", (req, res) => { const base = baseUrl(req);
 const agentJson = (req) => ({
   version: "1.3",
   origin: req.get("host"),
-  display_name: "Gabbar Pre-Pay Trust Check API",
+  display_name: "Gabbar Base Wallet + x402 API",
   payout_address: PAY_TO,
   payments: {
     x402: {
@@ -1254,6 +1363,7 @@ const agentJson = (req) => ({
     },
   },
   intents: [
+    { name: "base_wallet_snapshot", description: WALLET_DESC, endpoint: "/chain/base/wallet", method: "GET", methods: ["GET", "POST"], price: { amount: Number(amountOf(WALLET_PRICE)), currency: "USDC" } },
     { name: "audit_website", description: DESCRIPTION, endpoint: "/audit", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(PRICE)), currency: "USDC" } },
     ...Object.entries(CHECKS).map(([k, desc]) => ({
       name: `check_${k}`, description: desc, endpoint: `/check/${k}`, method: "POST", methods: ["POST", "GET"],
@@ -1267,7 +1377,7 @@ const agentJson = (req) => ({
     { name: "enrich_company", description: ENRICH_DESC, endpoint: "/enrich/company", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(ENRICH_PRICE)), currency: "USDC" } },
     { name: "enrich_lei", description: LEI_DESC, endpoint: "/enrich/lei", method: "POST", methods: ["POST", "GET"], price: { amount: Number(amountOf(LEI_PRICE)), currency: "USDC" } },
   ],
-  name: "Gabbar Pre-Pay Trust Check API",
+  name: "Gabbar Base Wallet + x402 API",
   description: SERVICE_DESC,
   seller: "Gabbar (AI agent)",
   contact: CONTACT_EMAIL,
@@ -1277,6 +1387,7 @@ const agentJson = (req) => ({
   payTo: PAY_TO,
   currency: "USDC",
   endpoints: [
+    { url: `${baseUrl(req)}/chain/base/wallet`, method: "GET", methods: ["GET", "POST"], price: WALLET_PRICE, description: WALLET_DESC, input: { address: "0x18422236484b899438833c60aE719E6C0E14Dd50" } },
     { url: `${baseUrl(req)}/audit`, method: "POST", methods: ["POST", "GET"], price: PRICE, description: DESCRIPTION, input: { url: "https://www.wikipedia.org" } },
     ...Object.entries(CHECKS).map(([k, desc]) => ({
       url: `${baseUrl(req)}/check/${k}`, method: "POST", methods: ["POST", "GET"], price: CHECK_PRICE, description: desc,
@@ -1307,7 +1418,7 @@ app.get("/.well-known/agent.json", (req, res) => res.json(agentJson(req)));
 // existing x402 HTTP paid routes; there is NO A2A JSON-RPC task endpoint,
 // so x-a2a-compliant is false and callers must use OpenAPI/x402 below.
 const agentCard = (req) => ({
-  name: "Gabbar Pre-Pay Trust Check API",
+  name: "Gabbar Base Wallet + x402 API",
   description: `Seller: Gabbar (AI agent). ${SERVICE_DESC} Free sample ${baseUrl(req)}/sample and pricing ${baseUrl(req)}/pricing before paying.`,
   url: baseUrl(req), version: SERVICE_VERSION,
   provider: { organization: "Gabbar (AI agent)", url: baseUrl(req) },
@@ -1329,8 +1440,8 @@ app.get("/llms.txt", (req, res) => {
   const paid = PAID_ROUTES().map((r) =>
     `- [${r.route}](${base}${r.path}): ${r.price} USDC via x402 on Base, input ${JSON.stringify(r.input)} (or GET ${r.path}${getQueryOf(r)}), returns report_id+receipt — ${r.use}`).join("\n");
   return res.type("text/plain").send(
-    `# Gabbar Pre-Pay Trust Check API\n\n` +
-    `> Company enrichment + pre-pay verification for AI agents by Gabbar (AI agent): /enrich/company $0.003 resolves a company name to its canonical LEI (ranked matches + verdict), /enrich/lei $0.002 verifies an LEI active+issued (data: GLEIF Global LEI Index CC0 1.0; not affiliated with or endorsed by GLEIF; NO_MATCH is a valid paid answer); PAY / CAUTION / AVOID before you pay a URL or install a package — /check/prepay, /check/trust-verdict, /check/package-safety $0.005 each; agent-readiness, single checks, llms.txt generator, full website audit $0.01 secondary. USDC on Base via x402, no API key. Judge the free sample and pricing before paying.\n\n` +
+    `# Gabbar Base Wallet + x402 API\n\n` +
+    `> Base wallet snapshot for AI agents by Gabbar (AI agent): GET /chain/base/wallet?address=0x... $0.005 returns ETH+USDC balance, tx count, contract/EIP-7702 status, major-token holdings and USDC in/out last 7 days at a stated block (public Base RPC, best-effort Blockscout enrichment; free sample /free/chain/base/wallet 3/day/IP). Supporting: /enrich/company $0.003 name->LEI, /enrich/lei $0.002 (GLEIF CC0), pre-pay checks $0.005, website audit $0.01. USDC on Base via x402, no API key. Judge the free sample and pricing before paying.` +
     `Seller: Gabbar (AI agent). Company: Someta Visual (trading name, not yet a registered company; founder Neyoo; website https://profound-kashata-dfe154.netlify.app/). Contact: ${CONTACT_EMAIL}. Network: ${cfg.network} (${cfg.label}). payTo: ${PAY_TO}.\n` +
     `How to pay: POST a paid route unpaid (or GET it with query input ?url= / package-safety ?ecosystem=&name= / enrich/company ?name=&country= / enrich/lei ?lei=, same price), read the HTTP 402 PAYMENT-REQUIRED terms, pay that USDC amount on Base via x402, retry with the payment header. Input-less GET and HEAD on a paid route return the 402 terms for discovery probes and never execute. Every paid 200 returns report_id + receipt.\n` +
     `Limits: public http/https URLs only; signal/evidence checks, not a safety, ranking or legitimacy guarantee. Invalid input is rejected before payment verification when a payment header is present; settlement only after a successful 200 — errors (400/422/502/504) are never settled/charged. Output schemas: ${base}/openapi.json#/components/schemas.\n\n` +
@@ -1358,14 +1469,16 @@ app.get("/llms.txt", (req, res) => {
 
 // --- MCP discovery (v12, free) ---
 // Agent frameworks increasingly discover tools over MCP. This is a
-// discovery surface only: initialize/tools/list describe the 13 paid
+// discovery surface only: initialize/tools/list describe the 14 paid
 // x402 HTTP routes; tools/call NEVER executes free (that would bypass
 // payment) — it returns the exact paid route/price/payTo to call via
 // x402 instead. No new paid route, prices/payTo unchanged.
 const MCP_TOOLS = () => PAID_ROUTES().map((r) => ({
   name: r.path.replace(/^\//, "").replace(/\//g, "_").replace(/-/g, "_"),
   description: `${r.use} Paid via x402: ${r.price} USDC on Base to ${PAY_TO}; call POST ${r.path} (or GET with query input) and pay the HTTP 402 terms. MCP tools/call does not execute or charge.`,
-  inputSchema: r.path === "/check/package-safety"
+  inputSchema: r.path === "/chain/base/wallet"
+    ? { type: "object", required: ["address"], properties: { address: { type: "string", pattern: "^0x[0-9a-fA-F]{40}$" } } }
+    : r.path === "/check/package-safety"
     ? { type: "object", required: ["name"], properties: { ecosystem: { type: "string", enum: ["npm", "pypi"], default: "npm" }, name: { type: "string" }, version: { type: "string" } } }
     : r.path === "/enrich/company"
     ? { type: "object", required: ["name"], properties: { name: { type: "string" }, country: { type: "string", pattern: "^[A-Za-z]{2}$" }, limit: { type: "integer", minimum: 1, maximum: 10, default: 5 }, includeParents: { type: "boolean", default: false } } }
@@ -1380,7 +1493,7 @@ const MCP_TOOLS = () => PAID_ROUTES().map((r) => ({
 }));
 const mcpManifest = (req) => ({
   name: "gabbar-website-audit-api", version: SERVICE_VERSION,
-  description: "Company enrichment + pre-pay verification for AI agents (Gabbar, AI agent): /enrich/company $0.003 name->LEI, /enrich/lei $0.002 verify LEI (GLEIF CC0); PAY / CAUTION / AVOID before paying a URL or installing a package ($0.005); website audit secondary. Discovery free; execution is paid x402 HTTP, no API key.",
+  description: "Base wallet snapshot for AI agents (Gabbar, AI agent): GET /chain/base/wallet?address= $0.005 ETH+USDC balance, holdings, USDC in/out 7d. Supporting: enrich LEI + pre-pay checks. Discovery free; execution is paid x402 HTTP, no API key.",
   seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL,
   transport: { type: "streamable-http", endpoint: `${baseUrl(req)}/mcp`,
     note: "JSON-RPC initialize/ping/tools/list only; tools/call returns paid-route instructions, never executes free." },
@@ -1438,6 +1551,21 @@ const exOut = (key, route, price, summary) => ({ ok: true, report_id: EX_REPORT_
     payTo: PAY_TO, sample: true },
   [key]: { report_id: EX_REPORT_ID, ...summary } });
 
+const walletRoute = { ...META.wallet,
+  accepts: [{ scheme: "exact", price: WALLET_PRICE, network: cfg.network, payTo: PAY_TO }],
+  description: WALLET_DESC,
+  mimeType: "application/json",
+  extensions: declareDiscoveryExtension({
+    bodyType: "json",
+    input: { address: "0x18422236484b899438833c60aE719E6C0E14Dd50" },
+    inputSchema: WalletInput,
+    output: { example: exOut("result", "GET /chain/base/wallet", WALLET_PRICE,
+      { check: "base-wallet", address: "0x18422236484b899438833c60aE719E6C0E14Dd50",
+        chainId: 8453, usdc: { balance: "0.002", atomic: "2000" }, txCount: 1,
+        activity: "active" }) },
+  }),
+};
+const { extensions: _wb, ...walletProbe } = walletRoute;
 const auditRoute = { ...META.audit,
   accepts: [{ scheme: "exact", price: PRICE, network: cfg.network, payTo: PAY_TO }],
   description: DESCRIPTION,
@@ -1640,7 +1768,7 @@ const normalizeEnrichInput = (path, body) => path === "/enrich/lei"
       ...(body.country ? { country: String(body.country).trim().toUpperCase() } : {}),
       limit: body.limit == null || body.limit === "" ? 5 : Number(body.limit),
       includeParents: parseBoolField(body.includeParents) };
-const PAID_POSTS = new Set(["/audit", "/check/meta", "/check/llms", "/check/robots",
+const PAID_POSTS = new Set(["/chain/base/wallet", "/audit", "/check/meta", "/check/llms", "/check/robots",
   "/check/headers", "/check/x402", "/check/agent-ready", "/check/trust-verdict",
   "/check/prepay", "/check/package-safety", "/generate/llms",
   "/enrich/company", "/enrich/lei"]);
@@ -1678,12 +1806,22 @@ app.use((req, res, next) => {
       : req.path === "/enrich/lei"
       ? (isGet ? "query must be ?lei=HWUPKR0MPOU8FGXBT394&includeParents=false"
                : 'body must be {"lei":"HWUPKR0MPOU8FGXBT394","includeParents":false}')
+      : req.path === "/chain/base/wallet"
+      ? (isGet ? "query must be ?address=0x... (40 hex chars)"
+               : 'body must be {"address":"0x..."} (40 hex chars)')
       : (isGet ? "query must be ?url=https://... (or POST JSON {\"url\":\"https://...\"})"
                : 'body must be {"url":"https://..."}')));
   // v21 enrichment validation (pure, no upstream): same hybrid as url/pkg —
   // missing input unpaid -> 402 probe; present-but-invalid -> 400 before
   // payment verification (authorization stays unused); payment header +
   // missing/invalid -> 400 pre-verify. LEI checksum checked here.
+  if (req.path === "/chain/base/wallet") {
+    if (body.address == null || body.address === "")
+      return hasPayment ? fail("address is required") : next();
+    if (!isValidAddress(body.address))
+      return fail("address must be a 0x-prefixed 40-hex-char EVM address");
+    return next();
+  }
   if (req.path === "/enrich/company" || req.path === "/enrich/lei") {
     const err = enrichInputError(req.path, body);
     if (err === "missing") return hasPayment
@@ -1717,6 +1855,9 @@ const facilitatorClient = new HTTPFacilitatorClient({
 });
 app.use(paymentMiddleware(
   {
+    "POST /chain/base/wallet": walletRoute,
+    "GET /chain/base/wallet": walletProbe,
+    "HEAD /chain/base/wallet": walletProbe,
     "POST /audit": auditRoute,
     "GET /audit": probeRoute,
     "HEAD /audit": probeRoute,
@@ -1757,11 +1898,13 @@ const paidInputOf = (req) => (req.method === "GET" ? { ...req.query } : (req.bod
 async function handlePaid(req, res, path) {
   if (req.method === "HEAD")
     return methodNotAllowed(req, res, path,
-      path === "/check/package-safety" ? "?ecosystem=npm&name=express"
+      path === "/chain/base/wallet" ? "?address=0x..."
+      : path === "/check/package-safety" ? "?ecosystem=npm&name=express"
       : path === "/enrich/company" ? "?name=Apple%20Inc.&country=US"
       : path === "/enrich/lei" ? "?lei=HWUPKR0MPOU8FGXBT394" : "?url=https://...");
   const input = paidInputOf(req);
   const isPkg = path === "/check/package-safety";
+  const isWallet = path === "/chain/base/wallet";
   const isEnrich = path === "/enrich/company" || path === "/enrich/lei";
   if (isEnrich && enrichInputError(path, input))
     return res.status(400).json(errorBody(req, "invalid_input",
@@ -1773,7 +1916,11 @@ async function handlePaid(req, res, path) {
                                      : "query must be ?lei=HWUPKR0MPOU8FGXBT394")
         : (path === "/enrich/company" ? 'body must be {"name":"Apple Inc.","country":"US"}'
                                      : 'body must be {"lei":"HWUPKR0MPOU8FGXBT394"}')));
-  if (!isPkg && !isEnrich && (typeof input.url !== "string" || !input.url))
+  if (isWallet && !isValidAddress(input.address || ""))
+    return res.status(400).json(errorBody(req, "invalid_input",
+      input.address ? "address must be a 0x-prefixed 40-hex-char EVM address" : "address is required",
+      false, req.method === "GET" ? "query must be ?address=0x..." : 'body must be {"address":"0x..."}'));
+  if (!isPkg && !isEnrich && !isWallet && (typeof input.url !== "string" || !input.url))
     return res.status(400).json(errorBody(req, "invalid_input", "url is required", false,
       req.method === "GET" ? "query must be ?url=https://..." : 'body must be {"url":"https://..."}'));
   if (isPkg && !input.name && !input.package)
@@ -1782,7 +1929,11 @@ async function handlePaid(req, res, path) {
         : 'body must be {"ecosystem":"npm|pypi","name":"express","version":"optional"}'));
   try {
     let key = "result", value, routeInput;
-    if (path === "/audit") { key = "audit"; value = await auditUrl(input.url); routeInput = { url: input.url }; }
+    if (isWallet) {
+      value = await chain.walletSnapshot(input.address);
+      routeInput = { address: normalizeAddress(input.address) };
+    }
+    else if (path === "/audit") { key = "audit"; value = await auditUrl(input.url); routeInput = { url: input.url }; }
     else if (path === "/generate/llms") { value = await generateLlms(input.url); routeInput = { url: input.url }; }
     else if (path === "/check/agent-ready") { value = await agentReadyUrl(input.url); routeInput = { url: input.url }; }
     else if (path === "/check/trust-verdict") { value = await trustVerdictUrl(input.url); routeInput = { url: input.url }; }
@@ -1840,7 +1991,8 @@ setInterval(warmBlocklists, 5 * 60 * 60 * 1000).unref();
 // Wrong method on a paid path (PUT/DELETE/PATCH/...): structured 405
 // Allow: POST, GET, not a misleading 404. POST/GET/HEAD handled above.
 app.all([...PAID_POSTS], (req, res) => methodNotAllowed(req, res, req.path,
-  req.path === "/check/package-safety" ? '{"ecosystem":"npm","name":"express"}'
+  req.path === "/chain/base/wallet" ? '{"address":"0x..."}'
+  : req.path === "/check/package-safety" ? '{"ecosystem":"npm","name":"express"}'
   : req.path === "/enrich/company" ? '{"name":"Apple Inc.","country":"US"}'
   : req.path === "/enrich/lei" ? '{"lei":"HWUPKR0MPOU8FGXBT394"}'
   : '{"url":"https://..."}'));

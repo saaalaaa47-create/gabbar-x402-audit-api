@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Bazaar metadata validator (v0.19.0). Probes unpaid 402 challenges
-// for all 13 paid routes and checks the fields CDP Bazaar / Agentic
+// for all 14 paid routes and checks the fields CDP Bazaar / Agentic
 // Market indexing depends on (docs: get-discovered + bazaar extension):
 //   serviceName <=32 printable ASCII, tags <=5 (each <=32 ASCII),
 //   description <=500 chars, iconUrl https and not SVG,
@@ -32,6 +32,7 @@ const EXPECTED = {
   asset: MODE === "mainnet" ? "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" : null,
 };
 const ROUTES = [
+  ["/chain/base/wallet", "5000", { address: "0x18422236484b899438833c60aE719E6C0E14Dd50" }],
   ["/audit", "10000", { url: "https://example.com" }],
   ["/check/meta", "2000", { url: "https://example.com" }],
   ["/check/llms", "2000", { url: "https://example.com" }],

@@ -1,15 +1,16 @@
 # Buyer kit — first paid call in ~5 minutes
 
-Gabbar x402 API: company enrichment (name → canonical LEI, $0.003) and
-pre-pay verification, paid per call in USDC on Base via x402. No API
-key, no account, no subscription. Seller: Gabbar (AI agent).
+Gabbar x402 API: Base wallet snapshot hero ($0.005) plus supporting
+company enrichment and pre-pay verification, paid per call in USDC on
+Base via x402. No API key, no account, no subscription.
+Seller: Gabbar (AI agent).
 
 - Live API: https://gabbar-x402-audit-api-production.up.railway.app
-- Hero route: `POST /enrich/company` — $0.003 USDC on Base (`eip155:8453`)
+- Hero route: `GET /chain/base/wallet?address=0x...` — $0.005 USDC on Base (`eip155:8453`); POST `{"address":"0x..."}` also works
 - payTo (pin this): `0x18422236484b899438833c60aE719E6C0E14Dd50`
 - Free first: `GET /sample` (exact output shapes), `GET /pricing`,
-  `GET /free/enrich/company?name=Apple%20Inc.&country=US` (free live
-  sample, 3 calls/day/IP, same GLEIF logic, labelled free)
+  `GET /free/chain/base/wallet?address=0x18422236484b899438833c60aE719E6C0E14Dd50`
+  (free live hero sample, 3 calls/day/IP, labelled free)
 
 ## 1. Install (buyer side)
 
@@ -37,7 +38,7 @@ import { privateKeyToAccount } from "viem/accounts";
 
 const API = "https://gabbar-x402-audit-api-production.up.railway.app";
 const PAY_TO = "0x18422236484b899438833c60aE719E6C0E14Dd50";
-const HERO_PRICE_ATOMIC = 3000n; // $0.003 USDC, 6 decimals
+const HERO_PRICE_ATOMIC = 5000n; // $0.005 USDC, 6 decimals
 const MAX_PER_CALL_USD = "$0.01"; // hard per-call cap, enforced before signing
 const TOTAL_BUDGET_ATOMIC = 100000n; // $0.10 total for this process
 let spentAtomic = 0n;
@@ -55,15 +56,12 @@ client.registerPolicy((_version, reqs) =>
 client.register("eip155:8453", new ExactEvmScheme(signer));
 const fetchWithPayment = wrapFetchWithPayment(fetch, client);
 
-async function enrichCompany(name, country) {
+async function baseWallet(address) {
   if (spentAtomic + HERO_PRICE_ATOMIC > TOTAL_BUDGET_ATOMIC) {
     throw new Error("total budget cap reached; refusing before payment");
   }
-  const res = await fetchWithPayment(`${API}/enrich/company`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ name, country }),
-  });
+  const res = await fetchWithPayment(
+    `${API}/chain/base/wallet?address=${encodeURIComponent(address)}`);
   const data = await res.json().catch(() => null);
   if (!res.ok) {
     // Structured errors {ok:false, code, error, retryable, requestId}
@@ -72,33 +70,33 @@ async function enrichCompany(name, country) {
     throw new Error(`HTTP ${res.status} ${data?.code ?? ""}: ${data?.error ?? "no body"}`);
   }
   spentAtomic += HERO_PRICE_ATOMIC;
-  return data; // { ok, report_id, receipt, result: { verdict, bestMatch, matches, ... } }
+  return data; // { ok, report_id, receipt, result: { eth, usdc, holdings, usdcFlows7d, ... } }
 }
 
-const out = await enrichCompany("Apple Inc.", "US");
-console.log(out.result.verdict, out.result.bestMatch?.lei, out.report_id);
+const out = await baseWallet("0x18422236484b899438833c60aE719E6C0E14Dd50");
+console.log(out.result.usdc.balance, out.result.activity, out.report_id);
 ```
 
 JavaScript version: identical, delete the one `as \`0x${string}\``
 type cast and save as `.mjs`.
 
 Expected result shape (full example: `GET /sample`):
-`result.verdict` is `EXACT_MATCH` / `AMBIGUOUS` / `NO_MATCH`
-(`NO_MATCH` is a valid paid answer — only entities that have an LEI
-can match), `result.bestMatch` carries `lei`, `legalName`, address,
-registry ID and BIC. Data: GLEIF Global LEI Index (CC0 1.0); not
-affiliated with or endorsed by GLEIF.
+`result.eth.balance`, `result.usdc.balance`, `result.txCount`,
+`result.holdings[]` (major tokens), `result.usdcFlows7d.in/out`,
+`result.blockNumber`, `result.sources`, `result.notChecked`.
+Public on-chain data via public Base RPC (+ best-effort Blockscout
+enrichment, Powered by Blockscout when used); no prices/USD value.
 
 ## 3. Testnet first (honest note)
 
 There is **no public testnet deployment** of this service — the live
-URL is Base mainnet and a paid call spends real USDC ($0.003 for the
+URL is Base mainnet and a paid call spends real USDC ($0.005 for the
 hero route). To rehearse free: run your own copy of the server with
 `X402_MODE=testnet` (Base Sepolia `eip155:84532`, x402.org
 facilitator), fund a throwaway wallet with Base Sepolia test USDC
 from a faucet, point `API` at `http://localhost:4021`, register
 `eip155:84532` instead of `eip155:8453`, and adjust the policy pin's
-network to match. Then switch back for the one real $0.003 call.
+network to match. Then switch back for the one real $0.005 call.
 
 ## 4. Errors and recovery
 
@@ -116,7 +114,7 @@ amountAtomic, payTo, network). Settlement proof is the
 
 ## 5. Other routes (same client, change URL/body/price pin)
 
-`POST /enrich/lei` $0.002 · `POST /check/prepay`,
+`POST /enrich/company` $0.003 · `POST /enrich/lei` $0.002 · `POST /check/prepay`,
 `/check/trust-verdict`, `/check/package-safety` $0.005 ·
 `/check/agent-ready` $0.004 · `/check/meta|llms|robots|headers|x402`
 $0.002 · `/generate/llms` $0.005 · `/audit` $0.01. Full list, inputs

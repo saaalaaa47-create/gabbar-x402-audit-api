@@ -6,6 +6,19 @@ has historically lagged; service version is authoritative).
 Dates are IST unless noted. Test counts are as recorded at each
 version — re-run `npm test` for the current count.
 
+## [0.20.0] — Class 4 build, 2027-01-01 (staged, not deployed)
+- Hero `GET /chain/base/wallet?address=` $0.005 (POST canonical):
+  Base wallet snapshot — ETH/USDC balance, tx count, contract/
+  EIP-7702, major-token holdings, USDC in/out 7d. Public Base RPC
+  primary; Blockscout best-effort enrichment only (Powered by
+  Blockscout when used; keyless may be unavailable -> RPC-only,
+  labelled). No prices. Invalid address 400 before settlement.
+- Free hero sample `GET /free/chain/base/wallet` (3/day/IP).
+- Enrich/trust demoted to supporting in copy/metadata; service
+  renamed Gabbar Base Wallet + x402 API. Old routes/prices/payTo
+  unchanged. 14 paid routes. Tests: 146 pass; metadata validator
+  14/14. Buyer kit hero snippet updated to wallet call.
+
 ## [Unreleased]
 - Open-source hygiene: MIT LICENSE, CONTRIBUTING, SECURITY policy,
   issue/PR templates, CI. No route, price, or payTo change.

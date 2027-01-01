@@ -748,7 +748,7 @@ assertSchema(GenerateResult, { generate: "llms.txt", url: "https://example.com/"
 const fixtureReceipt = { report_id: "11111111-1111-4111-8111-111111111111",
   route: "POST /check/meta", method: "POST", price: "$0.002", priceUsdc: "0.002",
   amountAtomic: "2000", currency: "USDC", network: "Base mainnet", networkId: "eip155:8453",
-  payTo: PAY_TO, serviceVersion: "0.19.0", issuedAt: "2026-12-31T00:00:00.000Z",
+  payTo: PAY_TO, serviceVersion: "0.20.0", issuedAt: "2026-12-31T00:00:00.000Z",
   requestId: "fixture", input: { url: "https://example.com" }, sample: true,
   note: "Report reference; settlement proof is the x402 payment-response header." };
 assertSchema(Receipt, fixtureReceipt, "Receipt fixture");
@@ -760,7 +760,7 @@ assert.ok(schemaErrors(wrap("result", CheckResult), { ok: true, result: meta }).
 assertSchema(ErrorBody, { ok: false, code: "invalid_input", error: "url is required",
   retryable: false, requestId: "abc", hint: 'body must be {"url":"https://..."}' }, "ErrorBody");
 assert.ok(schemaErrors(ErrorBody, { ok: false, error: "old shape" }).length > 0, "old error shape rejected by ErrorBody");
-ok("schemas: all 13-route result shapes validate vs real analyzer fixtures (incl parts-null, null terms, installScripts objects)");
+ok("schemas: all 14-route result shapes validate vs real analyzer fixtures (incl parts-null, null terms, installScripts objects)");
 // input schemas: accept documented, reject undocumented/invalid
 assertSchema(UrlInput, { url: "https://example.com" }, "UrlInput ok");
 assert.ok(schemaErrors(UrlInput, { url: "ftp://example.com" }).length > 0, "UrlInput rejects ftp");
@@ -1094,7 +1094,7 @@ async function challenge(mode, port) {
       assert.ok(raw.hdr && raw.hdr.length <= 4096, `v19 8KB-header client ${path} header fits`);
       assert.ok(raw.bytes <= 3072, `v19 8KB-header client ${path} body fits`);
     }
-    ok(`${mode}: v19 slim 402 all 13 routes body<=3072B header<=4096 (max ${maxBody}B/${maxHdr}), amounts/payTo unchanged, bazaar input+compact example kept, 8KB-header client clean on /audit+/check/agent-ready`);
+    ok(`${mode}: v19 slim 402 all 14 routes body<=3072B header<=4096 (max ${maxBody}B/${maxHdr}), amounts/payTo unchanged, bazaar input+compact example kept, 8KB-header client clean on /audit+/check/agent-ready`);
     for (const path of ["/openapi.json", "/.well-known/x402", "/.well-known/x402-service.json", "/llms.txt", "/agent.json", "/.well-known/agent.json"]) {
       const doc = await fetch(`http://localhost:${port}${path}`);
       assert.equal(doc.status, 200, `${path} expected 200 got ${doc.status}`);
@@ -1106,7 +1106,7 @@ async function challenge(mode, port) {
     for (const k of ["meta", "llms", "robots", "headers", "x402"])
       assert.equal(openapi.paths[`/check/${k}`].post["x-payment-info"].price.amount, "0.002", `openapi /check/${k} price`);
     const manifest = await (await fetch(`http://localhost:${port}/.well-known/x402`)).json();
-    assert.equal(manifest.resources.length, 13, "manifest lists audit + 5 checks + bundle + prepay + trust + package + generate + enrich company/lei");
+    assert.equal(manifest.resources.length, 14, "manifest lists audit + 5 checks + bundle + prepay + trust + package + generate + enrich company/lei");
     assert.ok(manifest.resources.some((r) => r.url.endsWith("/check/package-safety") && r.price === "$0.005"));
     assert.ok(manifest.resources.some((r) => r.url.endsWith("/check/agent-ready") && r.price === "$0.004"));
     assert.ok(manifest.resources.some((r) => r.url.endsWith("/generate/llms") && r.price === "$0.005"));
@@ -1126,15 +1126,16 @@ async function challenge(mode, port) {
     const agent = await (await fetch(`http://localhost:${port}/.well-known/agent.json`)).json();
     assert.equal(agent.version, "1.3");
     assert.equal(agent.origin, `localhost:${port}`);
-    assert.equal(agent.display_name, "Gabbar Pre-Pay Trust Check API");
+    assert.equal(agent.display_name, "Gabbar Base Wallet + x402 API");
     assert.equal(agent.payout_address.toLowerCase(), PAY_TO.toLowerCase());
     assert.equal(agent.payments.x402.networks[0].network, mode === "mainnet" ? "base" : "base-sepolia");
     assert.equal(agent.payments.x402.networks[0].asset, "USDC");
     if (mode === "mainnet") assert.equal(agent.payments.x402.networks[0].contract, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
-    assert.equal(agent.intents.length, 13, "intents: audit + 5 checks + bundle + prepay + trust + package + generate + enrich company/lei");
+    assert.equal(agent.intents.length, 14, "intents: audit + 5 checks + bundle + prepay + trust + package + generate + enrich company/lei");
     assert.deepEqual(
       agent.intents.map((i) => [i.name, i.endpoint, i.method, i.price.amount, i.price.currency]),
-      [["audit_website", "/audit", "POST", 0.01, "USDC"],
+      [["base_wallet_snapshot", "/chain/base/wallet", "GET", 0.005, "USDC"],
+       ["audit_website", "/audit", "POST", 0.01, "USDC"],
        ["check_meta", "/check/meta", "POST", 0.002, "USDC"],
        ["check_llms", "/check/llms", "POST", 0.002, "USDC"],
        ["check_robots", "/check/robots", "POST", 0.002, "USDC"],
@@ -1147,7 +1148,7 @@ async function challenge(mode, port) {
        ["generate_llms", "/generate/llms", "POST", 0.005, "USDC"],
        ["enrich_company", "/enrich/company", "POST", 0.003, "USDC"],
        ["enrich_lei", "/enrich/lei", "POST", 0.002, "USDC"]]);
-    assert.ok(agent.endpoints?.length === 13 && agent.payTo, "prior agent.json fields kept (superset)");
+    assert.ok(agent.endpoints?.length === 14 && agent.payTo, "prior agent.json fields kept (superset)");
     ok(`${mode}: agent.json Open 402 spec fields (version/origin/display_name/payout_address/payments/intents) + superset`);
     // EntangleIT x402market tools[] manifest (round 7 patch)
     for (const path of ["/x402market-manifest.json", "/.well-known/x402"]) {
@@ -1155,12 +1156,13 @@ async function challenge(mode, port) {
       assert.equal(m.baseUrl, `http://localhost:${port}`, `${path} baseUrl`);
       assert.equal(m.network, mode === "mainnet" ? "eip155:8453" : "eip155:84532", `${path} network`);
       assert.equal(m.x402.payTo.toLowerCase(), PAY_TO.toLowerCase(), `${path} x402.payTo`);
-      assert.ok(Array.isArray(m.tools) && m.tools.length === 14, `${path} tools[] 13 paid + health`);
+      assert.ok(Array.isArray(m.tools) && m.tools.length === 15, `${path} tools[] 14 paid + health`);
       for (const t of m.tools) assert.ok(t.name && t.method && t.path, `${path} tool ${t.name} has name/method/path`);
       const paid = m.tools.filter((t) => t.paid);
-      assert.equal(paid.length, 13, `${path} 13 paid tools`);
+      assert.equal(paid.length, 14, `${path} 14 paid tools`);
       assert.deepEqual(paid.map((t) => [t.name, t.method, t.path, t.priceUsdc]),
-        [["audit_website", "POST", "/audit", "0.01"],
+        [["base_wallet_snapshot", "GET", "/chain/base/wallet", "0.005"],
+         ["audit_website", "POST", "/audit", "0.01"],
          ["check_meta", "POST", "/check/meta", "0.002"],
          ["check_llms", "POST", "/check/llms", "0.002"],
          ["check_robots", "POST", "/check/robots", "0.002"],
@@ -1183,19 +1185,19 @@ async function challenge(mode, port) {
     assert.ok(t.description.length < 500 && t.description.includes("/enrich/company"), "true402 description <500, names enrich/company");
     assert.ok(t.capabilities.includes("company-enrichment") && t.capabilities.includes("lei-lookup") && t.capabilities.includes("package-safety-check") && t.capabilities.includes("llms-txt-generator") && t.capabilities.includes("security-headers") && t.capabilities.includes("x402-check") && t.capabilities.includes("homograph-check") && t.capabilities.length<=20, "true402 capabilities incl headers+x402+homograph <=20 true402 max");
     assert.ok(t.description.includes("/check/meta|llms|robots|headers|x402"), "true402 description names all checks");
-    assert.ok(t.description.includes("GET ?url= or POST, same price; paid 200 returns report_id+receipt"), "v13 true402 GET-form + receipt copy in source manifest");
+    assert.ok(t.description.includes("/chain/base/wallet") && t.description.includes("report_id+receipt"), "v13 true402 GET-form + receipt copy in source manifest");
     assert.deepEqual(t.pricing, { currency: "USDC", base: "0.01", unit: "request" });
     assert.equal(t.payment.address.toLowerCase(), PAY_TO.toLowerCase(), "true402 payment address");
     assert.equal(t.payment.chain, "base");
     assert.equal(t.payment.facilitator, "https://facilitator.payai.network");
-    assert.equal(t.endpoint, `http://localhost:${port}/audit`, "true402 endpoint");
-    assert.equal(t.resources.length, 13, "resources[] kept for other consumers");
-    assert.equal(t.tools.length, 14, "tools[] kept (Entangle superset)");
+    assert.equal(t.endpoint, `http://localhost:${port}/chain/base/wallet`, "true402 endpoint hero");
+    assert.equal(t.resources.length, 14, "resources[] kept for other consumers");
+    assert.equal(t.tools.length, 15, "tools[] kept (Entangle superset, 14 paid + health)");
     ok(`${mode}: true402 manifest at /.well-known/x402-service.json (x402 1.0/capabilities/pricing/payment/endpoint + resources/tools)`);
     const homeHtml = await (await fetch(`http://localhost:${port}/`, { headers: { accept: "text/html" } })).text();
     assert.ok(homeHtml.includes('<meta name="mcpmails-verify" content="gabbar-website-audit-api">'), "MCPMails meta on homepage HTML");
     const homeJson = await (await fetch(`http://localhost:${port}/`)).json();
-    assert.equal(homeJson.service, "Gabbar Pre-Pay Trust Check API", "root JSON unchanged for API clients");
+    assert.equal(homeJson.service, "Gabbar Base Wallet + x402 API", "root JSON unchanged for API clients");
     assert.ok(homeHtml.includes("https://shieldz.cash/unlock/gdrO5Ic7NKnZi_eNgIEA"), "Shieldz $9 pack link on homepage");
     assert.equal(homeJson.products?.[0]?.url, "https://shieldz.cash/unlock/gdrO5Ic7NKnZi_eNgIEA", "root JSON products pack");
     assert.equal(agent.products?.[0]?.price, "$9.00", "agent.json products pack price");
@@ -1207,7 +1209,9 @@ async function challenge(mode, port) {
     assert.equal(sample.sample, true, "free sample labelled");
     assert.ok(sample.products.length === 2, "sample products 2 live storefronts (iamai dead removed)");
     const pricing = await (await fetch(`http://localhost:${port}/pricing`)).json();
-    assert.equal(pricing.paid.length, 13, "pricing lists 13 paid routes");
+    assert.equal(pricing.paid.length, 14, "pricing lists 14 paid routes")
+    assert.equal(pricing.paid[0].path, "/chain/base/wallet", "pricing hero first")
+    assert.equal(pricing.paid[0].amountAtomic, "5000", "pricing hero atomic 5000");
     assert.ok(pricing.paid.some((x) => x.route === "POST /check/package-safety" && x.price === "$0.005"), "pricing package-safety $0.005");
     assert.equal(pricing.paid.find((x) => x.path === "/enrich/company").amountAtomic, "3000", "pricing enrich/company atomic 3000");
     assert.equal(pricing.paid.find((x) => x.path === "/enrich/lei").amountAtomic, "2000", "pricing enrich/lei atomic 2000");
@@ -1227,17 +1231,17 @@ async function challenge(mode, port) {
     const cardRes = await fetch(`http://localhost:${port}/.well-known/agent-card.json`);
     assert.equal(cardRes.status, 200, "agent-card 200");
     const card = await cardRes.json();
-    assert.equal(card.skills.length, 13, "agent-card skills = 13 paid routes");
+    assert.equal(card.skills.length, 14, "agent-card skills = 14 paid routes");
     assert.equal(card["x-a2a-compliant"], false, "agent-card honest non-A2A");
     assert.ok(card.skills.every((sk) => sk.id && sk.name && sk.description && sk.tags.length), "agent-card skill shape");
     const robotsTxt = await (await fetch(`http://localhost:${port}/robots.txt`)).text();
     for (const b of ["GPTBot", "ClaudeBot", "PerplexityBot", "Google-Extended", "CCBot", "OAI-SearchBot"])
       assert.ok(robotsTxt.includes(`User-agent: ${b}`), `robots allows ${b}`);
-    assert.ok(/^# Gabbar Pre-Pay Trust Check API\n\n> /.test(llmsText), "llms H1 + blockquote summary");
+    assert.ok(/^# Gabbar Base Wallet \+ x402 API\n\n> Base wallet snapshot/.test(llmsText), "llms H1 + blockquote summary");
     assert.ok(llmsText.includes("## Paid routes") && llmsText.includes("## Free discovery"), "llms H2 sections");
     assert.ok((llmsText.match(/^- \[/gm) || []).length >= 15, "llms H2 link lists");
     assert.ok(!llmsText.includes("iamai"), "llms no dead iamai link");
-    ok(`${mode}: agent-card (13 skills, honest non-A2A) + robots.txt AI bots + llms spec shape`);
+    ok(`${mode}: agent-card (14 skills, honest non-A2A) + robots.txt AI bots + llms spec shape`);
     assert.ok(sample.check_examples?.meta && sample.check_examples?.llms && sample.check_examples?.robots &&
       sample.check_examples?.headers && sample.check_examples?.x402, "sample covers single checks");
     assert.ok(sample.generate_llms_example?.result?.llmsTxt && sample.error_example, "sample generate + error shape");
@@ -1249,7 +1253,9 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
-    assert.equal(sample.version, "0.19.0", "sample version 0.19.0");
+    assert.equal(sample.version, "0.20.0", "sample version 0.20.0")
+    assert.equal(sample.base_wallet_example.result.check, "base-wallet", "sample hero shape")
+    assert.equal(sample.base_wallet_example.receipt.amountAtomic, "5000", "sample hero receipt atomic");
     assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
       "sample contrastStatic not rendered");
     assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
@@ -1279,7 +1285,9 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.19.0", "openapi version");
+    assert.equal(openapi.info.version, "0.20.0", "openapi version")
+    assert.equal(openapi.paths["/chain/base/wallet"].post["x-payment-info"].price.amount, "0.005", "openapi hero price")
+    assert.ok(openapi.paths["/chain/base/wallet"].get, "openapi hero GET form");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
@@ -1405,8 +1413,8 @@ async function challenge(mode, port) {
     assert.equal(st.status, 200, "status 200");
     assert.equal(st.headers.get("cache-control"), "no-store", "status never cached");
     const stJson = await st.json();
-    assert.equal(stJson.version, "0.19.0", "status version");
-    assert.equal(stJson.paidRoutes, 13, "status paidRoutes 13 (v21 enrich routes)");
+    assert.equal(stJson.version, "0.20.0", "status version");
+    assert.equal(stJson.paidRoutes, 14, "status paidRoutes 14 (v0.20 hero)");
     assert.equal(stJson.payTo.toLowerCase(), PAY_TO.toLowerCase(), "status payTo unchanged");
     assert.ok(Number.isInteger(stJson.uptimeSeconds) && stJson.uptimeSeconds >= 0, "status process uptime");
     assert.equal(stJson.uptimePercent, null, "status makes no uptime-% claim");
@@ -1414,7 +1422,7 @@ async function challenge(mode, port) {
     assert.ok(st.headers.get("ratelimit-limit"), "RateLimit-Limit header");
     assert.ok(st.headers.get("x-ratelimit-remaining") !== null, "X-RateLimit-Remaining header");
     const qs = await (await fetch(`http://localhost:${port}/quickstart`)).json();
-    assert.equal(qs.paidCurlUnpaidProbe.length, 13, "quickstart curl for all 13 paid routes");
+    assert.equal(qs.paidCurlUnpaidProbe.length, 14, "quickstart curl for all 13 paid routes");
     assert.ok(qs.paidCurlUnpaidProbe.every((r) => r.curl.includes("curl -i -X POST") && r.amountAtomic), "quickstart curl+atomic per route");
     assert.ok(qs.paidCurlUnpaidProbe.find((r) => r.route === "POST /audit").curl.includes("/audit"), "quickstart audit curl");
     assert.ok(qs.errorsAndRetry.some((e) => e.status === 429 && e.retryable), "quickstart retry table has 429");
@@ -1432,7 +1440,7 @@ async function challenge(mode, port) {
     const sp = await fetch(`http://localhost:${port}/sponsor`);
     assert.equal(sp.status, 200, "sponsor free 200 (never 402)");
     const spJson = await sp.json();
-    assert.equal(spJson.version, "0.19.0", "sponsor version");
+    assert.equal(spJson.version, "0.20.0", "sponsor version");
     assert.equal(spJson.free, true, "sponsor endpoint free");
     assert.equal(spJson.company.name, "Someta Visual", "sponsor company name");
     assert.equal(spJson.company.founder, "Neyoo", "sponsor founder");
@@ -1443,7 +1451,7 @@ async function challenge(mode, port) {
     assert.equal(spJson.sponsor.currency, "USDC", "sponsor currency USDC");
     assert.ok(spJson.sponsor.terms.join(" ").includes("No equity, token"), "sponsor no equity/token promise");
     assert.ok(spJson.sponsor.terms.join(" ").includes("does not buy an audit result"), "sponsor does not buy result/ranking");
-    assert.equal(spJson.paidRoutes, 13, "sponsor paidRoutes 13 (v21 enrich routes)");
+    assert.equal(spJson.paidRoutes, 14, "sponsor paidRoutes 14 (v0.20 hero)");
     assert.ok(pricing.free.includes("GET /sponsor") && pricing.sponsor.endsWith("/sponsor") &&
       pricing.company.name === "Someta Visual" && pricing.company.website === "https://profound-kashata-dfe154.netlify.app/", "pricing sponsor/company pointer + website");
     assert.ok(stJson.sponsor.endsWith("/sponsor") && qs.sponsor.endsWith("/sponsor"), "status/quickstart sponsor pointer");
@@ -1474,11 +1482,11 @@ async function challenge(mode, port) {
     const healthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(healthRes.headers.get("cache-control"), "no-store", "health never cached");
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.version, "0.19.0", "health version 0.19.0");
+    assert.equal(healthJson.version, "0.20.0", "health version 0.20.0");
     assert.ok(Number.isInteger(healthJson.uptimeSeconds), "health uptimeSeconds");
     ok(`${mode}: v10 cache policy (SWR+ETag 304 discovery, no-store health/status/402, Vary Accept) + rate-limit headers`);
     // OpenAPI examples + free paths + sample scoring shapes
-    assert.ok(openapi.info["x-quickstart"].curlUnpaidProbe.length === 13, "openapi x-quickstart 13 curls");
+    assert.ok(openapi.info["x-quickstart"].curlUnpaidProbe.length === 14, "openapi x-quickstart 14 curls");
     assert.ok(openapi.paths["/audit"].post.requestBody.content["application/json"].examples.website, "openapi audit examples");
     assert.ok(openapi.paths["/check/package-safety"].post.requestBody.content["application/json"].examples.pypiPinned, "openapi package examples");
     for (const p of ["/status", "/quickstart", "/.well-known/security.txt"])
@@ -1539,7 +1547,7 @@ async function challenge(mode, port) {
       assert.equal((await fetch(`http://localhost:${port}${path}`, { method: "HEAD" })).status, 402,
         `v11 HEAD ${path} probe-only 402`);
     }
-    ok(`${mode}: v11/v21 all 13 routes 402 description<500 (max ${Math.max(...Object.values(descLens))} chars), GET ?url= unpaid 402 same amount/payTo/description as POST, no-store, HEAD probe 402`);
+    ok(`${mode}: v11/v21 all 14 routes 402 description<500 (max ${Math.max(...Object.values(descLens))} chars), GET ?url= unpaid 402 same amount/payTo/description as POST, no-store, HEAD probe 402`);
     for (const [path, label] of [
       ["/check/headers?url=ftp%3A%2F%2Fexample.com", "GET ftp url"],
       ["/check/meta?url=http%3A%2F%2F127.0.0.1%2Fadmin", "GET private IP"],
@@ -1594,7 +1602,7 @@ async function challenge(mode, port) {
       assert.equal(ex.receipt.payTo.toLowerCase(), PAY_TO.toLowerCase(), `v11 sample ${route} receipt.payTo`);
       assert.equal(ex.receipt.networkId, mode === "mainnet" ? "eip155:8453" : "eip155:84532",
         `v11 sample ${route} receipt.networkId`);
-      assert.equal(ex.receipt.serviceVersion, "0.19.0", `v11/v22 sample ${route} receipt.serviceVersion`);
+      assert.equal(ex.receipt.serviceVersion, "0.20.0", `v11/v22 sample ${route} receipt.serviceVersion`);
       assert.equal(ex.receipt.sample, true, `v11 sample ${route} receipt labelled sample`);
       assert.ok(!Number.isNaN(Date.parse(ex.receipt.issuedAt)), `v11 sample ${route} receipt.issuedAt`);
       assert.ok(ex.receipt.input && typeof ex.receipt.input === "object", `v11 sample ${route} receipt.input`);
@@ -1604,10 +1612,10 @@ async function challenge(mode, port) {
     }
     assert.ok(sample.receipt_note?.includes("report_id"), "v11 sample receipt_note");
     ok(`${mode}: v11 sample every example report_id (envelope+nested) + receipt (route/price/atomic/payTo/network/sample-labelled, no tx claim)`);
-    assert.ok(pricing.paid.every((x) => x.methods?.join(",") === "POST,GET" &&
+    assert.ok(pricing.paid.every((x) => ["POST,GET","GET,POST"].includes(x.methods?.join(",")) &&
       x.curlGetUnpaidProbe?.includes("curl -i '") &&
       (x.curlGetUnpaidProbe.includes("?url=") || x.curlGetUnpaidProbe.includes("?ecosystem=") ||
-       x.curlGetUnpaidProbe.includes("?name=") || x.curlGetUnpaidProbe.includes("?lei="))),
+       x.curlGetUnpaidProbe.includes("?name=") || x.curlGetUnpaidProbe.includes("?lei=") || x.curlGetUnpaidProbe.includes("?address="))),
       "v11 pricing methods + GET curl per route");
     assert.ok(qs.paidCurlUnpaidProbe.every((r) => r.curlGet && r.methods?.length === 2),
       "v11 quickstart GET curl + methods per route");
@@ -1633,7 +1641,7 @@ async function challenge(mode, port) {
 
     // v12 MCP discovery: manifest + JSON-RPC tools/list, tools/call never executes free
     const mcpManifest = await (await fetch(`http://localhost:${port}/.well-known/mcp.json`)).json();
-    assert.equal(mcpManifest.tools.length, 13, "mcp manifest 13 tools");
+    assert.equal(mcpManifest.tools.length, 14, "mcp manifest 13 tools");
     assert.equal(mcpManifest.payment.payTo, PAY_TO, "mcp manifest payTo");
     assert.ok(mcpManifest.tools.every((t) => t["x-payment"].payTo === PAY_TO && t.inputSchema),
       "mcp tools carry x-payment + inputSchema");
@@ -1643,7 +1651,7 @@ async function challenge(mode, port) {
     const mcpInit = await mcpRpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
     assert.equal(mcpInit.result.serverInfo.name, "gabbar-website-audit-api");
     const mcpList = await mcpRpc({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-    assert.equal(mcpList.result.tools.length, 13, "mcp tools/list 13");
+    assert.equal(mcpList.result.tools.length, 14, "mcp tools/list 13");
     const mcpCall = await mcpRpc({ jsonrpc: "2.0", id: 3, method: "tools/call",
       params: { name: "check_trust_verdict", arguments: { url: "https://example.com" } } });
     assert.equal(mcpCall.result.isError, true, "mcp tools/call does not execute free");
@@ -1672,7 +1680,7 @@ async function challenge(mode, port) {
     assert.equal(sample.audit_example.audit.structuredData.validBlocks, 1, "v14 sample JSON-LD valid");
     assert.equal(sample.audit_example.audit.indexability.verdict, "indexable_by_meta", "v16 sample indexability");
     assert.equal(sample.check_examples.meta.result.indexability.issues.length, 0, "v16 sample meta indexability clean");
-    ok(`${mode}: v12/v21 MCP discovery (13 tools incl enrich_company/lei, tools/call payment-required no free exec) + sample domainAuth/agentFileDetails/canonicalHreflang/structuredData/indexability`);
+    ok(`${mode}: v12/v21 MCP discovery (14 tools incl enrich_company/lei, tools/call payment-required no free exec) + sample domainAuth/agentFileDetails/canonicalHreflang/structuredData/indexability`);
     return terms;
   } finally {
     srv.kill("SIGTERM");
@@ -1823,8 +1831,8 @@ await challenge("mainnet", 4023);
   assert.ok(serverJson.remotes[0].url.endsWith("/mcp") && !serverJson.packages,
     "server.json remote-only, no npm packages");
   const pkg = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"));
-  assert.equal(pkg.version, "0.19.0", "package.json version matches service");
-  ok("v0.19 buyer-kit snippet node --check OK + caps/payTo/testnet; server.json remote-only desc<=100; package 0.19.0");
+  assert.equal(pkg.version, "0.20.0", "package.json version matches service");
+  ok("v0.19 buyer-kit snippet node --check OK + caps/payTo/testnet; server.json remote-only desc<=100; package 0.20.0");
 }
 {
   // Free try + report recovery against a local GLEIF stub (offline).
@@ -1865,7 +1873,7 @@ await challenge("mainnet", 4023);
   try {
     const B = "http://localhost:4032";
     const health = await (await fetch(`${B}/health`)).json();
-    assert.equal(health.version, "0.19.0");
+    assert.equal(health.version, "0.20.0");
     const kitRes = await fetch(`${B}/buyer-kit`);
     assert.equal(kitRes.status, 200);
     assert.ok((kitRes.headers.get("content-type") || "").includes("text/markdown"));
@@ -1937,9 +1945,114 @@ await challenge("mainnet", 4023);
       { cwd: new URL(".", import.meta.url).pathname, timeout: 120000 },
       (e, stdout, stderr) => e ? reject(new Error(`validator failed: ${stdout} ${stderr}`)) : resolve(stdout));
   });
-  assert.ok(out.includes("ALL 13 ROUTES PASS"), out.slice(-400));
-  assert.equal((out.match(/^PASS POST/gm) || []).length, 13);
-  ok("v0.19 validate-metadata.mjs: all 13 routes pass Bazaar metadata checks, exit 0");
+  assert.ok(out.includes("ALL 14 ROUTES PASS"), out.slice(-400));
+  assert.equal((out.match(/^PASS POST/gm) || []).length, 14);
+  ok("v0.20 validate-metadata.mjs: all 14 routes pass Bazaar metadata checks, exit 0");
+}
+
+// ---- v0.20.0 Class 4: Base wallet hero ----
+{
+  const { createChainClient, isValidAddress, formatUnits, ChainError } = await import("./chain.mjs");
+  assert.equal(isValidAddress("0x18422236484b899438833c60aE719E6C0E14Dd50"), true);
+  assert.equal(isValidAddress("0x123"), false);
+  assert.equal(isValidAddress("18422236484b899438833c60aE719E6C0E14Dd50"), false);
+  assert.equal(formatUnits(2000n, 6), "0.002");
+  assert.equal(formatUnits(1500000n, 6), "1.5");
+  assert.equal(formatUnits(0n, 18), "0");
+  // Mock RPC + Blockscout-down: snapshot must still succeed RPC-only.
+  const addr = "0x18422236484b899438833c60aE719E6C0E14Dd50";
+  const mockFetch = async (url, init) => {
+    if (String(url).includes("blockscout"))
+      return { ok: false, status: 403, json: async () => ({}), text: async () => "blocked" };
+    const { method, params } = JSON.parse(init.body);
+    let result;
+    if (method === "eth_blockNumber") result = "0x4a00000";
+    else if (method === "eth_getBalance") result = "0xde0b6b3a7640000"; // 1 ETH
+    else if (method === "eth_getTransactionCount") result = "0x5";
+    else if (method === "eth_getCode") result = "0xef01007702cb554e6bfb442cb743a7df23154544a7176c";
+    else if (method === "eth_call") result = "0x" + (params[0].to.toLowerCase().includes("833589") ? "7d0" : "0").padStart(64, "0");
+    else if (method === "eth_getLogs") {
+      const toTopic = params[0].topics[2];
+      result = toTopic ? [{ data: "0x" + "7d0".padStart(64, "0") }] : [];
+    } else result = "0x0";
+    return { ok: true, status: 200, json: async () => ({ jsonrpc: "2.0", id: 1, result }) };
+  };
+  const client = createChainClient({ fetchFn: mockFetch });
+  const snap = await client.walletSnapshot(addr);
+  assert.equal(snap.check, "base-wallet");
+  assert.equal(snap.eth.balance, "1");
+  assert.equal(snap.usdc.balance, "0.002");
+  assert.equal(snap.txCount, 5);
+  assert.equal(snap.isContract, false);
+  assert.equal(snap.eip7702Delegate, "0x7702cb554e6bfb442cb743a7df23154544a7176c");
+  assert.equal(snap.holdings.length, 1);
+  assert.equal(snap.usdcFlows7d.in.count, 7); // 7 chunks x 1 log
+  assert.equal(snap.usdcFlows7d.complete, true);
+  assert.equal(snap.sources.blockscout, "unavailable (RPC-only result)");
+  const snap2 = await client.walletSnapshot(addr);
+  assert.equal(snap2.cached, true, "120s cache");
+  await assert.rejects(() => client.walletSnapshot("0x123"),
+    (e) => e instanceof ChainError && e.code === "invalid_input");
+  ok("v0.20 chain unit: mock RPC snapshot shape, EIP-7702, flows chunked, Blockscout-down degrades, cache, invalid address");
+}
+{
+  // Live server (mainnet config): unpaid hero 402 exact terms,
+  // invalid address 400 before settlement (with payment header too),
+  // free sample real shape + cap headers. No payment sent.
+  const port = 4036;
+  const srv = spawn("node", ["server.mjs"], {
+    cwd: new URL(".", import.meta.url).pathname,
+    env: { ...process.env, X402_MODE: "mainnet", PORT: String(port), RATE_LIMIT_PER_MIN: "100000" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("v0.20 boot timeout")), 20000);
+      srv.stdout.on("data", (d) => { if (String(d).includes("gabbar-x402-audit")) { clearTimeout(t); resolve(); } });
+      srv.on("exit", (c) => reject(new Error(`v0.20 server exited ${c}`)));
+    });
+    const B = `http://localhost:${port}`;
+    const addr = "0x18422236484b899438833c60aE719E6C0E14Dd50";
+    for (const [label, init, url] of [
+      ["GET", {}, `${B}/chain/base/wallet?address=${addr}`],
+      ["POST", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ address: addr }) }, `${B}/chain/base/wallet`],
+      ["HEAD", { method: "HEAD" }, `${B}/chain/base/wallet?address=${addr}`],
+    ]) {
+      const r = await fetch(url, init);
+      assert.equal(r.status, 402, `${label} hero unpaid 402`);
+      const hdr = r.headers.get("payment-required");
+      assert.ok(hdr, `${label} PAYMENT-REQUIRED header`);
+      const terms = JSON.parse(Buffer.from(hdr, "base64").toString("utf8"));
+      assert.equal(String(terms.accepts[0].amount), "5000", `${label} amount 5000`);
+      assert.equal(terms.accepts[0].payTo.toLowerCase(), PAY_TO.toLowerCase(), `${label} payTo`);
+      assert.equal(terms.accepts[0].network, "eip155:8453", `${label} network`);
+      assert.equal(terms.resource.serviceName, "Base Wallet Snapshot");
+    }
+    ok("v0.20 hero unpaid GET/POST/HEAD 402 exact amount 5000 + payTo + network");
+    const badUnpaid = await fetch(`${B}/chain/base/wallet?address=0x123`);
+    assert.equal(badUnpaid.status, 400, "invalid address unpaid 400");
+    const badPaid = await fetch(`${B}/chain/base/wallet?address=not-an-address`,
+      { headers: { "payment-signature": "dummy-not-a-real-payment" } });
+    assert.equal(badPaid.status, 400, "invalid address with payment header 400 before settlement");
+    const badBody = await (await fetch(`${B}/chain/base/wallet?address=0x123`)).json();
+    assert.equal(badBody.code, "invalid_input");
+    const missingPaid = await fetch(`${B}/chain/base/wallet`,
+      { headers: { "payment-signature": "dummy-not-a-real-payment" } });
+    assert.equal(missingPaid.status, 400, "missing address with payment header 400");
+    ok("v0.20 hero invalid/missing address 400 before settlement");
+    const freeBad = await fetch(`${B}/free/chain/base/wallet?address=0x123`);
+    assert.equal(freeBad.status, 400, "free sample invalid 400");
+    const free = await fetch(`${B}/free/chain/base/wallet?address=${addr}`);
+    assert.equal(free.status, 200, "free sample 200");
+    assert.equal(free.headers.get("x-free-limit"), "3");
+    const freeJson = await free.json();
+    assert.equal(freeJson.freeSample, true);
+    assert.equal(freeJson.result.check, "base-wallet");
+    assert.equal(freeJson.result.address, addr.toLowerCase());
+    assert.ok(freeJson.result.usdc && freeJson.result.sources, "free sample shape");
+    assert.equal(freeJson.paidRoute.price, "$0.005");
+    ok("v0.20 free hero sample labelled real snapshot + cap headers");
+  } finally { srv.kill("SIGTERM"); }
 }
 
 console.log(`\nALL ${n} TESTS PASS — no payment sent, $0 spent.`);
