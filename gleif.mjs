@@ -6,7 +6,9 @@
 // caching convenience, never for the data itself, and never imply GLEIF
 // endorsement (§IV). Node >= 20, zero dependencies.
 
-const BASE = "https://api.gleif.org/api/v1";
+// Operator/test override only (default is the real GLEIF API); tests
+// point this at a local stub so free-try/report paths run offline.
+const BASE = (process.env.GLEIF_BASE_URL || "https://api.gleif.org/api/v1").replace(/\/$/, "");
 const UA = "gabbar-x402-enrich/0.17 (+https://gabbar-x402-audit-api-production.up.railway.app)";
 const SOURCE = {
   name: "GLEIF Global LEI Index (api.gleif.org)",

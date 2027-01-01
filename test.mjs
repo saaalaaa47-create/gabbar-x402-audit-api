@@ -748,7 +748,7 @@ assertSchema(GenerateResult, { generate: "llms.txt", url: "https://example.com/"
 const fixtureReceipt = { report_id: "11111111-1111-4111-8111-111111111111",
   route: "POST /check/meta", method: "POST", price: "$0.002", priceUsdc: "0.002",
   amountAtomic: "2000", currency: "USDC", network: "Base mainnet", networkId: "eip155:8453",
-  payTo: PAY_TO, serviceVersion: "0.18.0", issuedAt: "2026-12-31T00:00:00.000Z",
+  payTo: PAY_TO, serviceVersion: "0.19.0", issuedAt: "2026-12-31T00:00:00.000Z",
   requestId: "fixture", input: { url: "https://example.com" }, sample: true,
   note: "Report reference; settlement proof is the x402 payment-response header." };
 assertSchema(Receipt, fixtureReceipt, "Receipt fixture");
@@ -1249,7 +1249,7 @@ async function challenge(mode, port) {
     assert.ok(sample.trust_verdict_example.result.redirects && "hops" in sample.trust_verdict_example.result.redirects, "sample trust redirects shape");
     assert.equal(sample.audit_example.audit.accessibility.passed, "6/6", "sample audit WCAG static 6/6");
     assert.ok(sample.audit_example.audit.accessibility.notChecked.some((x) => x.includes("Contrast")), "sample audit contrast notChecked");
-    assert.equal(sample.version, "0.18.0", "sample version 0.18.0");
+    assert.equal(sample.version, "0.19.0", "sample version 0.19.0");
     assert.equal(sample.audit_example.audit.accessibility.contrastStatic.renderedContrastChecked, false,
       "sample contrastStatic not rendered");
     assert.ok(sample.audit_example.audit.accessibility.contrastStatic.pairsChecked >= 2,
@@ -1279,7 +1279,7 @@ async function challenge(mode, port) {
     assert.equal(notFound.status, 404); assert.equal((await notFound.json()).ok, false, "404 JSON");
     const badJson = await fetch(`http://localhost:${port}/audit`, { method: "POST", headers: { "content-type": "application/json" }, body: "{bad" });
     assert.equal(badJson.status, 400); assert.equal((await badJson.json()).ok, false, "malformed JSON 400 JSON");
-    assert.equal(openapi.info.version, "0.18.0", "openapi version");
+    assert.equal(openapi.info.version, "0.19.0", "openapi version");
     assert.ok(openapi.paths["/sample"] && openapi.paths["/pricing"] && openapi.paths["/.well-known/agent-card.json"], "openapi free paths");
     assert.ok(openapi.paths["/audit"].post.responses["422"], "openapi 422 documented");
     ok(`${mode}: dogfood headers/homepage meta, 404+400 JSON, openapi free paths/version`);
@@ -1405,7 +1405,7 @@ async function challenge(mode, port) {
     assert.equal(st.status, 200, "status 200");
     assert.equal(st.headers.get("cache-control"), "no-store", "status never cached");
     const stJson = await st.json();
-    assert.equal(stJson.version, "0.18.0", "status version");
+    assert.equal(stJson.version, "0.19.0", "status version");
     assert.equal(stJson.paidRoutes, 13, "status paidRoutes 13 (v21 enrich routes)");
     assert.equal(stJson.payTo.toLowerCase(), PAY_TO.toLowerCase(), "status payTo unchanged");
     assert.ok(Number.isInteger(stJson.uptimeSeconds) && stJson.uptimeSeconds >= 0, "status process uptime");
@@ -1432,7 +1432,7 @@ async function challenge(mode, port) {
     const sp = await fetch(`http://localhost:${port}/sponsor`);
     assert.equal(sp.status, 200, "sponsor free 200 (never 402)");
     const spJson = await sp.json();
-    assert.equal(spJson.version, "0.18.0", "sponsor version");
+    assert.equal(spJson.version, "0.19.0", "sponsor version");
     assert.equal(spJson.free, true, "sponsor endpoint free");
     assert.equal(spJson.company.name, "Someta Visual", "sponsor company name");
     assert.equal(spJson.company.founder, "Neyoo", "sponsor founder");
@@ -1474,7 +1474,7 @@ async function challenge(mode, port) {
     const healthRes = await fetch(`http://localhost:${port}/health`);
     assert.equal(healthRes.headers.get("cache-control"), "no-store", "health never cached");
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.version, "0.18.0", "health version 0.18.0");
+    assert.equal(healthJson.version, "0.19.0", "health version 0.19.0");
     assert.ok(Number.isInteger(healthJson.uptimeSeconds), "health uptimeSeconds");
     ok(`${mode}: v10 cache policy (SWR+ETag 304 discovery, no-store health/status/402, Vary Accept) + rate-limit headers`);
     // OpenAPI examples + free paths + sample scoring shapes
@@ -1594,7 +1594,7 @@ async function challenge(mode, port) {
       assert.equal(ex.receipt.payTo.toLowerCase(), PAY_TO.toLowerCase(), `v11 sample ${route} receipt.payTo`);
       assert.equal(ex.receipt.networkId, mode === "mainnet" ? "eip155:8453" : "eip155:84532",
         `v11 sample ${route} receipt.networkId`);
-      assert.equal(ex.receipt.serviceVersion, "0.18.0", `v11/v22 sample ${route} receipt.serviceVersion`);
+      assert.equal(ex.receipt.serviceVersion, "0.19.0", `v11/v22 sample ${route} receipt.serviceVersion`);
       assert.equal(ex.receipt.sample, true, `v11 sample ${route} receipt labelled sample`);
       assert.ok(!Number.isNaN(Date.parse(ex.receipt.issuedAt)), `v11 sample ${route} receipt.issuedAt`);
       assert.ok(ex.receipt.input && typeof ex.receipt.input === "object", `v11 sample ${route} receipt.input`);
@@ -1755,4 +1755,191 @@ await challenge("mainnet", 4023);
     ok("v22 discovery aliases: /x402.json /sitemap.xml /AGENTS.md /docs /favicon.ico");
   } finally { srv.kill("SIGTERM"); }
 }
+
+// ---- v0.19.0 Class 2: facilitator switch, buyer kit, free try,
+// report recovery, metadata validator, MCP server.json ----
+{
+  const { resolveFacilitator } = await import("./facilitator.mjs");
+  const cfgMain = { facilitator: "https://facilitator.payai.network" };
+  const dflt = resolveFacilitator({}, cfgMain);
+  assert.equal(dflt.name, "payai"); assert.equal(dflt.url, cfgMain.facilitator);
+  assert.equal(dflt.createAuthHeaders, undefined, "payai default: no auth headers (v0.18 behaviour)");
+  assert.throws(() => resolveFacilitator({ FACILITATOR: "bogus" }, cfgMain), /payai\|cdp/);
+  ok("v0.19 facilitator: default payai unchanged, unknown value rejected");
+  assert.throws(() => resolveFacilitator({ FACILITATOR: "cdp" }, cfgMain),
+    /CDP_API_KEY_ID \+ CDP_API_KEY_SECRET.*no silent fallback/);
+  assert.throws(() => resolveFacilitator({ FACILITATOR: "cdp", CDP_API_KEY_ID: "x" }, cfgMain),
+    /CDP_API_KEY_SECRET/);
+  assert.throws(() => resolveFacilitator(
+    { FACILITATOR: "cdp", CDP_API_KEY_ID: "x", CDP_API_KEY_SECRET: "not-a-key" }, cfgMain),
+    /not a recognised CDP secret/);
+  const calls = [];
+  const cdp = resolveFacilitator(
+    { FACILITATOR: "cdp", CDP_API_KEY_ID: "kid-1",
+      CDP_API_KEY_SECRET: Buffer.alloc(64, 7).toString("base64") },
+    cfgMain,
+    { generateJwt: async (o) => { calls.push(o); return `jwt-${o.requestMethod}-${o.requestPath}`; } });
+  assert.equal(cdp.url, "https://api.cdp.coinbase.com/platform/v2/x402");
+  const hdrs = await cdp.createAuthHeaders();
+  assert.deepEqual(Object.keys(hdrs).sort(), ["settle", "supported", "verify"]);
+  assert.equal(hdrs.verify.Authorization, "Bearer jwt-POST-/platform/v2/x402/verify");
+  assert.equal(hdrs.settle.Authorization, "Bearer jwt-POST-/platform/v2/x402/settle");
+  assert.equal(hdrs.supported.Authorization, "Bearer jwt-GET-/platform/v2/x402/supported");
+  assert.ok(calls.every((c) => c.requestHost === "api.cdp.coinbase.com" && c.apiKeyId === "kid-1"));
+  ok("v0.19 facilitator: cdp missing/bad keys = hard error; createAuthHeaders keyed verify/settle/supported with exact CDP paths");
+  // Real @coinbase/cdp-sdk generateJwt with a locally generated
+  // Ed25519 key in CDP format (no real CDP account/key involved).
+  const { generateKeyPairSync } = await import("node:crypto");
+  const kp = generateKeyPairSync("ed25519");
+  const seed = kp.privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32);
+  const pub = kp.publicKey.export({ format: "der", type: "spki" }).subarray(-32);
+  const realCdp = resolveFacilitator(
+    { FACILITATOR: "cdp", CDP_API_KEY_ID: "00000000-0000-4000-8000-000000000000",
+      CDP_API_KEY_SECRET: Buffer.concat([seed, pub]).toString("base64") }, cfgMain);
+  const realHdrs = await realCdp.createAuthHeaders();
+  const jwt = realHdrs.verify.Authorization.replace("Bearer ", "");
+  const [jh, jp] = jwt.split(".").slice(0, 2).map((x) => JSON.parse(Buffer.from(x, "base64url").toString()));
+  assert.equal(jh.alg, "EdDSA"); assert.equal(jh.kid, "00000000-0000-4000-8000-000000000000");
+  assert.deepEqual(jp.uris, ["POST api.cdp.coinbase.com/platform/v2/x402/verify"]);
+  assert.equal(jp.iss, "cdp");
+  ok("v0.19 facilitator: real cdp-sdk generateJwt signs EdDSA JWT (kid/iss/uris exact) via createAuthHeaders");
+  // Buyer kit snippet: extract TS block, strip the one type cast,
+  // syntax-check the JS version with node --check (honest: syntax
+  // only, no paid call executed).
+  const fs = await import("node:fs");
+  const kit = fs.readFileSync(new URL("./BUYER-KIT.md", import.meta.url), "utf8");
+  assert.ok(kit.includes("wrapFetchWithPayment") && kit.includes("setSpendControls")
+    && kit.includes("TOTAL_BUDGET") && kit.includes(PAY_TO) && kit.includes("/enrich/company")
+    && /[Tt]estnet first/.test(kit), "buyer kit carries snippet+caps+payTo+testnet note");
+  const tsBlock = kit.match(/```ts\n([\s\S]*?)```/)[1];
+  const jsBlock = tsBlock.replace(" as `0x${string}`", "");
+  fs.writeFileSync("/tmp/buyer-kit-snippet.mjs", jsBlock);
+  const { execFileSync } = await import("node:child_process");
+  execFileSync("node", ["--check", "/tmp/buyer-kit-snippet.mjs"]);
+  const serverJson = JSON.parse(fs.readFileSync(new URL("./server.json", import.meta.url), "utf8"));
+  assert.equal(serverJson.name, "io.github.saaalaaa47-create/gabbar-x402");
+  assert.ok(serverJson.description.length <= 100, "server.json description <=100");
+  assert.equal(serverJson.remotes[0].type, "streamable-http");
+  assert.ok(serverJson.remotes[0].url.endsWith("/mcp") && !serverJson.packages,
+    "server.json remote-only, no npm packages");
+  const pkg = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"));
+  assert.equal(pkg.version, "0.19.0", "package.json version matches service");
+  ok("v0.19 buyer-kit snippet node --check OK + caps/payTo/testnet; server.json remote-only desc<=100; package 0.19.0");
+}
+{
+  // Free try + report recovery against a local GLEIF stub (offline).
+  const gleifStub = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ meta: { pagination: { total: 1 } }, data: [{
+      id: "HWUPKR0MPOU8FGXBT394",
+      attributes: { lei: "HWUPKR0MPOU8FGXBT394", bic: ["APPLXXXX"], conformityFlag: "CONFORMING",
+        entity: { legalName: { name: "Apple Inc." }, otherNames: [], status: "ACTIVE",
+          category: "GENERAL", jurisdiction: "US", legalForm: { id: "X" },
+          registeredAs: "1", registeredAt: { id: "RA" },
+          legalAddress: { addressLines: ["1 Apple Park"], city: "Cupertino", region: "US-CA", postalCode: "95014", country: "US" },
+          headquartersAddress: null, creationDate: "1977-01-01T00:00:00Z", successorEntity: { lei: null } },
+        registration: { status: "ISSUED", initialRegistrationDate: "2012-01-01T00:00:00Z",
+          lastUpdateDate: "2026-01-01T00:00:00Z", nextRenewalDate: "2027-06-01T00:00:00Z",
+          corroborationLevel: "FULLY_CORROBORATED", managingLou: "X" } },
+      relationships: { "direct-parent": { links: { "reporting-exception": "https://x/exc" } },
+                       "ultimate-parent": { links: { "reporting-exception": "https://x/exc" } } },
+    }] }));
+  });
+  await new Promise((r) => gleifStub.listen(4031, r));
+  const boot = async (port, extraEnv) => {
+    const srv = spawn("node", ["server.mjs"], {
+      cwd: new URL(".", import.meta.url).pathname,
+      env: { ...process.env, X402_MODE: "mainnet", PORT: String(port),
+        RATE_LIMIT_PER_MIN: "100000", GLEIF_BASE_URL: "http://localhost:4031", ...extraEnv },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("v0.19 boot timeout")), 20000);
+      srv.stdout.on("data", (d) => { if (String(d).includes("gabbar-x402-audit")) { clearTimeout(t); resolve(); } });
+      srv.stderr.on("data", (d) => process.stderr.write(`[v0.19] ${d}`));
+      srv.on("exit", (c) => reject(new Error(`v0.19 server exited ${c}`)));
+    });
+    return srv;
+  };
+  const srv = await boot(4032, { FREE_ENRICH_PER_DAY: "2" });
+  try {
+    const B = "http://localhost:4032";
+    const health = await (await fetch(`${B}/health`)).json();
+    assert.equal(health.version, "0.19.0");
+    const kitRes = await fetch(`${B}/buyer-kit`);
+    assert.equal(kitRes.status, 200);
+    assert.ok((kitRes.headers.get("content-type") || "").includes("text/markdown"));
+    assert.ok((await kitRes.text()).includes("wrapFetchWithPayment"));
+    const badFree = await fetch(`${B}/free/enrich/company`);
+    assert.equal(badFree.status, 400, "free try missing name 400");
+    const free1 = await fetch(`${B}/free/enrich/company?name=Apple%20Inc.&country=US`);
+    assert.equal(free1.status, 200, `free try 200 got ${free1.status}`);
+    const f1 = await free1.json();
+    assert.equal(f1.free, true); assert.ok(/FREE SAMPLE/.test(f1.label));
+    assert.equal(f1.result.verdict, "EXACT_MATCH");
+    assert.equal(f1.result.bestMatch.lei, "HWUPKR0MPOU8FGXBT394");
+    assert.ok(f1.report_id && f1.paidRoute.price === "$0.003");
+    const recovered = await fetch(`${B}/report/${f1.report_id}`);
+    assert.equal(recovered.status, 200, "report recovery 200");
+    const rec = await recovered.json();
+    assert.equal(rec.recovered, true); assert.equal(rec.report_id, f1.report_id);
+    assert.equal(rec.result.bestMatch.lei, "HWUPKR0MPOU8FGXBT394");
+    const unknown = await fetch(`${B}/report/00000000-0000-4000-8000-000000000000`);
+    assert.equal(unknown.status, 404);
+    const unk = await unknown.json();
+    assert.equal(unk.ok, false); assert.equal(unk.code, "report_not_found");
+    assert.equal(unk.retryable, false); assert.ok(unk.requestId);
+    ok("v0.19 free try labelled real result + /buyer-kit served + report recovery 200/unknown structured 404");
+    const free2 = await fetch(`${B}/free/enrich/company?name=Apple%20Inc.&country=US`);
+    assert.equal(free2.status, 200); await free2.text();
+    const free3 = await fetch(`${B}/free/enrich/company?name=Apple%20Inc.&country=US`);
+    assert.equal(free3.status, 429, "free cap 429 on 3rd call with cap=2");
+    const f3 = await free3.json();
+    assert.equal(f3.code, "free_limit_reached"); assert.ok(f3.retryAfterSeconds > 0);
+    assert.ok(free3.headers.get("retry-after"));
+    const paidProbe = await fetch(`${B}/enrich/company`, { method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Apple Inc.", country: "US" }) });
+    assert.equal(paidProbe.status, 402, "paid route unaffected by free cap");
+    await paidProbe.text();
+    ok("v0.19 free cap: 429 free_limit_reached + Retry-After, paid route still 402");
+  } finally { srv.kill("SIGTERM"); }
+  const ttlSrv = await boot(4034, { REPORT_TTL_MS: "50" });
+  try {
+    const B = "http://localhost:4034";
+    const f = await (await fetch(`${B}/free/enrich/company?name=Apple%20Inc.&country=US`)).json();
+    await new Promise((r) => setTimeout(r, 90));
+    const gone = await fetch(`${B}/report/${f.report_id}`);
+    assert.equal(gone.status, 404, "expired report 404");
+    await gone.text();
+    ok("v0.19 report cache TTL expiry -> structured 404");
+  } finally { ttlSrv.kill("SIGTERM"); gleifStub.close(); }
+}
+{
+  // CDP without keys: server process must fail startup, never fall back.
+  const srv = spawn("node", ["server.mjs"], {
+    cwd: new URL(".", import.meta.url).pathname,
+    env: { ...process.env, X402_MODE: "mainnet", PORT: "4033",
+      FACILITATOR: "cdp", CDP_API_KEY_ID: "", CDP_API_KEY_SECRET: "" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let errText = "";
+  srv.stderr.on("data", (d) => { errText += String(d); });
+  const code = await new Promise((r) => srv.on("exit", r));
+  assert.notEqual(code, 0, "cdp-no-keys server exits nonzero");
+  assert.ok(/FACILITATOR=cdp requires CDP_API_KEY_ID/.test(errText), errText.slice(0, 300));
+  ok("v0.19 FACILITATOR=cdp without keys: startup fails clear, no silent PayAI fallback");
+}
+{
+  const { execFile } = await import("node:child_process");
+  const out = await new Promise((resolve, reject) => {
+    execFile("node", ["validate-metadata.mjs", "--port", "4035"],
+      { cwd: new URL(".", import.meta.url).pathname, timeout: 120000 },
+      (e, stdout, stderr) => e ? reject(new Error(`validator failed: ${stdout} ${stderr}`)) : resolve(stdout));
+  });
+  assert.ok(out.includes("ALL 13 ROUTES PASS"), out.slice(-400));
+  assert.equal((out.match(/^PASS POST/gm) || []).length, 13);
+  ok("v0.19 validate-metadata.mjs: all 13 routes pass Bazaar metadata checks, exit 0");
+}
+
 console.log(`\nALL ${n} TESTS PASS — no payment sent, $0 spent.`);

@@ -19,6 +19,10 @@ curl https://gabbar-x402-audit-api-production.up.railway.app/sample
 
 # Health + version:
 curl https://gabbar-x402-audit-api-production.up.railway.app/health
+
+# Buyer kit (copy-paste paid call with spend caps) + free live try:
+curl https://gabbar-x402-audit-api-production.up.railway.app/buyer-kit
+curl "https://gabbar-x402-audit-api-production.up.railway.app/free/enrich/company?name=Apple%20Inc.&country=US"
 ```
 
 Paid routes return HTTP 402 with x402 terms when called unpaid, e.g.:
@@ -39,7 +43,7 @@ curl -i -X POST https://gabbar-x402-audit-api-production.up.railway.app/enrich/c
 | Open issues | 0 |
 | External paid calls | 0 |
 | Paid routes | 13 |
-| Tests | 133 passing (`npm test`, verified 2027-01-01) |
+| Tests | 142 passing in staged v0.19.0 (`npm test`, verified 2027-01-01); live v0.18.0 = 133 |
 
 Early project, building in public. Numbers above are exact, not
 rounded up; they will be updated as they change.
@@ -78,15 +82,22 @@ pays a URL or installs a package, `/check/prepay`, `/check/trust-verdict`,
 `/check/package-safety` $0.005 each return PAY / CAUTION / AVOID; full
 website audit `/audit` $0.01 is secondary.
 
-- **This folder is v22 (service version 0.18.0), staged, NOT deployed** —
-  parent deploys (exact steps: `~/workspace/money-machine/round26-audit-2027-01-01.md`).
-  v22 (round26 audit fix): CORS for browser x402 clients (OPTIONS preflight
-  204, PAYMENT-REQUIRED exposed — was 405/blocked) + discovery aliases
-  /x402.json, /sitemap.xml, /AGENTS.md, /docs, /favicon.ico (were 404).
-  Routes/prices/payTo/logic unchanged; audit/schemas/gleif byte-identical
-  to v21. Tests: `node test.mjs` → **ALL 133 TESTS PASS** (130 v21 + 3 v22).
-- v21 (0.17.0) is LIVE on Railway since 31 Dec 2026 (13 routes verified
-  round26); its staging note below is history.
+- **This folder is service version 0.19.0, staged, NOT deployed** —
+  parent deploys. v0.19.0 (Class 2 build): `FACILITATOR=payai|cdp`
+  switch (default payai, live behaviour unchanged; cdp = Coinbase CDP
+  Facilitator with JWT auth via `@coinbase/cdp-sdk`, hard startup
+  error without `CDP_API_KEY_ID`/`CDP_API_KEY_SECRET`, no silent
+  fallback), `GET /buyer-kit` (copy-paste paid call with spend caps,
+  source `BUYER-KIT.md`), free live try `GET /free/enrich/company`
+  (3/day/IP), paid-result recovery `GET /report/:report_id` (24h
+  in-memory), `validate-metadata.mjs` (Bazaar 402 metadata checker,
+  all 13 routes), MCP registry `server.json` + `MCP-PUBLISH.md`
+  (prepared, not published), enrich `serviceName` shortened to fit
+  Bazaar's 32-char limit. Routes/prices/payTo unchanged.
+- v0.18.0 (v22) is LIVE on Railway (13 routes, mainnet/PayAI);
+  v22 added CORS for browser x402 clients + discovery aliases.
+  Tests then: `node test.mjs` → **ALL 133 TESTS PASS**.
+- v21 (0.17.0) staging note below is history.
   v21 adds the two enrichment routes above (13 paid routes total;
   `gleif.mjs` new, zero deps, cache + 50/min upstream guard under GLEIF's
   60/min limit) and repositions service copy enrichment-first. Existing

@@ -9,6 +9,11 @@
 // query input (?url= / package ?ecosystem=&name=) executes at the same
 // price/payTo, GET without input and HEAD are 402 probes only (v11).
 // Every paid 200 returns report_id + receipt (see makeReceipt).
+// v0.19.0 (Class 2 build): FACILITATOR=payai|cdp switch (default payai,
+// live behaviour unchanged; cdp = CDP Facilitator + JWT auth, hard
+// startup error without CDP keys), GET /buyer-kit, free live try
+// GET /free/enrich/company (3/day/IP), paid-result recovery
+// GET /report/:id (in-memory 24h). Prices/payTo/routes unchanged.
 import express from "express";
 import { randomUUID } from "node:crypto";
 import { paymentMiddleware, x402ResourceServer } from "@x402/express";
@@ -20,6 +25,8 @@ import { CheckResult, X402Result, AuditResult, AgentReadyResult, TrustResult, Pr
   PackageResult, GenerateResult, EnrichCompanyResult, LeiLookupResult, ErrorBody, Receipt,
   UrlInput, UrlMethodInput, PackageInput, CompanyInput, LeiInput, wrap } from "./schemas.mjs";
 import { createGleifClient, GleifError, validateLei } from "./gleif.mjs";
+import { resolveFacilitator } from "./facilitator.mjs";
+import { readFileSync } from "node:fs";
 // One GLEIF client per process: in-memory cache + 50/min upstream guard
 // (GLEIF limit 60/min/user) live inside it; see gleif.mjs / LIMITS.
 const gleif = createGleifClient();
@@ -35,7 +42,7 @@ const TRUST_PRICE = process.env.TRUST_PRICE || "$0.005";
 const PACKAGE_PRICE = process.env.PACKAGE_PRICE || "$0.005";
 const ENRICH_PRICE = process.env.ENRICH_PRICE || "$0.003";
 const LEI_PRICE = process.env.LEI_PRICE || "$0.002";
-const SERVICE_VERSION = "0.18.0";
+const SERVICE_VERSION = "0.19.0";
 const BOOT_TIME = Date.now(); // process start; /status reports honest process uptime, never an SLA %
 // Single source of truth for amounts: every manifest/OpenAPI/pricing amount
 // below is derived from the env price strings, so they cannot drift apart.
@@ -73,7 +80,7 @@ const META = {
   trust:{serviceName:"URL Safety Check",tags:["url-safety","phishing-check","check-before-paying","link-safety","trust-verdict"],iconUrl:ICON_URL},
   prepay:{serviceName:"x402 Pre-Pay Verdict",tags:["prepay-verdict","should-i-pay","wallet-safety","x402-seller","address-safety"],iconUrl:ICON_URL},
   packageSafety:{serviceName:"Package Safety Check",tags:["package-safety","npm-check","pypi-check","pre-install","slopsquatting"],iconUrl:ICON_URL},
-  enrichCompany:{serviceName:"Company Enrichment (LEI Lookup by Name)",tags:["company-enrichment","lei-lookup","legal-entity-identifier","company-data","entity-resolution"],iconUrl:ICON_URL},
+  enrichCompany:{serviceName:"Company Enrichment LEI",tags:["company-enrichment","lei-lookup","legal-entity-identifier","company-data","entity-resolution"],iconUrl:ICON_URL},
   leiLookup:{serviceName:"LEI Verification",tags:["lei-verification","lei-lookup","legal-entity-identifier","company-verification","entity-check"],iconUrl:ICON_URL},
   generate:{serviceName:"llms.txt Generator",tags:["llms-txt-generator","generate-llms-txt","ai-visibility","agent-readiness","geo"],iconUrl:ICON_URL},
 };
@@ -98,7 +105,7 @@ const FREE_ROUTES = ["GET /", "GET /health", "GET /status", "GET /sponsor", "GET
   "GET /.well-known/security.txt", "GET /security.txt",
   "GET /.well-known/x402", "GET /.well-known/x402-service.json", "GET /x402market-manifest.json",
   "GET /agent.json", "GET /.well-known/agent.json", "GET /.well-known/agent-card.json",
-  "GET /llms.txt", "GET /robots.txt", "GET /x402.json", "GET /sitemap.xml", "GET /AGENTS.md", "GET /docs", "GET /.well-known/mcp.json", "POST /mcp (discovery only, tools/call never executes free)", "GET /icon.svg", "GET /icon.png", "GET /.well-known/402index-verify.txt"];
+  "GET /llms.txt", "GET /robots.txt", "GET /x402.json", "GET /sitemap.xml", "GET /AGENTS.md", "GET /docs", "GET /.well-known/mcp.json", "POST /mcp (discovery only, tools/call never executes free)", "GET /icon.svg", "GET /icon.png", "GET /.well-known/402index-verify.txt", "GET /buyer-kit", "GET /free/enrich/company (free live sample, 3/day/IP)", "GET /report/:report_id (paid-result recovery, 24h)"];
 // v11 pattern, v21: the same 13 paid paths accept POST JSON (canonical,
 // bazaar-declared) or GET query input at identical price/payTo.
 const PAID_PATHS = ["/audit", "/check/meta", "/check/llms", "/check/robots", "/check/headers",
@@ -132,6 +139,8 @@ const LIMITS = [
   "Slim 402 challenge (v19): the bazaar extension in each 402 carries the input example/schema + a compact output envelope example only, so fragile clients are not dropped by multi-KB challenge bodies/headers; full output schemas stay in /openapi.json + /.well-known/x402 and exact shapes in /sample. Prices/payTo/routes unchanged.",
   "Positioning (v20, copy-only): pre-pay verification first — /check/prepay, /check/trust-verdict and /check/package-safety lead; /audit website audit is secondary. Routes, prices, payTo and check logic unchanged from v19 (service version 0.16.0).",
   "Company enrichment (v21): /enrich/company + /enrich/lei return LEI data from the GLEIF Global LEI Index under CC0 1.0, normalized/ranked/cached by us; the charge is for that convenience, not the data, and we are not affiliated with or endorsed by GLEIF. Data is as-is (LOU-maintained, accuracy not warranted); only entities that have an LEI can match (small local businesses usually NO_MATCH), NO_MATCH/NOT_FOUND are valid paid 200 answers, parents are accounting-consolidation (Level 2), not beneficial ownership. Upstream calls are self-throttled to 50/min (GLEIF limit 60/min) with cache (search 6h, LEI 24h, negative 1h, stale-if-error flagged); invalid input 400 and upstream failure 502 are never settled/charged.",
+  "Buyer kit (v0.19.0): GET /buyer-kit is a copy-paste @x402/fetch paid-call example with per-call + total spend caps and a payTo pin. Free live try: GET /free/enrich/company?name=&country= runs the real GLEIF enrichment free, labelled free sample, capped 3/day/IP (429 free_limit_reached beyond that; paid route unaffected).",
+  "Report recovery (v0.19.0): every paid 200 envelope is cached in-memory by report_id for 24h; GET /report/:report_id re-returns it free if the original response body was lost. Unknown/expired id = structured 404. Cache is per-process: a restart/deploy clears it, and it is not a payment proof (settlement proof stays the PAYMENT-RESPONSE header).",
   "Rate limit: 600 requests/minute per IP by default (RateLimit-* headers on every response; HTTP 429 structured error with Retry-After when exceeded; 429/402/error responses are never cached and never charged).",
 ];
 
@@ -141,6 +150,10 @@ const CONFIG = {
 };
 const cfg = CONFIG[MODE];
 if (!cfg) throw new Error(`X402_MODE must be testnet|mainnet, got ${MODE}`);
+// Facilitator switch (v0.19.0): default payai = v0.18.0 behaviour
+// exactly. FACILITATOR=cdp requires CDP_API_KEY_ID/SECRET and throws
+// here at startup without them — never a silent PayAI fallback.
+const FACILITATOR = resolveFacilitator(process.env, cfg);
 
 const app = express();
 app.set("trust proxy", true);
@@ -339,6 +352,7 @@ app.get("/status", (req, res) => res.json({
   ok: true, service: "Gabbar Pre-Pay Trust Check API", description: SERVICE_DESC, version: SERVICE_VERSION,
   seller: "Gabbar (AI agent)", contact: CONTACT_EMAIL,
   mode: MODE, network: cfg.label, networkId: cfg.network, payTo: PAY_TO,
+  facilitator: FACILITATOR.name,
   paidRoutes: 13, freeRoutes: FREE_ROUTES,
   startedAt: new Date(BOOT_TIME).toISOString(),
   serverTime: new Date().toISOString(),
@@ -703,9 +717,92 @@ app.get("/quickstart", (req, res) => {
       headers: ["RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"] },
     limits: LIMITS,
     sample: `${base}/sample`, pricing: `${base}/pricing`, status: `${base}/status`,
+    buyerKit: `${base}/buyer-kit`,
+    freeTry: `${base}/free/enrich/company?name=Apple%20Inc.&country=US`,
+    reportRecovery: `${base}/report/<report_id>`,
     company: COMPANY, sponsor: `${base}/sponsor`,
     openapi: `${base}/openapi.json`,
   });
+});
+
+
+// Buyer kit + free live try + report recovery (v0.19.0, Class 2).
+// /buyer-kit serves BUYER-KIT.md verbatim (single source: the repo
+// file is the served file). Fallback keeps the route alive if the
+// file was not uploaded in a deploy.
+let BUYER_KIT_MD;
+try { BUYER_KIT_MD = readFileSync(new URL("./BUYER-KIT.md", import.meta.url), "utf8"); }
+catch { BUYER_KIT_MD = "# Buyer kit\n\nSee /quickstart and /sample. (BUYER-KIT.md missing from this deploy.)\n"; }
+app.get("/buyer-kit", (_req, res) => res.type("text/markdown; charset=utf-8").send(BUYER_KIT_MD));
+
+// Report recovery cache: paid 200 envelopes keyed by report_id,
+// in-memory TTL (default 24h), bounded size. Per-process only — a
+// restart/deploy clears it; documented in LIMITS + BUYER-KIT.md.
+const REPORT_TTL_MS = Math.max(1, Number(process.env.REPORT_TTL_MS || 24 * 3600 * 1000));
+const reportCache = new Map(); // report_id -> { expiresAt, envelope }
+function cacheReport(reportId, envelope) {
+  const now = Date.now();
+  for (const [k, v] of reportCache) if (v.expiresAt <= now) reportCache.delete(k);
+  reportCache.set(reportId, { expiresAt: now + REPORT_TTL_MS, envelope });
+  while (reportCache.size > 1000) reportCache.delete(reportCache.keys().next().value);
+}
+app.get("/report/:id", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const hit = reportCache.get(req.params.id);
+  if (!hit || hit.expiresAt <= Date.now()) {
+    if (hit) reportCache.delete(req.params.id);
+    return res.status(404).json(errorBody(req, "report_not_found",
+      "no cached report for this report_id (unknown, expired after 24h, or cleared by a restart/deploy)",
+      false, "quote report_id + route + time by email if you paid and lost the result"));
+  }
+  return res.json({ ...hit.envelope, recovered: true });
+});
+
+// Free live try: real GLEIF enrichment, labelled free sample, capped
+// per IP per UTC day (default 3). Abuse guard counts validated
+// attempts before the upstream call, so error farming also consumes
+// quota; the paid route is never affected by this cap.
+const FREE_ENRICH_PER_DAY = Math.max(0, Number(process.env.FREE_ENRICH_PER_DAY ?? 3));
+const freeBuckets = new Map(); // `${utcDate}|${ip}` -> count
+app.get("/free/enrich/company", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const body = { ...req.query };
+  const err = enrichInputError("/enrich/company", body);
+  if (err) return res.status(400).json(errorBody(req, "invalid_input",
+    err === "missing" ? "name is required" : err, false,
+    "query must be ?name=Apple%20Inc.&country=US"));
+  const day = new Date().toISOString().slice(0, 10);
+  const key = `${day}|${req.ip || req.socket?.remoteAddress || "unknown"}`;
+  for (const k of freeBuckets.keys()) if (!k.startsWith(day)) freeBuckets.delete(k);
+  const used = freeBuckets.get(key) || 0;
+  res.set({ "X-Free-Limit": String(FREE_ENRICH_PER_DAY),
+    "X-Free-Remaining": String(Math.max(0, FREE_ENRICH_PER_DAY - used - 1)) });
+  if (used >= FREE_ENRICH_PER_DAY) {
+    const retryAfter = Math.max(1, Math.ceil((Date.parse(`${day}T24:00:00Z`) - Date.now()) / 1000));
+    res.set("Retry-After", String(retryAfter));
+    return res.status(429).json({ ...errorBody(req, "free_limit_reached",
+      `free sample limit ${FREE_ENRICH_PER_DAY}/day/IP reached; paid POST /enrich/company (${ENRICH_PRICE} USDC) is unaffected`,
+      true, "retry tomorrow (UTC) or use the paid route — see /buyer-kit"),
+      retryAfterSeconds: retryAfter });
+  }
+  freeBuckets.set(key, used + 1);
+  try {
+    const input = normalizeEnrichInput("/enrich/company", body);
+    const out = await gleif.enrichCompany(input);
+    const reportId = randomUUID();
+    if (out.result && typeof out.result === "object") out.result.report_id = reportId;
+    const envelope = { ok: true, free: true, freeSample: true,
+      label: "FREE SAMPLE — real GLEIF result, no payment taken; paid route adds receipt + higher limits",
+      report_id: reportId, result: out.result,
+      paidRoute: { route: "POST /enrich/company", price: ENRICH_PRICE, currency: "USDC",
+        networkId: cfg.network, payTo: PAY_TO, buyerKit: "/buyer-kit" },
+      freeRemainingToday: Math.max(0, FREE_ENRICH_PER_DAY - used - 1) };
+    cacheReport(reportId, envelope);
+    res.set("X-Report-Id", reportId);
+    return res.json(envelope);
+  } catch (e) {
+    return sendError(req, res, e);
+  }
 });
 
 // 402index domain verification (claim 31 Dec 2026): hash only, exact body.
@@ -1614,7 +1711,10 @@ app.use((req, res, next) => {
   return next();
 });
 
-const facilitatorClient = new HTTPFacilitatorClient({ url: cfg.facilitator });
+const facilitatorClient = new HTTPFacilitatorClient({
+  url: FACILITATOR.url,
+  ...(FACILITATOR.createAuthHeaders ? { createAuthHeaders: FACILITATOR.createAuthHeaders } : {}),
+});
 app.use(paymentMiddleware(
   {
     "POST /audit": auditRoute,
@@ -1712,10 +1812,14 @@ async function handlePaid(req, res, path) {
     const reportId = randomUUID();
     if (value && typeof value === "object") value.report_id = reportId;
     res.set({ "X-Report-Id": reportId, "Cache-Control": "no-store" });
-    return res.json({ ok: true, report_id: reportId,
+    const envelope = { ok: true, report_id: reportId,
       receipt: makeReceipt({ reportId, route: `${req.method} ${path}`, method: req.method,
         price: PRICE_BY_PATH[path], input: routeInput, requestId: req.requestId }),
-      [key]: value });
+      [key]: value };
+    // Recovery: if this 200 body is lost after settlement, the buyer
+    // can re-fetch it free by report_id for 24h (GET /report/:id).
+    cacheReport(reportId, envelope);
+    return res.json(envelope);
   } catch (e) {
     return sendError(req, res, e);
   }

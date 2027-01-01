@@ -10,6 +10,19 @@ version — re-run `npm test` for the current count.
 - Open-source hygiene: MIT LICENSE, CONTRIBUTING, SECURITY policy,
   issue/PR templates, CI. No route, price, or payTo change.
 
+## [0.19.0] — Class 2 build, 2027-01-01 (staged, not deployed)
+- `FACILITATOR=payai|cdp` switch (default payai, unchanged behaviour;
+  cdp = Coinbase CDP Facilitator, JWT auth via `@coinbase/cdp-sdk`,
+  hard startup error without CDP keys, no silent fallback).
+- `GET /buyer-kit` copy-paste paid call with spend caps (`BUYER-KIT.md`).
+- Free live try `GET /free/enrich/company` (3/day/IP, labelled sample).
+- Paid-result recovery `GET /report/:report_id` (24h in-memory cache).
+- `validate-metadata.mjs` Bazaar 402 metadata validator (13 routes);
+  enrich serviceName shortened to Bazaar 32-char limit.
+- MCP registry `server.json` (remote-only) + `MCP-PUBLISH.md` prepared,
+  not published. package.json version now matches service version.
+- Routes/prices/payTo unchanged.
+
 ## [0.18.0] — v22, 2026-12-31
 - CORS for browser x402 clients (OPTIONS preflight 204,
   PAYMENT-REQUIRED exposed; was 405/blocked).
